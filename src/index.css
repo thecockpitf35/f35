@@ -1,0 +1,41 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --cockpit-bg: #f4f6f9;
+    --cockpit-surface: #fbfcfd;
+    --cockpit-elevated: #edf1f6;
+    --cockpit-border: #d5dde8;
+    --cockpit-text: #162032;
+    --cockpit-subtext: #526075;
+    color-scheme: light;
+  }
+
+  html.dark {
+    --cockpit-bg: #121620;
+    --cockpit-surface: #181e2c;
+    --cockpit-elevated: #202738;
+    --cockpit-border: #2d364a;
+    --cockpit-text: #e4e9f2;
+    --cockpit-subtext: #9aa7bd;
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    line-height: 1.5;
+    background-color: var(--cockpit-bg);
+    color: var(--cockpit-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .font-mono-num {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}

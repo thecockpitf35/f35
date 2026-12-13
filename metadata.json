@@ -1,0 +1,6 @@
+{
+  "name": "Aviator ChartPro Terminal",
+  "description": "Quantitative charting terminal, architectural audit, and live feed reliability upgrade for chartpro995.py.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
