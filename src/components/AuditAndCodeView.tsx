@@ -102,6 +102,56 @@ const AUDIT_FINDINGS: AuditItem[] = [
     resolution:
       'Added fast AGMEngine.warm_start catch-up, CSV cold-start tail sync, non-blocking per-callback in-flight locks, tail-first EOF chunk indexing in feed_reliability.py, lock-free splash-interval + 0 ms clientside dismissal, full-screen F-35 backdrop + SVG badge fallback, and 3-stage fighter-pilot Web Audio / Speech comms.',
   },
+  {
+    id: 'shtc-canonical-guardian',
+    area: 'SHTC 100k+ Index Desync, Gap/Dropout Masking & Autonomous Backbone Defense',
+    lineRef: 'chartpro995.py:5650, 5984 | signal_hit_timing.py | backbone_guardian.py',
+    symptom: 'SHTC live_dry jumped to 100k+ vs TopCard Below, hits like 155.09x failed to reset or update stats cleanly, multi-hour feed outages bled into indicators/gaps, and Bets Vol dropouts skewed Volume MA.',
+    rootCause:
+      'update_shtc_residuals bootstrapped a 2,500-row local slice every 20s and then passed 103k global round_idx to observe_crash(), skipping intermediate rounds; reorder sorting kept stale round_idx; indicators lacked segment breaks.',
+    resolution:
+      'Enforced canonical global round_idx across TopCard, SHTC, and feed_reliability.py; added full JSONL archive hydration, immediate cache invalidation on hits, outage gap-censoring (>180s), Bets Vol dropout masking, purged walk-forward study tooling, 1u DP risk-of-ruin sizing, and autonomous BackboneGuardian CUSUM/KS/ACF posture control.',
+  },
+  {
+    id: 'shtc-signal-assimilation',
+    area: 'Intelligence-Pipeline SHTC Weighting, Right-Censoring & Walk-Forward Kill-Switch',
+    lineRef: 'chartpro995.py:1735, 2618, 5827 | signal_hit_timing.py | backbone_guardian.py',
+    symptom: 'SHTC existed solely as a passive shadow UI table while AGMEngine.select_secondary_panel_cashout scored targets with an uncalibrated fixed 0.30 overdelay heuristic and BackboneGuardian only froze on STAND-DOWN.',
+    rootCause:
+      'AGMEngine never consumed SHTC causal features (shrunk gap_z, right-censored survival percentile, regime_drift_z, cascade compression, small-n reliability_weight) or Guardian CAUTIOUS/DEFENSIVE scaling inside target ranking/sizing; Guardian lacked Schmitt-trigger boundary hysteresis.',
+    resolution:
+      'Implemented CausalSignalCalibrator with BH-FDR & OOS EV Kill-Switch, right-censored empirical survival percentiles, Schmitt hysteresis/dwell damping in BackboneGuardian, SHTC/Guardian assimilation in AGMEngine, enriched SHTC table columns (gap_z, pct%, drift), and --ablation walk-forward benchmarking.',
+  },
+  {
+    id: 'config-wave-precedence',
+    area: 'Hierarchical Config Contract, Legacy YAML Conflicts & Wave/Sub-2x Modeling',
+    lineRef: 'cockpit_config.py | chartpro995.py:947, 2538 | backbone_guardian.py:1508',
+    symptom: 'AGMEngine opened config_enhanced.yaml inline on hot-path ticks and clobbered loaded overload/cooldown settings; 103k+ whole-archive averages washed out active sub-2x grind cycles and spike waves.',
+    rootCause:
+      'No 3-tier precedence contract separated immutable invariants, slow winsorized baselines, and wave/session-adaptive dynamic parameters; flat averages mixed single-wave outliers with active waves.',
+    resolution:
+      'Engineered cockpit_config.py (ImmutableInvariants -> AnchoredReferenceBands -> WaveSessionTracker + LiveDynamicConfig), cached conflict-audited YAML loading, dual-timescale winsorized baselines, anti-whipsaw hysteresis, and --config-ablation validation.',
+  },
+  {
+    id: 'triangle-100x-shadow',
+    area: 'Right-Triangle >=100x Geometry, Scale-Invariant Chart Points & Panel 2 Shadow Mode',
+    lineRef: 'triangle_100x_research.py | backbone_guardian.py | chartpro995.py:1813, 2301',
+    symptom: 'Visual ascent triangles across Log/Linear charts risked aspect-ratio bias and hindsight anchoring; Panel 2 lacked a causal shadow scorer to safely test ambitious 2x–100x targets without bypassing risk gates.',
+    rootCause:
+      'No canonical normalization separated visual pixel distortion from true Δx/Δy slope math, and no OOS-tracked Shadow Mode isolated ambitious ascent triggers from live bankroll exposure under SUB2X_GRIND or Kill-Switch locks.',
+    resolution:
+      'Created triangle_100x_research.py (scale-invariant Δx̃/Δỹ math, H* & archetype frequency tables, JSON/HTML visual overlays, purged WF + BH-FDR) and wired TriangleShadowScorer into backbone_guardian.py & chartpro995.py.',
+  },
+  {
+    id: 'deep-cold-loss-free-protection',
+    area: 'Deep-Cold Ceiling Breaks (m >= 12), Loss-Free Recovery & Principal/24h Shielding',
+    lineRef: 'cockpit_config.py | backbone_guardian.py | chartpro995.py | deep_cold_forensics.py',
+    symptom: 'T=4/M=12 broke on 16->17+ cold runs, Overload Gate stalled in pooled class 8, winning deep steps settled in net loss under ChaosStepAdv dampening + gross Vault splits, and realized profits re-scaled future stakes.',
+    rootCause:
+      'Soft-double dampeners (<1.0x) and pre-surplus Vault/P2 skims dropped winning step recovery below cumulative sequence drawdown; tripling/auto_scale re-exposed profits; T=4+M=12 capped survival at 16 cold rounds.',
+    resolution:
+      'Enforced loss-free step recovery (net >= +target_profit), pure-surplus Vault/P2 splitting, disable_profit_stake_rescaling lock, Break-Even Principal Shield, Rolling 24h 75% Profit-Retention Cap, prioritized M=16 + capital-gated 17/18, DeepColdRadar, and deep_cold_forensics.py.',
+  },
 ];
 
 const VERIFICATION_ITEMS = [
@@ -144,7 +194,7 @@ const VERIFICATION_ITEMS = [
     checks: [
       'Confirm zero missing Dash layout/callback IDs across chartpro995.py (AST verified: 106 layout IDs, 0 missing).',
       'Verify atexit + try/finally cleanup stops FeedReliabilityEngine daemon thread cleanly on exit.',
-      'Run verify_suite.py to validate DrawingStore JSON persistence, HistoryChunkIndex paging/truncation recovery, and dedup/reorder buffer.',
+      'Run verify_suite.py to validate SHTC canonical round_idx parity, outage gap censoring, BackboneGuardian CUSUM/KS defense, DrawingStore persistence, and HistoryChunkIndex paging.',
       'Run TypeScript verification suite validating Wilder RSI/MACD warm-up, 2D cursor-anchored zoom invariants, and 65,000-round buffer rollover.',
     ],
   },
@@ -153,23 +203,43 @@ const VERIFICATION_ITEMS = [
 const PYTHON_FILES = [
   {
     name: 'chartpro995.py',
-    role: 'Upgraded Dash application integrating startup splash & badge, non-glare Dark/Light themes, view dropdown, engine lock, lazy chunks, MACD, Wilder RSI, directional volume, and drawings',
+    role: 'Upgraded Dash application integrating startup splash & badge, non-glare Dark/Light themes, view dropdown, canonical SHTC/TopCard parity, BackboneGuardian posture control, lazy chunks, MACD, Wilder RSI, directional volume, and drawings',
+  },
+  {
+    name: 'signal_hit_timing.py',
+    role: 'Canonical Signal-Hit Timing Calibrator (SHTC) with unified round_idx tracking, instant cache invalidation on hits, outage gap censoring (>180s), and full-archive JSONL hydration',
+  },
+  {
+    name: 'backbone_guardian.py',
+    role: 'Phase 2 Empirical Archive Analyzer (purged walk-forward + BH FDR + LCB), closed-form/DP 1u Risk-of-Ruin campaign sizing for 50x/100x, and autonomous CUSUM/KS/ACF BackboneGuardian',
   },
   {
     name: 'feed_reliability.py',
-    role: 'Background daemon JSONL tailer, 1,000-line byte-offset chunk index, 50k ring buffer, dedup/reorder, exponential backoff + jitter',
+    role: 'Background daemon JSONL tailer, 1,000-line byte-offset chunk index, 50k ring buffer, dedup/reorder with monotonic round_idx normalization, gap/dropout flags, exponential backoff + jitter',
   },
   {
     name: 'chart_indicators.py',
-    role: 'Wilder RSI, MACD, Bollinger Bands, Min-Max spike-preserving decimation, and explicit prev/next directional volume coloring',
+    role: 'Wilder RSI, MACD, Bollinger Bands with feed-outage segment isolation, Min-Max spike-preserving decimation, and dropout-safe directional volume coloring',
   },
   {
     name: 'drawing_tools.py',
     role: 'Thread-safe JSON DrawingStore for trend lines, horizontal S/R levels, S/R zones, and Plotly relayout edit synchronization',
   },
   {
+    name: 'cockpit_config.py',
+    role: '3-tier config precedence contract (ImmutableInvariants -> AnchoredReferenceBands -> LiveDynamicConfig), mtime-cached config_enhanced.yaml conflict resolver, winsorized baselines, and Wave/Session/Sub-2x Cycle tracker',
+  },
+  {
+    name: 'triangle_100x_research.py',
+    role: 'Leak-free right-triangle >=100x research engine: scale-invariant Adjacent/Opposite/Hypotenuse geometry, H* & archetype frequency tables, chart-point JSON/HTML overlays, and purged WF + BH-FDR Panel 2 upgrade audit',
+  },
+  {
+    name: 'deep_cold_forensics.py',
+    role: 'Causal m>=12 deep-cold ceiling forensics, geometric tail probability bounds, terminal-log parser, and Before vs. After capital-protection walk-forward stress simulator',
+  },
+  {
     name: 'verify_suite.py',
-    role: 'Automated Python verification suite covering AST layout IDs, DrawingStore CRUD/persistence, HistoryChunkIndex paging & rotation recovery, and dedup/reorder stress tests',
+    role: 'Automated Python verification suite covering AST layout IDs, config precedence/wave modeling, deep-cold M=16/17/18 & loss-free recovery, Principal Shield, 24h retention, SHTC parity, and BackboneGuardian',
   },
 ];
 
@@ -487,7 +557,7 @@ export const AuditAndCodeView: React.FC<AuditAndCodeViewProps> = ({ mode }) => {
               className="inline-flex items-center gap-1.5 rounded-md border border-blue-600/40 bg-blue-600/10 px-3 py-1.5 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-600/20"
             >
               <Download className="h-3.5 w-3.5" />
-              Download All (5)
+              Download All ({PYTHON_FILES.length})
             </button>
           </div>
         </div>

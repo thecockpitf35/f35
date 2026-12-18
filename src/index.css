@@ -3,22 +3,26 @@
 
 @layer base {
   :root {
-    --cockpit-bg: #f4f6f9;
-    --cockpit-surface: #fbfcfd;
-    --cockpit-elevated: #edf1f6;
-    --cockpit-border: #d5dde8;
-    --cockpit-text: #162032;
-    --cockpit-subtext: #526075;
+    --cockpit-bg: #f1f5f9;
+    --cockpit-surface: #ffffff;
+    --cockpit-elevated: #e2e8f0;
+    --cockpit-border: #cbd5e1;
+    --cockpit-text: #0f172a;
+    --cockpit-subtext: #475569;
+    --cockpit-cyan: #0284c7;
+    --cockpit-gold: #d97706;
     color-scheme: light;
   }
 
   html.dark {
-    --cockpit-bg: #121620;
-    --cockpit-surface: #181e2c;
-    --cockpit-elevated: #202738;
-    --cockpit-border: #2d364a;
-    --cockpit-text: #e4e9f2;
-    --cockpit-subtext: #9aa7bd;
+    --cockpit-bg: #070d1a;
+    --cockpit-surface: #0f172a;
+    --cockpit-elevated: #17233a;
+    --cockpit-border: #1e2d4a;
+    --cockpit-text: #f1f5f9;
+    --cockpit-subtext: #94a3b8;
+    --cockpit-cyan: #00d2ff;
+    --cockpit-gold: #f59e0b;
     color-scheme: dark;
   }
 
@@ -32,6 +36,11 @@
     color: var(--cockpit-text);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  .font-display-cockpit {
+    font-family: "Barlow Condensed", "Plus Jakarta Sans", system-ui, sans-serif;
+    letter-spacing: 0.04em;
   }
 
   .font-mono-num {

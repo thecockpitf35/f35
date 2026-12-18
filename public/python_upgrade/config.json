@@ -1,0 +1,45 @@
+{
+  "bankroll": {
+    "initial_bankroll": 1000.0,
+    "p1_allocation_pct": 0.80,
+    "p2_allocation_pct": 0.20,
+    "m_base": 9,
+    "p1_base_t": 6,
+    "p1_t_cap": 5,
+    "p1_target_mult": 1.95,
+    "p1_vault_share": 0.50,
+    "p1_vault_equity_weight": 0.75,
+    "p1_post_stop_cooldown": 10,
+    "m_low_up": 5,
+    "m_low_dn": 5,
+    "t_cap_up": 1,
+    "t_cap_dn": 2
+  },
+  "p2_sniper": {
+    "p2_compound_depth_target": 5,
+    "p2_reload_profit_share": 0.75,
+    "p2_vault_lock_share": 0.25,
+    "p2_min_idle_rounds_between_shots": 0,
+    "p2_allowed_signals": ["ma_cross_macd_up", "ma_cross_macd_dn"],
+    "p2_require_ma20_below_2x": false,
+    "p2_shadow_mode": false
+  },
+  "dynamic_target_locker": {
+    "dynamic_target_enabled": true,
+    "candidate_targets": [1.5, 1.75, 2.0, 2.25, 2.5, 3.0],
+    "default_target": 2.0,
+    "max_compound_target": 2.0,
+    "min_ev_edge": 0.015,
+    "min_sample_n": 40,
+    "prior_strength": 80.0,
+    "lock_after_compound_step": 5,
+    "lock_profit_floor_pct": 0.50
+  },
+  "risk_24h": {
+    "max_24h_drawdown_pct": 0.25,
+    "max_consecutive_stops": 4,
+    "stop_cooldown_rounds": 20,
+    "daily_profit_target_lock_pct": 0.0,
+    "gap_censor_sec": 180.0
+  }
+}

@@ -1,0 +1,246 @@
+2026-12-14 03:06:17,064 [INFO] 🛫 Round #105744 initiated. Multiplier starting to climb...
+2026-12-14 03:06:18,773 [INFO] 📊 [DIAG:heartbeat] frames=9 validated=0 obs_inject=12 obs_verified=12 ws_frames=899 crashes=267 persisted=267 round_active=True ws_connected=True
+2026-12-14 03:06:25,759 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.00x
+2026-12-14 03:06:26,461 [INFO] ✅ Round #105744 processed successfully → Crash: 1.0x | Saved → round_data\round_20261214_030625_105744.json
+2026-12-14 03:06:26,461 [INFO] 🧹 Memory flush deferred: Secondary Panel is currently active/pending (State=IDLE, PendingStake=14.00 KES).
+2026-12-14 03:06:26,462 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:06:26,471 [INFO] 🎯 [OpportunityEngine] Round #105744: Target=2.00x | Fire=True | Quality=STANDARD
+2026-12-14 03:06:26,471 [INFO] 💥 BettingManager received round #105744 crash: 1.00x
+2026-12-14 03:06:26,511 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=4 mean=0.97 σ=2.17 freq_warm=50.4% urgency=0.64
+2026-12-14 03:06:26,512 [INFO] [ModuleFusion:shadow] score=0.192 p_hat=0.604 veto=False modules=5
+2026-12-14 03:06:26,515 [INFO] 💰 [DRY LEDGER] Δ=+0.00 → balance=39448.20 (p1=+0.00 p2=+0.00)
+2026-12-14 03:06:26,571 [INFO] 🧠 [NRO] Disparity=-4.015 adj=-4.015 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:06:26,582 [INFO] 🔒 [Sequence Contract] Locked T=4, M=12 at round #105744
+2026-12-14 03:06:26,587 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39443.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:06:26,589 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:06:26,590 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 1.00 KES | stake→8.00 | pending→13.00 | step=0/12 base=7 absorb=1 stake=8 pending 14→13 max_x=8 frac=1.00
+2026-12-14 03:06:26,591 [INFO] 🦋 [Chaos Step Advisor] Step 1: chaos step=1 p=0.71 n=7 mult=0.95 tier=mild
+2026-12-14 03:06:26,593 [INFO] 🔮 DECISION FOR ROUND #105745: Signal=BET | Stake=7.0 | Reason=Trigger reached! (Streak 4 >= T=4) | Starting Martingale | Step 1/12 | Stake: 7.00 KES | Dual-Panel Self-Aware Staking: Bal=39448.20 KES | Dual Units=533.08 (N=8) | P1 Start=8.00 KES (Depth M=12, SL=-32760.00 KES) | P2 Start=8.00 KES (Reserve=80.00 KES, 10 rounds) | Total Reserved=32840.00 KES | Buffer Reserve=6608.20 KES | P2Rec +1 KES [step=0/12 base=7 absorb=1 stake=8 pending 14→13 max_x=8 frac=1.00] | ChaosStepAdv DEFENSIVE_DAMPEN [8.0->7.0 KES]
+2026-12-14 03:06:26,604 [INFO] 🧭 [Pre-Flight] Round #105744 | signal=BET stake=7.00 KES | T=4 streak=4 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=1/12
+2026-12-14 03:06:26,650 [INFO] Injector ARMED sid=p1-105744-0 budget=5917.23 trigger>=2
+2026-12-14 03:06:26,656 [INFO] 💉 [Injector] Sequence armed for P1 step 1 (sid=p1-105744-0)
+2026-12-14 03:06:26,699 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=7.00 bal=39448.20 round=105745
+2026-12-14 03:06:26,701 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 7.00 KES on panel #1...
+2026-12-14 03:06:26,783 [INFO] 💵 Inputting stake amount: 7 KES (was '1.00') on panel #1...
+2026-12-14 03:06:27,522 [INFO] ⚡ Verified stake input on panel #1: '7.00' == 7 KES
+2026-12-14 03:06:27,586 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 7.00 KES.
+2026-12-14 03:06:27,588 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:06:27,588 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=7.00 bal=39448.20 round=105745
+2026-12-14 03:06:27,618 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 39448.20 KES ➡️ 39441.20 KES (-7.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:06:28,007 [INFO] 🛫 Round #105745 initiated. Multiplier starting to climb...
+2026-12-14 03:06:37,635 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.27x
+2026-12-14 03:06:38,347 [INFO] ✅ Round #105745 processed successfully → Crash: 1.27x | Saved → round_data\round_20261214_030637_105745.json
+2026-12-14 03:06:38,425 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:06:38,472 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:06:38,539 [INFO] 🎯 [OpportunityEngine] Round #105745: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:06:38,554 [INFO] 💥 BettingManager received round #105745 crash: 1.27x
+2026-12-14 03:06:38,558 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=5 mean=0.97 σ=2.89 freq_warm=50.2% urgency=1.00
+2026-12-14 03:06:38,635 [INFO] [ModuleFusion:shadow] score=0.234 p_hat=0.626 veto=False modules=5
+2026-12-14 03:06:38,936 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.32973
+2026-12-14 03:06:39,110 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: LOST | WinRate=51.4% (556/1082) | Adaptive Threshold=0.55
+2026-12-14 03:06:39,763 [INFO] 💰 Settled bet for round #105745: Outcome=LOST | Stake=7.00 KES | ΔProfit=-7.00 KES | SessionProfit=-7.00 KES
+2026-12-14 03:06:39,766 [INFO] 💰 [DRY LEDGER] Δ=-7.00 → balance=39441.20 (p1=-7.00 p2=+0.00)
+2026-12-14 03:06:39,782 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39436.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:06:39,786 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:06:39,787 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 2.00 KES | stake→16.00 | pending→11.00 | step=1/12 base=14 absorb=2 stake=16 pending 13→11 max_x=16 frac=0.80
+2026-12-14 03:06:39,789 [INFO] 🦋 [Chaos Step Advisor] Step 2: chaos step=2 p=0.50 n=2 mult=0.95 tier=sequence_lock
+2026-12-14 03:06:39,817 [INFO] 🧠 [NRO] Disparity=-4.001 adj=-4.001 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:06:39,819 [INFO] 🔮 DECISION FOR ROUND #105746: Signal=BET | Stake=14.0 | Reason=Martingale Step 2/12 | Stake: 14.00 (Start: 7.00, DD: 8.00) | Streak: 5 | P2Rec +2 KES [step=1/12 base=14 absorb=2 stake=16 pending 13→11 max_x=16 frac=0.80] | ChaosStepAdv LOCKED_DAMPEN [16.0->14.0 KES]
+2026-12-14 03:06:39,822 [INFO] 🧭 [Pre-Flight] Round #105745 | signal=BET stake=14.00 KES | T=4 streak=5 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=2/12
+2026-12-14 03:06:39,825 [INFO] 💉 [Injector Fallback] step=2 trigger=2 +2 KES → stake 16 | p=1.14 | early-path: step=1 rem_cost=28658 headroom+inj=25093 pressure=1.14
+2026-12-14 03:06:39,827 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=16.00 bal=39441.20 round=105746
+2026-12-14 03:06:39,832 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 16.00 KES on panel #1...
+2026-12-14 03:06:39,906 [INFO] 💵 Inputting stake amount: 16 KES (was '7.00') on panel #1...
+2026-12-14 03:06:40,291 [INFO] ⚡ Verified stake input on panel #1: '16.00' == 16 KES
+2026-12-14 03:06:40,391 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 16.00 KES.
+2026-12-14 03:06:40,391 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:06:40,395 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=16.00 bal=39441.20 round=105746
+2026-12-14 03:06:40,397 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 39441.20 KES ➡️ 39425.20 KES (-16.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:06:46,530 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.00x
+2026-12-14 03:06:46,531 [WARNING] 🔄 Salvaging missed round #105746 (crash=1.00x) from DOM callback
+2026-12-14 03:06:47,097 [INFO] ✅ Round #105746 processed successfully → Crash: 1.0x | Saved → round_data\round_20261214_030646_105746.json
+2026-12-14 03:06:47,099 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:06:47,100 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:06:47,104 [INFO] 🎯 [OpportunityEngine] Round #105746: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:06:47,104 [INFO] 💥 BettingManager received round #105746 crash: 1.00x
+2026-12-14 03:06:47,106 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=6 mean=0.97 σ=3.61 freq_warm=50.1% urgency=1.00
+2026-12-14 03:06:47,113 [INFO] [ModuleFusion:shadow] score=0.244 p_hat=0.631 veto=False modules=5
+2026-12-14 03:06:47,116 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.33322
+2026-12-14 03:06:47,132 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: LOST | WinRate=51.3% (556/1083) | Adaptive Threshold=0.55
+2026-12-14 03:06:47,699 [INFO] 💰 Settled bet for round #105746: Outcome=LOST | Stake=16.00 KES | ΔProfit=-16.00 KES | SessionProfit=-23.00 KES
+2026-12-14 03:06:47,701 [INFO] 💰 [DRY LEDGER] Δ=-16.00 → balance=39425.20 (p1=-16.00 p2=+0.00)
+2026-12-14 03:06:47,702 [INFO] 📊 [IID Evidence] Cold streak length=5 in 5000 rounds has E[count]=83.355 (EXPECTED_IID_VARIATION). Risk posture: BASELINE.
+2026-12-14 03:06:47,719 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39420.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:06:47,720 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:06:47,726 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 2.00 KES | stake→30.00 | pending→9.00 | step=2/12 base=28 absorb=2 stake=30 pending 11→9 max_x=33 frac=0.80
+2026-12-14 03:06:47,730 [INFO] 🦋 [Chaos Step Advisor] Step 3: chaos step=3 p=0.50 n=1 mult=0.95 tier=sequence_lock
+2026-12-14 03:06:47,816 [INFO] 🧠 [NRO] Disparity=-4.018 adj=-4.018 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:06:47,817 [INFO] 🔮 DECISION FOR ROUND #105747: Signal=BET | Stake=28.0 | Reason=Martingale Step 3/12 | Stake: 28.00 (Start: 7.00, DD: 24.00) | Streak: 6 | P2Rec +2 KES [step=2/12 base=28 absorb=2 stake=30 pending 11→9 max_x=33 frac=0.80] | ChaosStepAdv LOCKED_DAMPEN [30.0->28.0 KES]
+2026-12-14 03:06:47,822 [INFO] 🧭 [Pre-Flight] Round #105746 | signal=BET stake=28.00 KES | T=4 streak=6 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=3/12
+2026-12-14 03:06:47,828 [INFO] 💉 [Residual soft-arm] step=2 remain=10 pressure=2.53 depth=5 pref=True
+2026-12-14 03:06:47,877 [INFO] Injector COMMIT +5 base=28.0 round=105747 count=1/4 left=5912.23
+2026-12-14 03:06:47,891 [INFO] 💉 [Injector Activated] Deep-Martingale Boost: Injected +5.0 KES on top of Base 28.00 KES -> Total Stake: 33.00 KES (path_support shortfall=-10776 pressure=0.63 relief=0.35 path_frac=0.20 step=2/12 rem=10 budget_left=5917)
+2026-12-14 03:06:47,895 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=33.00 bal=39425.20 round=105747
+2026-12-14 03:06:47,897 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 33.00 KES on panel #1...
+2026-12-14 03:06:48,071 [INFO] 🛫 Round #105747 initiated. Multiplier starting to climb...
+2026-12-14 03:06:48,145 [INFO] 💵 Inputting stake amount: 33 KES (was '16.00') on panel #1...
+2026-12-14 03:06:48,784 [INFO] ⚡ Verified stake input on panel #1: '33.00' == 33 KES
+2026-12-14 03:06:48,794 [INFO] 📊 [DIAG:heartbeat] frames=9 validated=0 obs_inject=12 obs_verified=12 ws_frames=905 crashes=270 persisted=270 round_active=True ws_connected=True
+2026-12-14 03:06:49,091 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 33.00 KES.
+2026-12-14 03:06:49,175 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:06:49,177 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=33.00 bal=39425.20 round=105747
+2026-12-14 03:06:49,222 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 39425.20 KES ➡️ 39392.20 KES (-33.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:07:02,061 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.73x
+2026-12-14 03:07:02,612 [INFO] ✅ Round #105747 processed successfully → Crash: 1.73x | Saved → round_data\round_20261214_030702_105747.json
+2026-12-14 03:07:02,613 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:07:02,613 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:07:02,615 [INFO] 🎯 [OpportunityEngine] Round #105747: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:07:02,615 [INFO] 💥 BettingManager received round #105747 crash: 1.73x
+2026-12-14 03:07:02,616 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=7 mean=0.97 σ=4.33 freq_warm=50.0% urgency=1.00
+2026-12-14 03:07:02,616 [INFO] [ModuleFusion:shadow] score=0.272 p_hat=0.645 veto=False modules=5
+2026-12-14 03:07:02,617 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.33438
+2026-12-14 03:07:02,624 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: LOST | WinRate=51.3% (556/1084) | Adaptive Threshold=0.55
+2026-12-14 03:07:06,582 [INFO] 💰 Settled bet for round #105747: Outcome=LOST | Stake=33.00 KES | ΔProfit=-33.00 KES | SessionProfit=-56.00 KES
+2026-12-14 03:07:06,586 [INFO] 💰 [DRY LEDGER] Δ=-33.00 → balance=39392.20 (p1=-33.00 p2=+0.00)
+2026-12-14 03:07:06,587 [INFO] 📊 [IID Evidence] Cold streak length=6 in 5000 rounds has E[count]=42.361 (EXPECTED_IID_VARIATION). Risk posture: BASELINE.
+2026-12-14 03:07:06,595 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39387.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:07:06,596 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:07:06,597 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 1.00 KES | stake→57.00 | pending→8.00 | step=3/12 base=56 absorb=1 stake=57 pending 9→8 max_x=66 frac=0.80
+2026-12-14 03:07:06,613 [INFO] 🧠 [NRO] Disparity=-4.010 adj=-4.010 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:07:06,614 [INFO] 🔮 DECISION FOR ROUND #105748: Signal=BET | Stake=57.0 | Reason=Martingale Step 4/12 | Stake: 60.00 (Start: 7.00, DD: 59.00) | Streak: 7 | P2Rec +1 KES [step=3/12 base=56 absorb=1 stake=57 pending 9→8 max_x=66 frac=0.80]
+2026-12-14 03:07:06,620 [INFO] 🧭 [Pre-Flight] Round #105747 | signal=BET stake=57.00 KES | T=4 streak=7 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=4/12
+2026-12-14 03:07:06,622 [INFO] 💉 [Residual soft-arm] step=3 remain=9 pressure=5.14 depth=5 pref=True
+2026-12-14 03:07:06,624 [INFO] Injector COMMIT +11 base=57.0 round=105748 count=2/4 left=5901.23
+2026-12-14 03:07:06,624 [INFO] 💉 [Injector Activated] Deep-Martingale Boost: Injected +11.0 KES on top of Base 57.00 KES -> Total Stake: 68.00 KES (path_support shortfall=-10260 pressure=0.64 relief=0.35 path_frac=0.20 step=3/12 rem=9 budget_left=5912)
+2026-12-14 03:07:06,625 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=68.00 bal=39392.20 round=105748
+2026-12-14 03:07:06,625 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 68.00 KES on panel #1...
+2026-12-14 03:07:06,631 [INFO] 🛫 Round #105748 initiated. Multiplier starting to climb...
+2026-12-14 03:07:06,671 [INFO] 💵 Inputting stake amount: 68 KES (was '33.00') on panel #1...
+2026-12-14 03:07:06,824 [INFO] ⚡ Verified stake input on panel #1: '68.00' == 68 KES
+2026-12-14 03:07:06,857 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 68.00 KES.
+2026-12-14 03:07:06,858 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:07:06,859 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=68.00 bal=39392.20 round=105748
+2026-12-14 03:07:06,861 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 39392.20 KES ➡️ 39324.20 KES (-68.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:07:18,805 [INFO] 📊 [DIAG:heartbeat] frames=9 validated=0 obs_inject=12 obs_verified=12 ws_frames=909 crashes=271 persisted=271 round_active=True ws_connected=True
+2026-12-14 03:07:19,146 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.92x
+2026-12-14 03:07:20,020 [INFO] ✅ Round #105748 processed successfully → Crash: 1.92x | Saved → round_data\round_20261214_030719_105748.json
+2026-12-14 03:07:20,025 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:07:20,032 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:07:20,036 [INFO] 🎯 [OpportunityEngine] Round #105748: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:07:20,043 [INFO] 💥 BettingManager received round #105748 crash: 1.92x
+2026-12-14 03:07:20,051 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=8 mean=0.97 σ=5.04 freq_warm=49.9% urgency=1.00
+2026-12-14 03:07:20,071 [INFO] [ModuleFusion:shadow] score=0.244 p_hat=0.631 veto=False modules=5
+2026-12-14 03:07:20,073 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.33353
+2026-12-14 03:07:20,109 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: LOST | WinRate=51.2% (556/1085) | Adaptive Threshold=0.55
+2026-12-14 03:07:20,936 [INFO] 💰 Settled bet for round #105748: Outcome=LOST | Stake=68.00 KES | ΔProfit=-68.00 KES | SessionProfit=-124.00 KES
+2026-12-14 03:07:21,000 [INFO] 💰 [DRY LEDGER] Δ=-68.00 → balance=39324.20 (p1=-68.00 p2=+0.00)
+2026-12-14 03:07:21,070 [INFO] 📊 [IID Evidence] Cold streak length=7 in 5000 rounds has E[count]=21.528 (EXPECTED_IID_VARIATION). Risk posture: BASELINE.
+2026-12-14 03:07:21,110 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39319.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:07:21,117 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:07:21,146 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 1.00 KES | stake→113.00 | pending→7.00 | step=4/12 base=112 absorb=1 stake=113 pending 8→7 max_x=131 frac=0.80
+2026-12-14 03:07:21,187 [INFO] 🧠 [NRO] Disparity=-4.004 adj=-4.004 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:07:21,191 [INFO] 🔮 DECISION FOR ROUND #105749: Signal=BET | Stake=113.0 | Reason=Martingale Step 5/12 | Stake: 129.00 (Start: 7.00, DD: 128.00) | Streak: 8 | P2Rec +1 KES [step=4/12 base=112 absorb=1 stake=113 pending 8→7 max_x=131 frac=0.80]
+2026-12-14 03:07:21,203 [INFO] 🧭 [Pre-Flight] Round #105748 | signal=BET stake=113.00 KES | T=4 streak=8 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=5/12
+2026-12-14 03:07:21,222 [INFO] 💉 [Residual soft-arm] step=4 remain=8 pressure=10.19 depth=5 pref=True
+2026-12-14 03:07:21,226 [INFO] Injector COMMIT +22 base=113.0 round=105749 count=3/4 left=5879.23
+2026-12-14 03:07:21,231 [INFO] 💉 [Injector Activated] Deep-Martingale Boost: Injected +22.0 KES on top of Base 113.00 KES -> Total Stake: 135.00 KES (path_support shortfall=-10504 pressure=0.64 relief=0.35 path_frac=0.20 step=4/12 rem=8 budget_left=5901)
+2026-12-14 03:07:21,240 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=135.00 bal=39324.20 round=105749
+2026-12-14 03:07:21,241 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 135.00 KES on panel #1...
+2026-12-14 03:07:21,437 [INFO] 💵 Inputting stake amount: 135 KES (was '68.00') on panel #1...
+2026-12-14 03:07:22,088 [INFO] ⚡ Verified stake input on panel #1: '135.00' == 135 KES
+2026-12-14 03:07:22,224 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 135.00 KES.
+2026-12-14 03:07:22,225 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:07:22,225 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=135.00 bal=39324.20 round=105749
+2026-12-14 03:07:22,227 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 39324.20 KES ➡️ 39189.20 KES (-135.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:07:22,701 [INFO] 🛫 Round #105749 initiated. Multiplier starting to climb...
+2026-12-14 03:07:30,928 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.11x
+2026-12-14 03:07:31,528 [INFO] ✅ Round #105749 processed successfully → Crash: 1.11x | Saved → round_data\round_20261214_030730_105749.json
+2026-12-14 03:07:31,531 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:07:31,531 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:07:31,534 [INFO] 🎯 [OpportunityEngine] Round #105749: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:07:31,535 [INFO] 💥 BettingManager received round #105749 crash: 1.11x
+2026-12-14 03:07:31,537 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=9 mean=0.97 σ=5.76 freq_warm=49.8% urgency=1.00
+2026-12-14 03:07:31,537 [INFO] [ModuleFusion:shadow] score=0.244 p_hat=0.631 veto=False modules=5
+2026-12-14 03:07:31,538 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.33807
+2026-12-14 03:07:31,553 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: LOST | WinRate=51.2% (556/1086) | Adaptive Threshold=0.55
+2026-12-14 03:07:36,005 [INFO] 💰 Settled bet for round #105749: Outcome=LOST | Stake=135.00 KES | ΔProfit=-135.00 KES | SessionProfit=-259.00 KES
+2026-12-14 03:07:36,149 [INFO] 💰 [DRY LEDGER] Δ=-135.00 → balance=39189.20 (p1=-135.00 p2=+0.00)
+2026-12-14 03:07:36,288 [INFO] 📊 [IID Evidence] Cold streak length=8 in 5000 rounds has E[count]=10.940 (EXPECTED_IID_VARIATION). Risk posture: BASELINE.
+2026-12-14 03:07:36,494 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39184.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:07:36,885 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:07:37,189 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 1.00 KES | stake→225.00 | pending→6.00 | step=5/12 base=224 absorb=1 stake=225 pending 7→6 max_x=262 frac=0.80
+2026-12-14 03:07:37,393 [INFO] 🧠 [NRO] Disparity=-4.004 adj=-4.004 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:07:37,518 [INFO] 🔮 DECISION FOR ROUND #105750: Signal=BET | Stake=225.0 | Reason=Martingale Step 6/12 | Stake: 265.00 (Start: 7.00, DD: 264.00) | Streak: 9 | P2Rec +1 KES [step=5/12 base=224 absorb=1 stake=225 pending 7→6 max_x=262 frac=0.80]
+2026-12-14 03:07:37,712 [INFO] 🧭 [Pre-Flight] Round #105749 | signal=BET stake=225.00 KES | T=4 streak=9 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=6/12
+2026-12-14 03:07:37,768 [INFO] Injector COMMIT +45 base=225.0 round=105750 count=4/4 left=5834.23
+2026-12-14 03:07:37,850 [INFO] 💉 [Injector Activated] Deep-Martingale Boost: Injected +45.0 KES on top of Base 225.00 KES -> Total Stake: 270.00 KES (path_support shortfall=-10609 pressure=0.63 relief=0.35 path_frac=0.20 step=5/12 rem=7 budget_left=5879)
+2026-12-14 03:07:37,980 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=270.00 bal=39189.20 round=105750
+2026-12-14 03:07:38,067 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 270.00 KES on panel #1...
+2026-12-14 03:07:38,217 [INFO] 🛫 Round #105750 initiated. Multiplier starting to climb...
+2026-12-14 03:07:38,588 [INFO] 💵 Inputting stake amount: 270 KES (was '135.00') on panel #1...
+2026-12-14 03:07:39,351 [INFO] ⚡ Verified stake input on panel #1: '270.00' == 270 KES
+2026-12-14 03:07:39,530 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 270.00 KES.
+2026-12-14 03:07:39,536 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:07:39,571 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=270.00 bal=39189.20 round=105750
+2026-12-14 03:07:39,627 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 39189.20 KES ➡️ 38919.20 KES (-270.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:07:40,452 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 1.10x
+2026-12-14 03:07:41,076 [INFO] ✅ Round #105750 processed successfully → Crash: 1.1x | Saved → round_data\round_20261214_030740_105750.json
+2026-12-14 03:07:41,081 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:07:41,083 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:07:41,092 [INFO] 🎯 [OpportunityEngine] Round #105750: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:07:41,103 [INFO] 💥 BettingManager received round #105750 crash: 1.10x
+2026-12-14 03:07:41,113 [INFO] 🧠 [Spell:shadow] would_inject dry=dry=10 mean=0.97 σ=6.48 freq_warm=49.6% urgency=1.00
+2026-12-14 03:07:41,115 [INFO] [ModuleFusion:shadow] score=0.244 p_hat=0.631 veto=False modules=5
+2026-12-14 03:07:41,118 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.34252
+2026-12-14 03:07:41,137 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: LOST | WinRate=51.1% (556/1087) | Adaptive Threshold=0.55
+2026-12-14 03:07:41,928 [INFO] 💰 Settled bet for round #105750: Outcome=LOST | Stake=270.00 KES | ΔProfit=-270.00 KES | SessionProfit=-529.00 KES
+2026-12-14 03:07:41,928 [INFO] 💰 [DRY LEDGER] Δ=-270.00 → balance=38919.20 (p1=-270.00 p2=+0.00)
+2026-12-14 03:07:41,928 [INFO] 📊 [IID Evidence] Cold streak length=9 in 5000 rounds has E[count]=5.560 (EXPECTED_IID_VARIATION). Risk posture: BASELINE.
+2026-12-14 03:07:41,962 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=38914.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:07:41,974 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.49 (class 8)
+2026-12-14 03:07:41,995 [INFO] 🚀 [P2→P1 Recovery] Deep-step absorbed 1.00 KES | stake→449.00 | pending→5.00 | step=6/12 base=448 absorb=1 stake=449 pending 6→5 max_x=525 frac=0.80
+2026-12-14 03:07:42,018 [INFO] 🧠 [NRO] Disparity=-3.990 adj=-3.990 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:07:42,024 [INFO] 🔮 DECISION FOR ROUND #105751: Signal=BET | Stake=449.0 | Reason=Martingale Step 7/12 | Stake: 536.00 (Start: 7.00, DD: 535.00) | Streak: 10 | P2Rec +1 KES [step=6/12 base=448 absorb=1 stake=449 pending 6→5 max_x=525 frac=0.80]
+2026-12-14 03:07:42,030 [INFO] 🧭 [Pre-Flight] Round #105750 | signal=BET stake=449.00 KES | T=4 streak=10 | ratios={8: 117.49, 9: 63.39, 10: 31.32} | overload=YES | step=7/12
+2026-12-14 03:07:42,031 [INFO] 💉 [Injector SILENT] step=6 reason=max_injection_bets=4
+2026-12-14 03:07:42,033 [INFO] 💉 [Injector Fallback] step=7 trigger=2 +7 KES → stake 456 | p=1.15 | early-path: step=6 rem_cost=28224 headroom+inj=24571 pressure=1.15
+2026-12-14 03:07:42,034 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=456.00 bal=38919.20 round=105751
+2026-12-14 03:07:42,035 [INFO] 🎯 Placer: Signal is BET! Initiating bet execution for stake 456.00 KES on panel #1...
+2026-12-14 03:07:42,668 [INFO] 💵 Inputting stake amount: 456 KES (was '270.00') on panel #1...
+2026-12-14 03:07:43,155 [INFO] ⚡ Verified stake input on panel #1: '456.00' == 456 KES
+2026-12-14 03:07:43,296 [INFO] 🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #1 with 456.00 KES.
+2026-12-14 03:07:43,307 [INFO] ✅ Bet placed successfully on panel #1!
+2026-12-14 03:07:43,314 [INFO] 🛡️ [SG] PLACE registered panel=P1 stake=456.00 bal=38919.20 round=105751
+2026-12-14 03:07:43,318 [INFO] 💰 [Implied Ledger] Panel #1 stake reserved (display): 38919.20 KES ➡️ 38463.20 KES (-456.00 KES) [dry=True; commit deferred to settlement]
+2026-12-14 03:07:48,809 [INFO] 📊 [DIAG:heartbeat] frames=9 validated=0 obs_inject=12 obs_verified=12 ws_frames=916 crashes=274 persisted=274 round_active=False ws_connected=True
+2026-12-14 03:07:55,819 [INFO] 🛫 Round #105751 initiated. Multiplier starting to climb...
+2026-12-14 03:08:13,702 [INFO] 💥 DOM Crash Event Intercepted (Fast Path) @ 8.36x
+2026-12-14 03:08:14,266 [INFO] ✅ Round #105751 processed successfully → Crash: 8.36x | Saved → round_data\round_20261214_030813_105751.json
+2026-12-14 03:08:14,269 [INFO] 🧹 Memory flush deferred: Primary Martingale sequence is currently active.
+2026-12-14 03:08:14,269 [INFO] 🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.
+2026-12-14 03:08:14,274 [INFO] 🎯 [OpportunityEngine] Round #105751: Target=1.70x | Fire=False | Quality=NONE
+2026-12-14 03:08:14,275 [INFO] 💥 BettingManager received round #105751 crash: 8.36x
+2026-12-14 03:08:14,276 [INFO] [SpellEngine:shadow] r=105751 dry=0 σ=-0.6621 advice=['NEUTRAL']
+2026-12-14 03:08:14,284 [INFO] [ModuleFusion:shadow] score=-0.015 p_hat=0.492 veto=False modules=5
+2026-12-14 03:08:14,286 [INFO] [OnlineCalibrator:shadow] would_update={'A1_SPELL': 0.03, 'A12_MARKOV': 0.13116504854157685} improving=False brier=0.33858
+2026-12-14 03:08:14,305 [INFO] 💉 [Injector] Primary sequence completed (won=True, M reached/reset). Resetting injector.
+2026-12-14 03:08:14,307 [INFO] Injector reset after primary cycle won=True
+2026-12-14 03:08:14,307 [INFO] 🧠 [Pattern Tracker Outcome] Class 2.0x bet outcome recorded: WON | WinRate=51.2% (557/1088) | Adaptive Threshold=0.55
+2026-12-14 03:08:14,999 [INFO] 💰 Settled bet for round #105751: Outcome=WON | Stake=456.00 KES | ΔProfit=+456.00 KES | SessionProfit=-73.00 KES
+2026-12-14 03:08:14,999 [INFO] 🏦 [Vault Bank] +228.00 KES from panel1_win | vault=24703.10 | wagerable=14216.10 | ledger=38919.20
+2026-12-14 03:08:15,000 [INFO] 🧬 [P1→P2 Generator] +114.00 KES from panel1_win | p2_budget=201.25
+2026-12-14 03:08:15,000 [INFO] 🏭 [P1 Generator] net=+456.00 → vault=228.00 p2_budget=114.00 working=114.00
+2026-12-14 03:08:15,002 [INFO] 💰 [DRY LEDGER] Δ=+456.00 → balance=39375.20 (p1=+456.00 p2=+0.00)
+2026-12-14 03:08:15,023 [INFO] 🏦 [ProfitCushion] Banked +159.60 KES from Primary Martingale (Total Cushion Vault: 8305.20 KES, n=576)
+2026-12-14 03:08:15,038 [INFO] ❄️ [Cold Streak Completed] Length=10 (C9_11) | Regime=EXPLOIT_MILD | StartRound=#105741 | EndRound=#105751
+2026-12-14 03:08:15,038 [INFO] 📊 [IID Evidence] Cold streak length=10 in 5000 rounds has E[count]=2.826 (EXPECTED_IID_VARIATION). Risk posture: BASELINE.
+2026-12-14 03:08:16,819 [INFO] 🧠 [NRO] Disparity=-3.972 adj=-3.972 → T=-2 M=+0 (t_only=True) schema=c7763a26e123f134
+2026-12-14 03:08:16,825 [INFO] 🔓 [Sequence Contract] Released after sequence completion.
+2026-12-14 03:08:16,838 [INFO] 🧪 [CRA EARLY/TELEMETRY] Action=ALLOW | MaxStake=39370.20 KES | Risk=NORMAL | Code=CRA_NOMINAL | Reason: Nominal risk equilibrium: standard risk budget permitted
+2026-12-14 03:08:16,841 [INFO] 🛡️ [Overload Gate Active] Tail drought alert: max gap ratio 117.50 (class 8)
+2026-12-14 03:08:16,842 [INFO] 🔥 [Secondary Activation] regime=STANDARD strength=0.44 primary_step=0 budget=201.25 → WAITING_BET_1 (chains=199)
+2026-12-14 03:08:16,856 [INFO] ⏳ [Intelligent Recovery Gated] Holding pending recovery stake of 5.00 KES in buffer. Awaiting verified BET signal.
+2026-12-14 03:08:16,857 [INFO] 🔮 DECISION FOR ROUND #105752: Signal=WAIT | Stake=0.0 | Reason=[AGM_T_GATE] SE/mean too high for class 6 — estimate unreliable
+2026-12-14 03:08:16,871 [INFO] 🧠 [PostDeepCold] depth=10 ≥ 5 → P2 block 8r, injector urgency↑
+2026-12-14 03:08:16,902 [INFO] ⏳ [Secondary Panel Gate] Secondary Bet 1 blocked by cooldown (0 rounds left) or requalification (Hits: 1/2, WindowHits: 3/5).
+2026-12-14 03:08:16,903 [INFO] ⏳ Placer: Signal is WAIT/STOP. Ensuring no pending bet is active on panel #1...

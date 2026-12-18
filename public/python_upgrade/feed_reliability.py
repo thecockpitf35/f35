@@ -26,6 +26,12 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 
+try:
+    from cockpit_config import DEFAULT_INVARIANTS as _CFG_INVARIANT
+    DEFAULT_GAP_CENSOR_SEC: float = float(_CFG_INVARIANT.gap_censor_sec)
+except ImportError:
+    DEFAULT_GAP_CENSOR_SEC = 180.0
+
 
 @dataclass(frozen=True)
 class FeedHealth:
@@ -42,6 +48,8 @@ class FeedHealth:
     dedup_dropped: int
     reordered_count: int
     last_error: str = ""
+    gap_breaks_in_window: int = 0
+    vol_dropout_count: int = 0
 
 
 class HistoryChunkIndex:
@@ -224,21 +232,33 @@ def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
     if crash <= 0.0 or not np.isfinite(crash):
         return None
 
-    total_bets = (
-        rec.get("total_bets_placed")
-        or rec.get("total_bets")
-        or rec.get("live_bets_peak")
-        or 0
-    )
-    players = rec.get("player_count_final") or rec.get("player_count_peak") or 0
+    raw_bets = rec.get("total_bets_placed")
+    if raw_bets is None:
+        raw_bets = rec.get("total_bets")
+    if raw_bets is None:
+        raw_bets = rec.get("live_bets_peak")
+
+    raw_players = rec.get("player_count_final")
+    if raw_players is None:
+        raw_players = rec.get("player_count_peak")
+
     try:
-        total_bets_f = float(total_bets or 0.0)
+        total_bets_f = float(raw_bets) if raw_bets is not None else 0.0
     except (TypeError, ValueError):
         total_bets_f = 0.0
+    if not np.isfinite(total_bets_f) or total_bets_f < 0.0:
+        total_bets_f = 0.0
+
     try:
-        players_f = float(players or 0.0)
+        players_f = float(raw_players) if raw_players is not None else 0.0
     except (TypeError, ValueError):
         players_f = 0.0
+    if not np.isfinite(players_f) or players_f < 0.0:
+        players_f = 0.0
+
+    # Dropout detection: missing fields or simultaneous 0-bets/0-players scraper dropout
+    vol_valid = (raw_bets is not None) and (total_bets_f > 0.0)
+    players_valid = (raw_players is not None) and (players_f > 0.0)
 
     round_id = rec.get("round_id") or rec.get("id")
     return {
@@ -247,6 +267,8 @@ def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
         "crash": crash,
         "total_bets": total_bets_f,
         "players": players_f,
+        "vol_valid": vol_valid,
+        "players_valid": players_valid,
         "session_id": rec.get("session_id"),
         "round_id": str(round_id) if round_id is not None else "",
     }
@@ -333,6 +355,7 @@ class FeedReliabilityEngine:
         self.stale_after_sec = float(stale_after_sec)
         self.poll_interval_sec = float(poll_interval_sec)
         self.on_new_records = on_new_records
+        self.gap_censor_sec = DEFAULT_GAP_CENSOR_SEC
 
         self.index = HistoryChunkIndex(jsonl_path, chunk_lines=1000)
         self.dedup = DeduplicatingReorderBuffer(dedup_capacity=max(20000, ring_capacity))
@@ -445,6 +468,7 @@ class FeedReliabilityEngine:
                         parsed.append(rec)
                 accepted = self.dedup.accept_batch(parsed)
                 self._records.extend(accepted)
+                self._annotate_gaps_unlocked()
                 self._loaded_start_row = start_row
                 self._tail_seq = total
                 self._last_file_pos = self.index.indexed_bytes
@@ -498,7 +522,15 @@ class FeedReliabilityEngine:
                     self._loaded_start_row += evicted
                 if boundary_reorder:
                     sorted_list = sorted(self._records, key=lambda r: r["ts_ns"])
+                    # Re-normalize canonical round_idx monotonically after timestamp sort
+                    # and bump generation so downstream cursors never skip reordered rows.
+                    anchor_r = int(self._loaded_start_row) + 1
+                    for offset, item in enumerate(sorted_list):
+                        item["round_idx"] = anchor_r + offset
                     self._records = deque(sorted_list, maxlen=self.ring_capacity)
+                    self._tail_seq = max(self._tail_seq, anchor_r + len(sorted_list) - 1)
+                    self._generation += 1
+                self._annotate_gaps_unlocked()
                 self._last_ingest_epoch = time.time()
                 self._version += 1
                 if self.on_new_records:
@@ -508,6 +540,21 @@ class FeedReliabilityEngine:
             self._last_file_size = cur_size
             self._last_mtime = cur_mtime
             return len(accepted)
+
+    def _annotate_gaps_unlocked(self) -> None:
+        """Annotate consecutive inter-record gap_sec and is_gap_break across _records."""
+        prev_ts_ns: Optional[int] = None
+        thresh_ns = int(self.gap_censor_sec * 1_000_000_000)
+        for rec in self._records:
+            ts_ns = int(rec.get("ts_ns", 0) or 0)
+            if prev_ts_ns is not None and ts_ns > prev_ts_ns:
+                gap_ns = ts_ns - prev_ts_ns
+                rec["gap_sec"] = round(gap_ns / 1_000_000_000.0, 3)
+                rec["is_gap_break"] = gap_ns > thresh_ns
+            else:
+                rec["gap_sec"] = 0.0
+                rec["is_gap_break"] = False
+            prev_ts_ns = ts_ns
 
     def ensure_history_loaded(self, requested_rows: int) -> int:
         """
@@ -544,6 +591,7 @@ class FeedReliabilityEngine:
                 else:
                     self._loaded_start_row = target_start
                 self._records = deque(combined, maxlen=self.ring_capacity)
+                self._annotate_gaps_unlocked()
                 self._version += 1
             else:
                 self._loaded_start_row = target_start
@@ -573,6 +621,8 @@ class FeedReliabilityEngine:
             last_r_idx = int(self._records[-1].get("round_idx", 0)) if recs_len else 0
         except Exception:
             last_r_idx = 0
+        gap_breaks = sum(1 for r in self._records if r.get("is_gap_break")) if recs_len else 0
+        vol_dropouts = sum(1 for r in self._records if not r.get("vol_valid", True)) if recs_len else 0
         return FeedHealth(
             state=state,
             total_indexed_rows=self.index.total_lines,
@@ -587,6 +637,8 @@ class FeedReliabilityEngine:
             dedup_dropped=self.dedup.dedup_dropped,
             reordered_count=self.dedup.reordered_count,
             last_error=self._last_error,
+            gap_breaks_in_window=gap_breaks,
+            vol_dropout_count=vol_dropouts,
         )
 
     def get_health(self) -> FeedHealth:
@@ -613,7 +665,11 @@ class FeedReliabilityEngine:
             if not self._records:
                 return (
                     pd.DataFrame(
-                        columns=["timestamp", "crash", "total_bets", "players", "session_id", "round_idx"]
+                        columns=[
+                            "timestamp", "crash", "total_bets", "players",
+                            "vol_valid", "players_valid", "gap_sec", "is_gap_break",
+                            "session_id", "round_idx",
+                        ]
                     ),
                     version,
                 )

@@ -2,10 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   CheckCircle2,
+  Cpu,
+  HardDrive,
   Loader2,
   Radio,
+  ShieldCheck,
   Volume2,
   VolumeX,
+  Wifi,
 } from 'lucide-react';
 import {
   CockpitSplashAudioEngine,
@@ -13,9 +17,13 @@ import {
   PILOT_STAGE_SPECS,
   PilotCueStage,
 } from '../engine/cockpitAudio';
+import { NetworkSensorSnapshot } from '../engine/networkGuardian';
 
 export const COCKPIT_BADGE_SRC =
   '/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png';
+
+export const COCKPIT_POSTER_SRC =
+  '/assets/aistudio/The_Clever_Monkey_Cockpit_Poster-3_65074e95.png';
 
 export const COCKPIT_BACKDROP_SRC = '/assets/aistudio/image_4ce459cf.png';
 
@@ -42,39 +50,60 @@ export const COCKPIT_BADGE_FALLBACK_URI =
 interface SplashScreenProps {
   loadedRows: number;
   totalRows: number;
+  networkSnap: NetworkSensorSnapshot;
   dark: boolean;
   onComplete: () => void;
 }
 
-interface BootStage {
-  label: string;
+interface MissionScene {
+  id: number;
+  title: string;
+  headline: string;
   detail: string;
+  backdropSrc: string;
+  backdropPosition: string;
   thresholdPct: number;
   audioStage: PilotCueStage;
 }
 
-const BOOT_STAGES: BootStage[] = [
+const MISSION_SCENES: MissionScene[] = [
   {
-    label: 'Ring-Buffer & Archive Indexer',
-    detail: 'Tail-first 50,000-round archive index & deduplication ledger',
-    thresholdPct: 35,
+    id: 1,
+    title: 'Scene 1 · Carrier Deck Preflight',
+    headline: 'Mounting %LOCALAPPDATA% Storage & RAM Guardrails',
+    detail: 'Verifying 4.0 GB rolling archive quota, Chromium cache prune, and operator vault',
+    backdropSrc: COCKPIT_BACKDROP_SRC,
+    backdropPosition: 'center center',
+    thresholdPct: 38,
     audioStage: 1,
   },
   {
-    label: 'Indicator Warm-Up & Target Lock',
-    detail: 'Calibrating Wilder RSI, MACD (12/26/9), and SHTC gap residuals',
+    id: 2,
+    title: 'Scene 2 · Pilot Briefing & Session Mount',
+    headline: 'Clever Monkey Intercept Wing Standing By',
+    detail: 'Attaching persistent browser profile cookies & DPAPI site session auth',
+    backdropSrc: COCKPIT_POSTER_SRC,
+    backdropPosition: 'right 20%',
     thresholdPct: 68,
     audioStage: 1,
   },
   {
-    label: 'Weapons Clearance & Canvas Sync',
-    detail: 'Synchronizing cursor-anchored zoom & non-glare contrast tokens',
-    thresholdPct: 94,
+    id: 3,
+    title: 'Scene 3 · 4-Sensor Datalink & Radar Lock',
+    headline: 'Probing Host Latency, P95 Jitter & Feed Integrity',
+    detail: 'Calibrating P1 1.95x (T6/M9/C5) Vault Shield & Network Cautious interlocks',
+    backdropSrc: COCKPIT_BACKDROP_SRC,
+    backdropPosition: '25% center',
+    thresholdPct: 93,
     audioStage: 2,
   },
   {
-    label: 'Live Telemetry Strike Ready',
-    detail: 'Launching incremental dirty-gated cockpit loop',
+    id: 4,
+    title: 'Scene 4 · Fox Two — Live Metrics Armed',
+    headline: 'Locking Target Before Cashout Escape',
+    detail: 'Cross-fading into Chart Terminal & Analytics HUD',
+    backdropSrc: COCKPIT_POSTER_SRC,
+    backdropPosition: 'center top',
     thresholdPct: 100,
     audioStage: 3,
   },
@@ -83,10 +112,11 @@ const BOOT_STAGES: BootStage[] = [
 export const SplashScreen: React.FC<SplashScreenProps> = ({
   loadedRows,
   totalRows,
+  networkSnap,
   dark,
   onComplete,
 }) => {
-  const [progress, setProgress] = useState(20);
+  const [progress, setProgress] = useState(18);
   const [fadingOut, setFadingOut] = useState(false);
   const [badgeSrc, setBadgeSrc] = useState(COCKPIT_BADGE_SRC);
   const [backdropReady, setBackdropReady] = useState(true);
@@ -115,12 +145,12 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
 
   useEffect(() => {
     const start = performance.now();
-    const totalDuration = 2100;
+    const totalDuration = 3000;
     let raf = 0;
 
     const step = (now: number) => {
       const elapsed = now - start;
-      const pct = Math.min(100, Math.round(20 + (elapsed / totalDuration) * 80));
+      const pct = Math.min(100, Math.round(18 + (elapsed / totalDuration) * 82));
       setProgress(pct);
       if (pct < 100) {
         raf = requestAnimationFrame(step);
@@ -133,18 +163,17 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
     return () => cancelAnimationFrame(raf);
   }, []);
 
-  const activeStage =
-    BOOT_STAGES.find((s) => progress <= s.thresholdPct) ?? BOOT_STAGES[BOOT_STAGES.length - 1];
+  const activeScene =
+    MISSION_SCENES.find((s) => progress <= s.thresholdPct) ??
+    MISSION_SCENES[MISSION_SCENES.length - 1];
 
   useEffect(() => {
-    const stageNum: PilotCueStage =
-      progress >= 100 ? 3 : progress >= 78 ? 2 : 1;
-    audioRef.current?.triggerStage(stageNum);
-  }, [progress]);
+    audioRef.current?.triggerStage(activeScene.audioStage);
+  }, [activeScene.audioStage]);
 
   useEffect(() => {
     if (!fadingOut) return;
-    const t = window.setTimeout(onComplete, 260);
+    const t = window.setTimeout(onComplete, 280);
     return () => window.clearTimeout(t);
   }, [fadingOut, onComplete]);
 
@@ -153,9 +182,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
     setMuted(next);
     audioRef.current?.setMuted(next);
     if (!next) {
-      const stageNum: PilotCueStage =
-        progress >= 100 ? 3 : progress >= 78 ? 2 : 1;
-      audioRef.current?.triggerStage(stageNum);
+      audioRef.current?.triggerStage(activeScene.audioStage);
     }
   };
 
@@ -164,131 +191,171 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
     onComplete();
   };
 
-  const currentComms =
-    PILOT_STAGE_SPECS[progress >= 100 ? 3 : progress >= 78 ? 2 : 1];
+  const currentComms = PILOT_STAGE_SPECS[activeScene.audioStage];
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex flex-col items-center justify-center overflow-hidden px-4 py-6 transition-opacity duration-200 sm:px-6 ${
+      className={`fixed inset-0 z-50 flex flex-col items-center justify-center overflow-hidden px-4 py-6 transition-opacity duration-300 sm:px-6 ${
         fadingOut ? 'pointer-events-none opacity-0' : 'opacity-100'
-      } ${dark ? 'bg-[#080d18] text-[#e4e9f2]' : 'bg-[#0e172a] text-[#e4e9f2]'}`}
+      } ${dark ? 'bg-[#070d1a] text-[#f1f5f9]' : 'bg-[#0b1324] text-[#f1f5f9]'}`}
     >
-      {/* Full-Screen Atmospheric F-35 / Carrier / Pilot Backdrop */}
+      {/* Multi-Scene Cross-Fading Atmospheric Poster & F-35 Carrier Backdrop */}
       {backdropReady && (
         <img
-          src={COCKPIT_BACKDROP_SRC}
-          alt="The Cockpit F-35 Carrier Backdrop"
+          key={activeScene.id}
+          src={activeScene.backdropSrc}
+          alt={activeScene.title}
           onError={() => setBackdropReady(false)}
-          className="pointer-events-none absolute inset-0 h-full w-full scale-[1.02] object-cover object-center select-none"
+          style={{ objectPosition: activeScene.backdropPosition }}
+          className="pointer-events-none absolute inset-0 h-full w-full scale-[1.03] object-cover transition-all duration-700 select-none"
         />
       )}
 
-      {/* Calibrated Contrast Scrims for Dark & Light Theme Harmony */}
-      <div
-        className={`pointer-events-none absolute inset-0 ${
-          dark
-            ? 'bg-[radial-gradient(circle_at_50%_35%,rgba(14,23,44,0.42)_0%,rgba(7,12,24,0.82)_66%,rgba(4,7,15,0.94)_100%)]'
-            : 'bg-[radial-gradient(circle_at_50%_35%,rgba(226,232,240,0.22)_0%,rgba(15,23,42,0.72)_62%,rgba(9,14,28,0.9)_100%)]'
-        }`}
-      />
+      {/* Measured Dark Carrier Contrast Scrim */}
+      <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_50%_38%,rgba(11,22,44,0.48)_0%,rgba(7,13,26,0.84)_62%,rgba(4,8,16,0.96)_100%)]" />
 
-      {/* Frosted Obsidian Cockpit Launch Card */}
-      <div
-        className={`relative z-10 w-full max-w-lg rounded-2xl border p-6 shadow-[0_24px_64px_rgba(0,0,0,0.68)] backdrop-blur-md sm:p-8 ${
-          dark
-            ? 'border-amber-400/35 bg-[#0c1322]/84 text-[#e8eef8]'
-            : 'border-amber-300/45 bg-[#121c30]/82 text-[#f1f5f9]'
-        }`}
-      >
-        {/* Circular Primary System Badge + Exact Vertical Text Stack */}
-        <div className="flex flex-col items-center text-center">
-          <div className="relative flex h-40 w-40 items-center justify-center rounded-full border-2 border-amber-400/55 bg-[#080e1c]/95 p-1.5 shadow-[0_0_38px_rgba(37,99,235,0.34),0_0_18px_rgba(245,158,11,0.2)] sm:h-44 sm:w-44">
-            <img
-              src={badgeSrc}
-              alt="The Cockpit Armageddon v15.3 Primary Badge"
-              onError={() => {
-                if (badgeSrc !== COCKPIT_BADGE_FALLBACK_URI) {
-                  setBadgeSrc(COCKPIT_BADGE_FALLBACK_URI);
-                }
-              }}
-              className="h-full w-full rounded-full object-contain"
-            />
+      {/* Central Frosted Mission Launch Card */}
+      <div className="relative z-10 w-full max-w-2xl rounded-2xl border border-amber-400/35 bg-[#091122]/88 p-6 shadow-[0_24px_72px_rgba(0,0,0,0.75)] backdrop-blur-md sm:p-7">
+        {/* Scene Indicator Strip */}
+        <div className="mb-4 flex items-center justify-between gap-3 border-b border-sky-400/20 pb-3 text-xs">
+          <span className="font-mono-num font-bold tracking-wider text-sky-400 uppercase">
+            {activeScene.title}
+          </span>
+          <div className="flex items-center gap-1.5" aria-label="Mission scene progress">
+            {MISSION_SCENES.map((s) => (
+              <span
+                key={s.id}
+                className={`h-1.5 rounded-full transition-all duration-300 ${
+                  s.id === activeScene.id
+                    ? 'w-7 bg-amber-400'
+                    : progress > s.thresholdPct
+                    ? 'w-3 bg-emerald-400'
+                    : 'w-3 bg-slate-700'
+                }`}
+              />
+            ))}
           </div>
-
-          {/* 1. Primary System Title */}
-          <h1 className="mt-4 text-2xl font-black tracking-[0.08em] text-white drop-shadow-[0_2px_10px_rgba(0,0,0,0.7)] sm:text-[28px]">
-            THE COCKPIT
-          </h1>
-
-          {/* 2. System Motto */}
-          <p className="mt-1 text-xs font-extrabold tracking-[0.18em] text-amber-400 drop-shadow-[0_1px_8px_rgba(245,158,11,0.3)] sm:text-[13px]">
-            WE LOCK, WE STRIKE, IT NEVER ESCAPES.
-          </p>
-
-          {/* 3. Explicit Version Number / Label */}
-          <p className="mt-1.5 text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-300">
-            Armageddon v15.3 · Version 15.3
-          </p>
         </div>
 
-        {/* 4. Initialization Status & Progress */}
-        <div className="mt-5 space-y-3">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-semibold text-slate-100">{activeStage.label}</span>
-            <span className="font-mono-num font-bold text-sky-400">{progress}%</span>
+        {/* Hero Visual Row: F-35 Circular Badge + Clever Monkey Pilot Frame */}
+        <div className="grid grid-cols-1 items-center gap-5 sm:grid-cols-[auto_1fr]">
+          <div className="flex flex-col items-center">
+            <div className="relative flex h-32 w-32 items-center justify-center rounded-full border-2 border-amber-400/60 bg-[#070d1a] p-1.5 shadow-[0_0_32px_rgba(0,210,255,0.28),0_0_16px_rgba(245,158,11,0.22)]">
+              <img
+                src={badgeSrc}
+                alt="The Cockpit Armageddon v15.3 Primary Badge"
+                onError={() => {
+                  if (badgeSrc !== COCKPIT_BADGE_FALLBACK_URI) {
+                    setBadgeSrc(COCKPIT_BADGE_FALLBACK_URI);
+                  }
+                }}
+                className="h-full w-full rounded-full object-contain"
+              />
+            </div>
           </div>
 
-          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800/90">
+          <div className="text-center sm:text-left">
+            <div className="text-[11px] font-bold tracking-[0.22em] text-sky-400 uppercase">
+              Armageddon v15.3 · Clever Monkey Edition
+            </div>
+            <h1 className="font-display-cockpit mt-0.5 text-3xl font-extrabold tracking-wide text-white sm:text-4xl">
+              THE COCKPIT
+            </h1>
+            <p className="mt-0.5 text-xs font-extrabold tracking-[0.16em] text-amber-400">
+              WE LOCK. WE STRIKE. IT NEVER ESCAPES.
+            </p>
+            <p className="mt-2 text-sm font-semibold text-slate-100">{activeScene.headline}</p>
+            <p className="mt-0.5 text-xs text-slate-300">{activeScene.detail}</p>
+          </div>
+        </div>
+
+        {/* Progress Telemetry Bar */}
+        <div className="mt-5 space-y-2.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-mono-num text-slate-300">
+              Archive Hydrated: {loadedRows.toLocaleString()} / {totalRows.toLocaleString()} rounds
+            </span>
+            <span className="font-mono-num font-bold text-[#00d2ff]">{progress}%</span>
+          </div>
+
+          <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-blue-600 via-sky-400 to-amber-400 transition-[width] duration-75"
+              className="h-full rounded-full bg-gradient-to-r from-blue-600 via-[#00d2ff] to-amber-400 transition-[width] duration-75"
               style={{ width: `${progress}%` }}
             />
           </div>
+        </div>
 
-          <div className="text-xs leading-relaxed text-slate-300">
-            {activeStage.detail} ·{' '}
-            <span className="font-mono-num font-semibold text-sky-300">
-              {loadedRows.toLocaleString()} / {totalRows.toLocaleString()} rounds
-            </span>
+        {/* Live Preflight Readout Grid: Storage, RAM Guard, Datalink Strength */}
+        <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <div className="rounded-lg border border-slate-700/70 bg-[#070d1a]/80 px-3 py-2 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-300">
+              <HardDrive className="h-3.5 w-3.5 text-amber-400" />
+              Storage Sandbox
+            </div>
+            <div className="font-mono-num mt-1 text-[11px] text-slate-400">
+              %LOCALAPPDATA%\TheCockpit · 4 GB cap
+            </div>
           </div>
 
-          {/* Staged Fighter-Pilot Radio Comms Strip */}
-          <div className="rounded-lg border border-sky-400/25 bg-[#070d1b]/80 px-3 py-2.5">
-            <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-wider text-sky-400">
+          <div className="rounded-lg border border-slate-700/70 bg-[#070d1a]/80 px-3 py-2 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-300">
+              <Cpu className="h-3.5 w-3.5 text-sky-400" />
+              RAM Allocation Guard
+            </div>
+            <div className="font-mono-num mt-1 text-[11px] text-slate-400">
+              1400 MB Scraper / 950 MB UI cap
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-700/70 bg-[#070d1a]/80 px-3 py-2 text-xs">
+            <div className="flex items-center gap-1.5 font-semibold text-slate-300">
+              <Wifi
+                className={`h-3.5 w-3.5 ${
+                  networkSnap.posture === 'NET_GREEN'
+                    ? 'text-emerald-400'
+                    : networkSnap.posture === 'NET_CAUTIOUS'
+                    ? 'text-amber-400'
+                    : 'text-red-400'
+                }`}
+              />
+              Datalink Sensor ({networkSnap.score}%)
+            </div>
+            <div className="font-mono-num mt-1 text-[11px] text-slate-400">
+              {networkSnap.posture} · {networkSnap.rttEwmaMs}ms RTT
+            </div>
+          </div>
+        </div>
+
+        {/* Radio Comms Transcript + Scene Checklist */}
+        <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="rounded-lg border border-sky-400/25 bg-[#070d1a]/85 px-3 py-2.5">
+            <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-[#00d2ff] uppercase">
               <span className="inline-flex items-center gap-1.5">
-                <Radio className="h-3 w-3 animate-pulse" />
+                <Radio className="h-3 w-3" />
                 {currentComms.callsign}
               </span>
               <span className="text-slate-400">
-                {muted
-                  ? 'MUTED'
-                  : !audioUnlocked
-                  ? 'CLICK TO UNLOCK AUDIO'
-                  : 'RADIO ACTIVE'}
+                {muted ? 'MUTED' : !audioUnlocked ? 'CLICK FOR AUDIO' : 'COMMS LIVE'}
               </span>
             </div>
-            <div className="mt-1 font-mono-num text-[11px] text-sky-100">
+            <div className="font-mono-num mt-1 text-[11px] leading-snug text-sky-100">
               {currentComms.transcript}
             </div>
           </div>
 
-          {/* Compact Stage Checklist */}
-          <div className="grid grid-cols-1 gap-1.5 rounded-lg border border-slate-700/70 bg-[#091020]/75 p-3 text-xs sm:grid-cols-2">
-            {BOOT_STAGES.map((stage) => {
-              const done = progress >= stage.thresholdPct;
+          <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-700/70 bg-[#070d1a]/85 p-2.5 text-[11px]">
+            {MISSION_SCENES.map((scene) => {
+              const done = progress >= scene.thresholdPct;
               return (
-                <div key={stage.label} className="flex items-center gap-2">
+                <div key={scene.id} className="flex items-center gap-1.5">
                   {done ? (
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                   ) : (
                     <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
                   )}
-                  <span
-                    className={`truncate ${
-                      done ? 'font-semibold text-white' : 'text-slate-300'
-                    }`}
-                  >
-                    {stage.label}
+                  <span className={`truncate ${done ? 'font-semibold text-white' : 'text-slate-300'}`}>
+                    {scene.title.replace(/^Scene \d+ · /, '')}
                   </span>
                 </div>
               );
@@ -296,29 +363,33 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({
           </div>
         </div>
 
-        {/* Footer Controls: Audio Mute Toggle + 0ms Enter Cockpit */}
+        {/* Footer Controls */}
         <div className="mt-5 flex items-center justify-between gap-3">
           <button
             type="button"
             onClick={handleToggleMute}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-600/70 bg-slate-900/80 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:border-slate-500 hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-600/80 bg-slate-900/90 px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-slate-800"
           >
             {muted ? (
               <VolumeX className="h-3.5 w-3.5 text-rose-400" />
             ) : (
-              <Volume2 className="h-3.5 w-3.5 text-sky-400" />
+              <Volume2 className="h-3.5 w-3.5 text-[#00d2ff]" />
             )}
             {muted ? 'Radio Audio: OFF' : 'Radio Audio: ON'}
           </button>
 
-          <button
-            type="button"
-            onClick={handleEnterCockpit}
-            className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-bold text-white shadow-[0_4px_16px_rgba(37,99,235,0.45)] transition hover:bg-blue-500"
-          >
-            Enter Cockpit
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex items-center gap-2 text-xs text-slate-300">
+            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+            <span className="hidden sm:inline">Vault Shield 50% Active</span>
+            <button
+              type="button"
+              onClick={handleEnterCockpit}
+              className="ml-2 inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-4 py-1.5 text-xs font-bold text-white shadow-[0_4px_16px_rgba(37,99,235,0.45)] transition hover:bg-blue-500"
+            >
+              Enter Cockpit
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

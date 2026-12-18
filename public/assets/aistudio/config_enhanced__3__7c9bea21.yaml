@@ -1,0 +1,789 @@
+# =============================================================================
+#  ARMAGEDDON SUPREME v15.2 — UNIFIED PRODUCTION CONFIG (REFINED)
+#  Compatible with: betting_manager.py (enhanced) AND betting_manager_fixed.py
+# =============================================================================
+# Design locks (leak-proof research + live log audits):
+#   • T anchor 5, floor 4 (normal), ceiling 7  →  M = max(6, 15-T) full cold cover
+#   • Sequence LOCK: never shrink M mid-martingale; CRA abort_active_on_high=false
+#   • Base P2: quality_gated + fixed_depth ≤ 2; high odds only via isolated hunter purses
+#   • Hunter A (5–10x): budget-capped, depth-1; live with hard purse (promote path)
+#   • Hunter B (20–50x): separate smaller purse; 100/250 stay research/shadow only
+#   • Soft clock :40–:48 is a mild score tilt — never a hard fire gate
+#   • Precision modules: dampen-only (no upsize that breaks ladder geometry)
+# =============================================================================
+
+data_dir: round_data
+game_url: "https://ke.sportpesa.com/en/casino/aviator"
+headless: false
+poll_interval: 0.15
+post_crash_delay: 3.0
+memory_flush_interval: 200
+no_crash_reload: 160.0
+round_end_timeout: 120.0
+round_stale_after: 100.0
+container_timeout: 15.0
+first_crash_timeout: 120.0
+eval_timeout_base: 3.0
+eval_timeout_max: 8.0
+reload_cmd_timeout: 25.0
+silence_threshold: 160.0
+reload_grace_period: 55.0
+
+browser:
+  game_url: "https://ke.sportpesa.com/en/casino/aviator"
+  headless: false
+  user_data_dir: profile
+  reset_browser_profile: false
+  round_end_timeout: 120.0
+  poll_interval: 0.15
+  memory_flush_interval: 200
+  data_dir: round_data
+
+bot:
+  auto_bet: true
+  dry_run: true                         # Set false for live money
+  dry_run_balance: 10000.0
+  start_bet_amount: 1.0                 # Unit base — scale via N (not a fixed 12)
+  min_stake: 1.0
+  integer_stakes_only: true
+  bare_min_balance: 100.0
+  base_capital_unit: 64.0
+  max_start_stake: 12.0
+  max_bet_amount: 12276.0
+  daily_profit_target: 18565.1
+  max_daily_loss: -14852.08
+  sec_reserve_rounds: 10
+  sec_reserve_unit: 10.0
+  poll_interval: 0.15
+  post_round_delay: 1.0
+  memory_limit_mb: 1200.0
+  enable_health_server: true
+  health_port: 8080
+  data_dir: round_data
+  auto_reload_config: true
+  version: 15.2.0
+  auto_scale_stake: true
+  auto_scale_reference: 1682.0
+  auto_scale_max_units: 20
+  auto_scale_max_start: 0.0
+  stake_scaling_enabled: true
+  max_scaled_stake: 12.0
+
+strategy:
+  T: 5
+  M: 10
+  base_T: 5
+  base_M: 11
+  min_T: 2
+  t_low_cover_kappa: 1.0
+  t_low_max_unit: 2
+  max_T: 7
+  max_cooldown_rounds: 8
+  overload_entry_threshold: 0.85
+  base_stake: 1.0
+  base_unit: 1.0
+  profit_target: 18565.1
+  stop_loss: -14852.08
+  pure_martingale: false
+  adjuster_locked: false
+  dynamic_t: true
+  dynamic_m: true
+  nro_dynamic_t_m: true
+  nro_t_min: -2
+  nro_t_max: 2
+  nro_m_min: -1
+  nro_m_max: 1
+  T_range: [2, 7]
+  M_range: [6, 12]
+  regime_smoothing_alpha: 0.2
+  min_multiplier_target: 2.0
+  hist_max_cold: 15
+  M_cover_rule: "max(6, hist_max_cold - T + 1)"
+
+t_regime_policy:
+  enabled: true
+  low_T_floor: 2
+  normal_floor: 4
+  hot_floor: 2
+  max_step_down: 2
+  prefer_t4_before_t2: true
+  require_full_cover: true
+  safe_actions:
+    - EXPLOIT_AGGRESSIVE
+    - EXPLOIT_MILD
+    - STANDARD
+  unsafe_actions:
+    - DEFEND
+  unsafe_quadrant_substrings:
+    - COLD
+    - DEFEND
+    - OVERLOAD
+  safe_quadrant_substrings:
+    - HOT
+    - EQUILIBRIUM
+    - EXPLOIT
+
+control:
+  panel1_enabled: true
+  panel2_enabled: true
+  panel2_mode: tail_momentum
+  tail_momentum:
+    enabled: true
+    threshold: 10.0
+    target: auto
+    stake: 1.0
+    cluster_size: 2
+    shadow_mode: true
+    standalone_queue: true
+    governor_risk_gated: true
+  recovery_enabled: true
+  max_recovery_stake: 50.0
+  secondary_target_mode: dynamic
+  sec_target_min: 1.5
+  sec_target_max: 3.0
+  sec_loss_cooldown_rounds: 5
+  sec_consecutive_hits_required: 2
+  sec_requalify_window: 5
+  sec_requalify_hits: 3
+  sec_min_strength: 0.50
+  sec_block_on_overload: true
+  sec_max_cold_in_window: 2
+  sec_cold_window: 5
+  sec_min_rounds_between_chains: 6
+  sec_pending_recovery_cap_units: 3.0
+  sec_require_primary_idle: false
+  sec_max_primary_step_allowed: 2
+  sec_primary_active_stake_mult: 0.5
+  profit_retain_fraction: 0.5
+  auto_roll_forward: true
+  sec_profit_retain_fraction: 0.5
+  sec_martingale_compound_steps: 1
+  initial_reserved_profit: 0.0
+  p1_to_vault_fraction: 0.5
+  p1_to_p2_fraction: 0.25
+  p2_generation_budget: 0.0
+  p2_compounding:
+    enabled: true
+    chain_mode: quality_gated
+    compound_extra_hits_required: 1
+    compound_min_sma5: 1.35
+    compound_min_crash: 2.0
+    mode: refined
+    target_mode: dynamic
+    fixed_target: 2.0
+    min_target: 2.0
+    max_target: 3.0
+    depth_mode: fixed
+    fixed_depth: 1
+    min_depth: 1
+    max_depth: 2
+    reinvest_fraction: 0.5
+    base_seed_stake: 1.0
+    min_confidence_to_continue: 0.55
+    skip_on_mild_hazard: true
+    early_take_profit_on_deterioration: true
+    cooldown_after_loss: 5
+    waiting_timeout_rounds: 12
+    allow_compound_after_win: true
+  p2_near3_cluster:
+    enabled: true
+    min_cluster: 2
+    apply_when_T_in: [2, 3, 4, 5, 6]
+    soft_arm_p2: true
+    budget_stake_mult: 1.3
+    telegram: true
+  p2_recovery:
+    near_t_enabled: true
+    near_t_min_pending_units: 2.0
+    max_absorb_fraction_of_unit: 0.25
+    max_absorb_fraction_step0: 0.25
+  balance_reconcile_delay: 2.5
+  spike_detection_threshold: 25.0
+  balance_spike_threshold: 0.25
+  drawdown_threshold: 0.75
+  drawdown_scale: 0.8
+  adoption_margin_rel: 0.05
+  deep_sequence_alert_threshold: 0.25
+  min_win_prob_for_entry: 0.45
+
+confidence:
+  allow_upsize: false
+  max_multiplier: 1.0
+  min_multiplier: 0.7
+  stake_multipliers:
+    threshold_high: 0.65
+    high: 1.0
+    threshold_medium: 0.55
+    medium: 1.0
+    threshold_low: 0.45
+    low: 0.85
+  recovery:
+    absorb_threshold_high: 0.62
+    absorb_high_pct: 0.75
+    absorb_threshold_medium: 0.5
+    absorb_medium_pct: 0.4
+
+chaos:
+  enabled: true
+  allow_upsize: false
+  boost_threshold_high: 0.7
+  boost_threshold_med: 0.58
+  defend_threshold: 0.4
+  max_boost_pct: 0.0
+  soft_double_enabled: true
+  soft_double_min_step: 4
+  soft_double_multiplier: 0.8
+  step_dampen_multiplier: 0.95
+  dampen_high_mult: 0.95
+  dampen_med_mult: 0.92
+  dampen_low_mult: 0.85
+  dampen_extreme_mult: 0.80
+  lock_mult_in_sequence: true
+
+cold_monitor:
+  enabled: true
+  retrain_interval: 180
+  min_samples_for_training: 25
+  high_risk_threshold_6: 0.35
+  high_risk_threshold_9: 0.2
+  high_risk_threshold_12: 0.08
+  stake_reduce_mult_6: 0.85
+  stake_reduce_mult_9: 0.7
+  stake_reduce_mult_12: 0.5
+  stake_hot_boost_mult: 1.0
+  t_raise_for_9: 1
+  t_raise_for_12: 2
+  min_safe_t: 4
+  max_safe_t: 7
+  class5_signal: true
+  min_ngram: 3
+  max_ngram: 6
+  storage_path: cold_streak_model.json
+
+precision_intelligence:
+  enabled: true
+  allow_upsize: false
+  max_multiplier: 1.0
+  min_multiplier: 0.7
+  p2_force_on_depth_conf: false
+  p2_pattern_hard_pass: false
+  p2_pattern_soft_min_confidence: 0.6
+  clamp_mid_ladder_to_pure_double: true
+
+kelly:
+  enabled: true
+  apply_to: p1_unit_only
+  fractional_kelly: 0.25
+  edge_prior: 0.04
+  edge_source: blend
+  edge_cap: 0.1
+  live_pf_window_sequences: 50
+  blend_prior_weight: 20.0
+  baseline_hit_prob: 0.485
+  calibration_prior_weight: 20.0
+  allow_entry_defensive_scale: true
+  entry_defensive_floor: 0.7
+  min_unit: 1.0
+  ladder_coverage: 0.92
+
+validation:
+  walk_forward_window: 300
+  min_samples: 30
+  defensive_precision_threshold: 0.42
+
+drawdown:
+  threshold: 0.1
+  min_scale: 0.5
+  multiplier: 2.0
+
+vatar:
+  enabled: true
+  persistence_required: 2
+  persistence_window: 3
+  class_j_min_freq: 0.1
+
+ensemble:
+  enabled: true
+  fast_window: 5
+  slow_window: 20
+  outlier_cap: 5.0
+
+timing:
+  backtest_interval_hours: 128.0
+
+backtest:
+  T_range: [4, 7]
+  M_range: [7, 8, 9, 10, 11]
+  min_history: 200
+  adoption_margin: 10.0
+  adoption_margin_rel: 0.05
+
+telegram:
+  enabled: true
+  bot_token: ""
+  chat_id: ""
+  alert_chat_id: ""
+  admin_user_ids: []
+  poll_interval: 2.0
+
+secondary_telegram:
+  enabled: false
+  bot_token: ""
+  chat_id: ""
+  alert_chat_id: ""
+  allowed_chat_ids: []
+  open_registration: false
+  poll_interval: 2.0
+  allowed_commands:
+    - "/status"
+    - "/stats"
+    - "/summary"
+    - "/forecast"
+    - "/roadmap"
+    - "/solvency"
+    - "/equity"
+    - "/help"
+    - "/start"
+    - "/disparity"
+    - "/precursor"
+  allowed_alerts:
+    wins_only: true
+    losses: false
+    take_profit: true
+    stop_loss: false
+    daily_summary: true
+    hourly_status: false
+    system_status: true
+    min_win_profit: 0.0
+
+f35_cockpit_broadcast:
+  enabled: false
+  channel_link: "https://t.me/f35_cockpit_signals"
+  bot_token: ""
+  channel_id: ""
+  broadcast_live_bets: true
+  broadcast_wins: true
+  broadcast_losses: false
+  broadcast_session_resets: true
+  include_dashboard_url: true
+  dashboard_web_url: "http://localhost:5000"
+  channels:
+    - name: "vip_private"
+      channel_id: ""
+      bot_token: ""
+      delay_seconds: 0
+      events: ["BET", "WIN", "LOSS"]
+      min_stake_to_broadcast: 0.0
+      include_dashboard_url: true
+    - name: "public_free"
+      channel_id: "@f35_cockpit_signals"
+      bot_token: ""
+      delay_seconds: 30
+      events: ["WIN"]
+      min_stake_to_broadcast: 1.0
+      include_dashboard_url: false
+
+alerts:
+  high_win_threshold: 10.0
+  cold_streak_threshold: 5
+  tail_risk_breaker_misses: 6
+  depth_alert_threshold: 4
+  balance_update_interval_rounds: 5
+
+email:
+  enabled: false
+  smtp_server: smtp.gmail.com
+  smtp_port: 587
+  use_tls: true
+  sender_email: ""
+  sender_password: ""
+  recipients: []
+
+logging:
+  level: INFO
+  file: betting_manager.log
+  save_rounds_json: true
+
+injector:
+  enabled: true
+  trigger_after_losses: 2
+  trigger_min: 2
+  trigger_max: 7
+  injection_budget_fraction: 0.15
+  max_inject_frac_of_next_stake: 0.40
+  shortfall_relief_fraction: 0.35
+  pressure_threshold: 0.75
+  inject_early_step: 2
+  path_support_enabled: true
+  path_support_frac: 0.20
+  path_support_min_remaining: 3
+  t_low_early_step: 1
+  t_low_path_frac: 0.12
+  t_low_max_T: 3
+  residual_trigger_enabled: true
+  residual_trigger_k: 3
+  residual_min_step: 2
+  residual_preferred_max_step: 4
+  residual_after_high_depth: 3
+  residual_pressure_threshold: 0.55
+  start_stake: 2.0
+  max_injection_bets: 4
+  scale_with_balance: true
+  reference_total_capital: 2500.0
+  reference_primary_capital: 1500.0
+  min_balance_required: 500.0
+  safety_buffer: 5.0
+  min_scale: 0.5
+  max_scale: 4.0
+  max_stake_policy: abort_sequence
+  allow_stop_loss_widening: false
+  stop_loss_multiplier: 1.5
+  intelligence:
+    enabled: true
+    adaptive_trigger_enabled: true
+    adaptive_boost_enabled: true
+    adaptive_reserve_enabled: false
+    trigger_min: 2
+    trigger_max: 7
+    boost_min: 0.85
+    boost_mid: 1.2
+    boost_max: 1.5
+    envelope_min: 0.85
+    envelope_max: 1.3
+    weights:
+      composite_strength: 0.25
+      nro_disparity: 0.2
+      depth_confidence: 0.15
+      seq_pattern_prob: 0.15
+      chaos_confidence: 0.1
+      markov_p_hot: 0.1
+      cold_risk_inverse: 0.05
+
+governor:
+  enabled: true
+  state_path: calibration_state.json
+  model_path: adaptive_governor_state.json
+  gap_threshold_seconds: 180
+  rounds_per_hour_assumed: 180
+  csg:
+    enabled: true
+    fire_sigma: 2.5
+    release_sigma: 1.0
+    hysteresis_rounds: 20
+    defense_trigger_hours: 66.0
+    cold_risk_threshold: 1.5
+    release_trigger_hours: 99.0
+    release_risk_threshold: 0.75
+    max_fire_duration_hours: 48.0
+    max_fire_duration_rounds: 10000
+  hsg:
+    enabled: true
+    fire_sigma: 2.5
+    release_sigma: 1.0
+    hysteresis_rounds: 20
+    hot_target_hours: 12.0
+    hot_risk_threshold: 1.5
+    release_target_hours: 24.0
+    release_risk_threshold: 0.75
+    max_fire_duration_hours: 48.0
+    max_fire_duration_rounds: 10000
+  warm_start:
+    base_rounds: 96
+    anchor_size: 100
+  calibration:
+    recalibrate_every_rounds: 1000
+    save_state_every_rounds: 10000
+    decay_fire_penalty_every_rounds: 1000
+    fire_penalty_decay_rate: 0.1
+
+capital_risk_authority:
+  enabled: true
+  shadow_mode: false
+  policy_version: 2.1.0
+  abort_active_on_high: false
+  budget_normal: 1.0
+  budget_watch: 0.75
+  budget_elevated: 0.5
+  budget_high: 0.25
+  budget_extreme: 0.0
+  min_stake: 1.0
+  max_sequence_depth: 12
+  min_coverage_ratio: 1.2
+  elevated_drawdown: 0.28
+  high_drawdown: 0.35
+  freeze_drawdown: 0.45
+  active_inject_headroom_frac: 0.4
+
+nro:
+  enabled: true
+  tier3_enabled: true
+  tier4_enabled: true
+  tier3_min_p_ge_2x: 0.42
+  tier4_min_head_samples: 50
+  soft_panel2_gate: true
+  shadow_log: true
+
+dashboard:
+  port: 5000
+  prefer_live_status: true
+  status_file: betting_status.json
+  signal_file: signal_state.json
+
+chat_rain:
+  enabled: true
+  observe_only: true
+  min_wager_5m: 250.0
+  window_seconds: 300
+  poll_cooldown_s: 8.0
+  claim_cooldown_s: 45.0
+  fail_cooldown_s: 90.0
+  open_chat_if_needed: true
+  close_chat_after: false
+  stealth_min_ms: 400
+  stealth_max_ms: 1200
+  require_live_stakes: true
+
+settlement_guard:
+  enabled: true
+  stake_tolerance_kes: 0.5
+  stake_tolerance_pct: 0.05
+  balance_tolerance_kes: 1.0
+  balance_tolerance_pct: 0.25
+  credit_confirm_max_rounds: 3
+  freeze_gap_kes: 50.0
+  freeze_after_unconfirmed: 3
+  strict_on_dry_run: false
+
+intelligence:
+  enabled: true
+  spell:
+    enabled: true
+    shadow_mode: true
+    apply_to_injector: true
+    apply_t_floor_hint: true
+    cold_threshold: 2.0
+    window: 500
+    min_samples: 40
+    sigma_inject_threshold: 1.6
+    sigma_t_floor_threshold: 1.8
+    t_floor_min: 2
+    t_floor_max_suggested: 4
+    warm_start: true
+    data_dir: round_data
+  fusion:
+    enabled: true
+    shadow_mode: true
+    min_confidence: 0.15
+    veto_score: -0.55
+    entry_score: 0.12
+    weights:
+      A1_SPELL: 0.12
+      A3_NRO: 0.14
+      A4_HAZARD: 0.14
+      A5_TRAJECTORY: 0.10
+      A6_WHALE: 0.08
+      A7_OVERLOAD: 0.10
+      A9_P2_QUALITY: 0.07
+      A10_EV: 0.08
+      A11_GAP_OVERDUE: 0.10
+      A12_MARKOV: 0.10
+    weight_floor:
+      A1_SPELL: 0.12
+      A11_GAP_OVERDUE: 0.10
+      A12_MARKOV: 0.10
+  gap_markov:
+    enabled: true
+    cold_threshold: 2.0
+    cold_classes: [4, 5, 6, 7, 8]
+    hot_classes: [2]
+    overdue_soft: 1.5
+    overdue_strong: 2.5
+    markov_size_mult_high: 1.0
+    markov_size_mult_low: 0.85
+    markov_p_next1_threshold: 0.52
+    theoretical_cold_gap:
+      5: 121.8
+      6: 239.4
+      7: 470.9
+      8: 926.0
+    theoretical_hot_gap:
+      2: 16.0
+  tail_renewal:
+    enabled: true
+    thetas: [10.0, 20.0, 50.0]
+    z_soft: 1.0
+    z_strong: 1.75
+    min_samples: 8
+    prior_mu:
+      10.0: 10.3
+      20.0: 35.0
+      50.0: 100.0
+  online_learning:
+    enabled: true
+    shadow_mode: true
+    weight_step: 0.01
+    weight_min: 0.03
+    weight_max: 0.14
+    window: 40
+    promote_min_rounds: 20
+    require_improvement: true
+  precision:
+    knobs_enabled: true
+    telegram_intel: true
+    t_soft_delay_enabled: true
+    size_mult_min: 0.85
+    size_mult_max: 1.05
+    p2_min_p_hat: 0.48
+    p2_hard_min_p_hat: 0.40
+    p2_block_primary_step: 2
+    p2_prefer_recent_break: true
+    p2_unit_ratio: 0.35
+    p2_max_seed: 50.0
+    t2_unit_recovery: true
+    t2_max_T: 2
+    t2_unit_floor: 5.0
+    t2_unit_fraction: 1.0
+    t2_cover_kappa: 1.05
+    t2_max_balance_frac: 0.85
+    t2_forbid_if_unfunded: true
+    unit_scale_enabled: true
+    unit_scale_kappa: 1.05
+    unit_scale_balance_frac: 0.85
+    unit_scale_grid: [1, 2, 3, 5, 8, 11, 13, 17, 20, 24, 30, 40, 50]
+    se_soft_near_t: true
+    se_soft_size_mult: 0.9
+    se_soft_streak_margin: 2
+    post_deep_cold_depth: 5
+    post_deep_cold_rounds: 8
+    post_deep_t_min: 4
+    post_deep_t_floor_rounds: 8
+    post_deep_inject_urgency: 0.7
+    ledger_path: analysis_report/decision_ledger.csv
+    log_gap_markov: true
+    whale_soft_enabled: true
+    whale_min_count: 2
+    whale_size_mult: 1.04
+    overload_soft_near_t: true
+    overload_soft_size_mult: 0.90
+    overload_soft_streak_margin: 2
+
+# =============================================================================
+# P2-HUNTER — controlled aggression (isolated purses; never fund from P1 ladder)
+# =============================================================================
+p2_hunter:
+  enabled: true
+  shadow_mode: false                    # LIVE Hunter A (5–10x) with hard purse caps
+  telegram_shadow: true
+  budget_frac: 0.03
+  budget_absolute_cap: 1000.0
+  unit: 10.0
+  unit_cap: 50.0
+  scale_unit_with_balance: true
+  scale_reference: 2500.0
+
+  target_min: 5.0
+  target_max: 10.0                      # NOT 500 — A is precision 5–10 only
+  max_compound_depth: 1
+  compound_mode: full_win
+  compound_gap_rounds: 3
+  cooldown_after_loss: 12
+  cooldown_after_full_chain: 18
+  shadow_cooldown_rounds: 3
+  max_fires_per_session: 16
+
+  min_cold_break_len: 5
+  arm_cold_depth_min: 5
+  arm_cold_depth_max: 9
+  prefer_depth_peak: [6, 7, 8]
+  prefer_break_lens: [5, 6, 7, 8]
+  allow_deep_break_arm: true
+
+  score_threshold: 0.52
+  score_threshold_peak_depth: 0.48
+  min_p_hat: 0.44
+  min_p_hat_break5: 0.42
+  arm_without_fusion: true
+  min_rounds_between_entries: 4
+  block_if_p1_step: 3
+  shadow_log_would_win: true
+  yield_to_base_p2: true
+
+  w_renewal: 0.40
+  w_fusion: 0.25
+  w_depth_band: 0.20
+  w_dist_ma: 0.15
+  w_rsi: 0.10
+  w_bet_surge: -0.10
+
+  soft_clock_enabled: true
+  soft_hour_start: 14
+  soft_hour_end: 19
+  soft_minute_lo: 40
+  soft_minute_hi: 48
+  soft_clock_weight: 0.12
+  w_threshold: 0.12
+
+  density_peak:
+    enabled: true
+    dirichlet_alpha: 1.0
+    lift_cap: 4.0
+    w_minute: 0.45
+    w_hour: 0.25
+    w_overdue: 0.30
+    z_soft: 1.0
+    min_gap_samples: 8
+    gap_window: 200
+    static_bootstrap: true
+
+  threshold_intel:
+    enabled: true
+    min_seen: 500
+    w_ev: 0.40
+    w_conf: 0.25
+    w_geo: 0.30
+    w_risk: 0.15
+    edge_floor: 0.00
+    dominance_margin: 0.05
+    require_calibrated_for_stepup: true
+    grid_a: [5.0, 6.0, 7.0, 8.0, 10.0]
+    grid_b: [20.0, 25.0, 30.0, 50.0]
+
+  renewal_enabled: true
+  renewal_shadow_only: true
+  renewal_z_min: 1.25
+  renewal_z_strong: 1.75
+  renewal_allow_without_break: false
+  renewal_break_recency: 3
+
+  hunter_b_enabled: true
+  hunter_b_shadow_mode: true
+  hunter_b_budget_frac: 0.01
+  hunter_b_budget_cap: 400.0
+  hunter_b_unit: 5.0
+  hunter_b_unit_cap: 25.0
+  hunter_b_target_20: 20.0
+  hunter_b_target_50: 50.0
+  hunter_b_target_50_score: 0.85
+  hunter_b_score_threshold: 0.72
+  hunter_b_score_scale: 0.92
+  hunter_b_min_depth: 7
+  hunter_b_max_compound_depth: 1
+  hunter_b_max_fires_per_session: 4
+  hunter_b_cooldown_after_loss: 20
+  promote_b_over_a: false
+
+  target_mode: auto
+  target_fixed: 5.0
+  hunter_b_target_mode: auto
+  hunter_b_target_min: 20.0
+  hunter_b_target_max: 50.0
+  hunter_b_target_fixed: 20.0
+  hunter_b_trans_boost: 1.12
+  hunter_b_trans_cut: 0.90
+  hunter_b_min_trans_score: 0.30
+
+  high_crash_threshold: 50.0
+  mid_crash_threshold: 25.0
+  transition_window: 32
+  hc_ma_window: 20
+  w_transition: 0.12

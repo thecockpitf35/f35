@@ -1,0 +1,206 @@
+Executive Verdict: Why Right-Triangle Geometry Is a Post-Hoc Descriptor, Not a Live Entry Signal
+Across the 105,539-round archive (round_data/all_rounds.jsonl), 
+≥
+100
+x
+≥100x peaks occur 958 times—an empirical base rate of 0.9077% (
+≈
+1
+≈1 in 
+110.2
+110.2 rounds), closely matching the 0.97% theoretical baseline. In triangle_100x_report.json, the candidate optimal_height_H_star at 
+𝐻
+=
+20.0
+H=20.0 (
+𝑛
+=
+4
+,
+082
+n=4,082 events, 
+3.868
+%
+3.868% share) yields a next-5-round 
+≥
+100
+x
+≥100x rate of 4.875% and a lift of 1.094x over null, with 
+𝑝
+=
+0.37239
+p=0.37239—statistically indistinguishable from random noise.   
+triangle_100x_chart_points.json
++ 2
+
+Crucially, a right triangle in 
+(
+Δ
+𝑥
+rounds
+,
+log
+⁡
+10
+𝑀
+)
+(Δx 
+rounds
+​
+ ,log 
+10
+​
+ M) space cannot be closed until the peak round occurs. Using the peak height y_top to define dy_log, hyp_norm, and 
+𝜃
+deg
+θ 
+deg
+​
+  introduces lookahead bias if treated as an in-progress signal; in real-time operation, every round before the peak is merely an intermediate climb or a false start that never reaches 
+100
+x
+100x. Even in triangle_100x_overlays.html, the kill-switch badge is already set to LOCKED_SHADOW_ONLY.   
+triangle_100x_chart_points.json
++ 4
+
+Quantitative & Structural Findings from the 12 Sampled Triangles
+Inspecting all 12 triangles (TRI_01 through TRI_12) in triangle_100x_chart_points.json reveals strong geometric regularity conditional on a 
+≥
+100
+x
+≥100x peak already having occurred, alongside severe telemetry and regime caveats:   
+triangle_100x_chart_points.json
+
+Metric / Property	Observed Across TRI_01–TRI_12	Modeling & EV Implication
+Window Width (
+Δ
+𝑥
+rounds
+Δx 
+rounds
+​
+ )	
+Strictly 14 or 15 rounds (14 in 5 cases; 15 in 7 cases; mean 14.58r) 
+triangle_100x_chart_points.json
+
+Tight round-count clustering reflects how the right-triangle anchor/window detector frames 
+≥
+100
+x
+≥100x runs rather than a fixed wall-clock timer (246.8s to 453.66s, mean 368.4s). 
+triangle_100x_chart_points.json
+
+Normalized Angle (
+𝜃
+deg
+θ 
+deg
+​
+ )	
+Narrow band from 54.97° to 55.61° (mean 55.22°; slope_norm 
+≈
+1.43
+–
+1.46
+≈1.43–1.46) 
+triangle_100x_chart_points.json
+
+Driven by axis normalization (x_norm_rounds = 20.0, y_norm_log10 = 2.0) combined with 
+Δ
+𝑥
+∈
+{
+14
+,
+15
+}
+Δx∈{14,15} and 
+Δ
+log
+⁡
+10
+𝑀
+≈
+2.00
+–
+2.21
+Δlog 
+10
+​
+ M≈2.00–2.21—an artifact of scale and selection rather than a physical law. 
+triangle_100x_chart_points.json
+
+Peak Multiplier (y_top)	
+100.99x to 163.91x (median 142.49x; all 12 anchored at valley_w20 with y_base in 1.00x–1.14x) 
+triangle_100x_chart_points.json
+
+Every shown example starts near 1.0x–1.14x and clears 100x within 14–15 rounds, meaning y_top is known only at the final vertex. 
+triangle_100x_chart_points.json
+
+Hypotenuse Log-Residual	
+Negative mean in all 12 triangles (-0.6958 to -0.2896; overall mean -0.5484) 
+triangle_100x_chart_points.json
+
+Actual multipliers stay below the straight log-linear hypotenuse on most intermediate waypoints and jump late (e.g., TRI_03 hits 1.25x at round 105524 before 105.68x at 105525–105526). 
+triangle_100x_chart_points.json
+
+Ascent Archetype	
+8 DOUBLING_LADDER vs. 4 STEPWISE_CLIMB 
+triangle_100x_chart_points.json
+
+Intermediate pre-peak spikes occur frequently (e.g., 95.95x in TRI_01, 251.73x in TRI_02, 126.31x in TRI_12), creating high cashout/whipsaw risk if chased blindly. 
+triangle_100x_chart_points.json
+
+Base Drought (live_dry_100x)	Ranges from 9 (TRI_03) to 280 (TRI_10)	
+Wide dispersion shows a 
+≥
+100
+x
+≥100x triangle can ignite both early in a drought and deep into a dry spell. 
+triangle_100x_chart_points.json
+
+Data Hygiene & Pipeline Caveats for Out-of-Sample EV
+Telemetry Missingness & Censorship: Across the full archive, 176 gap breaks are censored and 10,964 volume dropouts are masked. Inside the 12 sampled triangles, bets_vol is null (vol_dir = 0) on several in-triangle rounds (up to 6 of 15 rounds in TRI_03, and 2 consecutive rounds in TRI_02 and TRI_10). Any live feature relying on bets_vol or vol_dir must explicitly handle null/zero states without treating dropouts as zero volume.   
+triangle_100x_report.json
++ 1
+
+Truncated Report Sections: In the provided triangle_100x_report.json payload, dataset_meta, axis_normalization, and optimal_height_H_star are intact, while downstream sections (height_band_analysis, triangle_frequency_table, anchor_family_comparison, point_telemetry_comparison, purged_walk_forward, kill_switch_verdict, panel2_upgrade_contract) cut off mid-stream. Any walk-forward EV or kill-switch audit claim must be verified directly against the full JSON output rather than inferred from partial fields.   
+triangle_100x_report.json
+
+Post-Peak Decay & Regime Shift: Immediately after triangle completion, multipliers frequently snap back to sub-2x grinds (e.g., 1.20x, 1.53x, 1.09x, 1.60x after TRI_01; 1.25x, 1.40x, 1.18x, 1.00x after TRI_03), though occasional secondary spikes still appear (48.55x two rounds after TRI_08). Furthermore, TRI_03 (2026-12-14T00:51–00:55) sits right at the tail of the 105,539-round archive, making late-sample regime stability essential to check.   
+triangle_100x_chart_points.json
++ 1
+
+Actionable Next Steps Toward Leak-Free Positive EV
+Treat Right-Triangle Metrics as Regime/Diagnostic Labels Only: Do not feed full-triangle dy_log, hyp_norm, or 
+𝜃
+deg
+θ 
+deg
+​
+  into entry rules—those quantities depend on future peak realization (end_round_idx). Use strictly causal state variables available at or before decision round 
+𝑡
+t (e.g., prior drought length, rolling sub-2x streak, causal RSI/MACD, and masked-volume flags).   
+triangle_100x_chart_points.json
+
+Test EV Across Cashout Thresholds Under Purged Walk-Forward Splits: Since H* = 20.0 shows only a weak, non-significant 1.094x 5-round lift (
+𝑝
+=
+0.37239
+p=0.37239), evaluate net expected value 
+𝐸
+[
+payout
+(
+𝑐
+)
+−
+1
+]
+E[payout(c)−1] across cashout targets (e.g., 1.5x–50x) using purged/embargoed time folds and accounting for 176 censored gap breaks and 10,964 volume dropouts.   
+triangle_100x_report.json
+
+Keep Execution Gated in Shadow Mode: Maintain LOCKED_SHADOW_ONLY until out-of-sample EV clears transaction/edge variance with statistically defensible significance across multiple time blocks.   
+triangle_100x_overlays.html
+
+Would you like to inspect the remaining sections of triangle_100x_report.json (such as purged_walk_forward and kill_switch_verdict) or design a strictly causal feature/EV test script for round_data/all_rounds.jsonl?

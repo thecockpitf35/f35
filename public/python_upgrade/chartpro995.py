@@ -28,9 +28,85 @@ from chart_indicators import (
     compute_wilder_rsi,
     compute_macd,
     compute_directional_volume_colors,
+    clean_volume_series,
     decimate_minmax_indices,
 )
 from drawing_tools import DrawingStore
+try:
+    from cockpit_config import (
+        DEFAULT_INVARIANTS as _CFG_INVARIANTS,
+        DEFAULT_THRESHOLDS as _CFG_THRESHOLDS,
+        CapitalProtectionLedger,
+        compute_loss_free_step_stake,
+        resolve_adaptive_m_ceiling,
+        get_cartridge_profile,
+        validate_cartridge_contract,
+        check_pre_step_solvency_and_stop_loss,
+        get_config_manager,
+    )
+    _CONFIG_MGR = get_config_manager()
+except Exception:
+    _CFG_INVARIANTS = None
+    _CFG_THRESHOLDS = (1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0)
+    CapitalProtectionLedger = None
+    compute_loss_free_step_stake = None
+    resolve_adaptive_m_ceiling = None
+    get_cartridge_profile = None
+    validate_cartridge_contract = None
+    check_pre_step_solvency_and_stop_loss = None
+    _CONFIG_MGR = None
+
+try:
+    from backbone_guardian import (
+        BackboneGuardian,
+        CausalSignalCalibrator,
+        DeepColdRadar,
+        TriangleShadowScorer,
+        POSTURE_STAND_DOWN,
+        POSTURE_EXPOSURE,
+        compute_campaign_schedule,
+    )
+except Exception:
+    BackboneGuardian = None
+    CausalSignalCalibrator = None
+    DeepColdRadar = None
+    TriangleShadowScorer = None
+    POSTURE_STAND_DOWN = "STAND-DOWN"
+    POSTURE_EXPOSURE = {"NORMAL": 1.0, "CAUTIOUS": 0.5, "DEFENSIVE": 0.25, "STAND-DOWN": 0.0}
+    compute_campaign_schedule = None
+
+try:
+    from triangle_acd import (
+        TriangleACDController,
+        ShadowEventLogger,
+        STATE_BASELINE as _TRI_STATE_BASELINE,
+        STATE_X1_X2 as _TRI_STATE_X1_X2,
+        STATE_DESCENT as _TRI_STATE_DESCENT,
+        STATE_XP_PEAK as _TRI_STATE_XP_PEAK,
+        STATE_CONTINUITY_GUARD as _TRI_STATE_CONTINUITY_GUARD,
+    )
+except Exception:
+    TriangleACDController = None
+    ShadowEventLogger = None
+    _TRI_STATE_BASELINE = "STATE_BASELINE"
+    _TRI_STATE_X1_X2 = "STATE_X1_X2"
+    _TRI_STATE_DESCENT = "STATE_DESCENT"
+    _TRI_STATE_XP_PEAK = "STATE_XP_PEAK"
+    _TRI_STATE_CONTINUITY_GUARD = "STATE_CONTINUITY_GUARD"
+
+try:
+    from dual_panel_sniper import DualPanelSniperConfig, DualPanelExecutionEngine
+except Exception:
+    DualPanelSniperConfig = None
+    DualPanelExecutionEngine = None
+
+try:
+    from network_guardian import NetworkGuardian, NET_GREEN, NET_CAUTIOUS, NET_LOCKOUT
+except Exception:
+    NetworkGuardian = None
+    NET_GREEN = "NET_GREEN"
+    NET_CAUTIOUS = "NET_CAUTIOUS"
+    NET_LOCKOUT = "NET_LOCKOUT"
 
 logger = logging.getLogger("AGMEngine")
 
@@ -155,6 +231,15 @@ except ImportError:
     class _DummyComponent:
         def __init__(self, *args, **kwargs):
             pass
+        @property
+        def server(self):
+            return self
+        def route(self, *args, **kwargs):
+            return lambda fn: fn
+        def callback(self, *args, **kwargs):
+            return lambda fn: fn
+        def clientside_callback(self, *args, **kwargs):
+            return None
         def __call__(self, *args, **kwargs):
             return self
         def __getattr__(self, name):
@@ -302,16 +387,39 @@ AGG_CSV_PATH = os.path.join(SAVE_DIR, "streak_history_all_thresholds.csv")
 PER_ROUND_CSV_PATH = os.path.join(SAVE_DIR, "per_round_binary_data.csv")
 
 
-# --- SHTC (Signal–Hit Timing Calibrator) ---
+# --- SHTC (Signal–Hit Timing Calibrator) & Backbone Guardian ---
+_GAP_CENSOR_SEC = float(_CFG_INVARIANTS.gap_censor_sec) if _CFG_INVARIANTS is not None else 180.0
+_HOUSE_EDGE = float(_CFG_INVARIANTS.house_edge) if _CFG_INVARIANTS is not None else 0.03
 try:
     from signal_hit_timing import get_shtc, DEFAULT_TRACKED_T
-    _SHTC = get_shtc({"shadow_mode": True, "enabled": True})
+    _SHTC = get_shtc({"shadow_mode": False, "enabled": True, "gap_censor_sec": _GAP_CENSOR_SEC, "house_edge": _HOUSE_EDGE})
 except Exception as _shtc_exc:
     _SHTC = None
     DEFAULT_TRACKED_T = (2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0)
     print(f"[SHTC] unavailable: {_shtc_exc}")
 
-THRESHOLDS = [1.5, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0]
+_GUARDIAN = BackboneGuardian(house_edge=_HOUSE_EDGE, gap_censor_sec=_GAP_CENSOR_SEC) if BackboneGuardian is not None else None
+_DEEP_COLD_RADAR = DeepColdRadar(gap_censor_sec=_GAP_CENSOR_SEC) if DeepColdRadar is not None else None
+_SIGNAL_CALIBRATOR = CausalSignalCalibrator(house_edge=_HOUSE_EDGE) if CausalSignalCalibrator is not None else None
+_TRIANGLE_SHADOW = (
+    TriangleShadowScorer(
+        gap_censor_sec=_GAP_CENSOR_SEC,
+        shadow_log_path=os.path.join(_resolve_log_dir(), "panel2_shadow_log.jsonl"),
+    )
+    if TriangleShadowScorer is not None
+    else None
+)
+_shtc_sync_lock = threading.Lock()
+_SHTC_SYNC_STATE = {
+    "gen": -1,
+    "last_ridx": 0,
+    "hydrated_archive": False,
+    "vol_valid": True,
+    "vol_rel_chg": 0.0,
+    "player_rel_chg": 0.0,
+}
+
+THRESHOLDS = list(_CFG_THRESHOLDS)
 MAX_ROWS_IN_MEMORY = 50000
 
 DEFAULT_MA_PERIOD = 20
@@ -355,6 +463,14 @@ _feed_engine = FeedReliabilityEngine(
     initial_tail_rows=4000,
     stale_after_sec=STALE_AFTER_SECONDS,
     poll_interval_sec=0.35,
+)
+_NET_GUARDIAN = (
+    NetworkGuardian(
+        status_path=os.path.join(_LOG_DIR, "network_status.json"),
+        enable_active_network_probe=(os.environ.get("COCKPIT_NET_PROBE", "1") == "1"),
+    )
+    if NetworkGuardian is not None
+    else None
 )
 
 # Thread-safe global callback output cache & non-blocking per-callback in-flight guards
@@ -436,7 +552,7 @@ def _parse_line(line: str):
 # =============================================================================
 # SESSION BOUNDARY DETECTOR
 # =============================================================================
-SESSION_GAP_THRESHOLD_SEC = 900   # 15 minutes
+SESSION_GAP_THRESHOLD_SEC = int(_CFG_INVARIANTS.session_gap_threshold_sec) if _CFG_INVARIANTS is not None else 900   # 15 minutes
 
 
 def _detect_session_gaps(df: pd.DataFrame) -> list:
@@ -564,17 +680,17 @@ def get_current_streak_fast(df: pd.DataFrame, threshold: float):
     return (count, 0) if not last else (0, count)
 
 
-def compute_moving_average(series: pd.Series, period: int):
-    return compute_sma(series, period)
+def compute_moving_average(series: pd.Series, period: int, segment_breaks=None):
+    return compute_sma(series, period, segment_breaks=segment_breaks)
 
 
-def compute_rsi(series: pd.Series, period: int):
-    rsi, _ = compute_wilder_rsi(series, period)
+def compute_rsi(series: pd.Series, period: int, segment_breaks=None):
+    rsi, _ = compute_wilder_rsi(series, period, segment_breaks=segment_breaks)
     return rsi
 
 
-def compute_bollinger_bands(series: pd.Series, period: int, std_dev: float):
-    return _ci_bollinger_bands(series, period, std_dev)
+def compute_bollinger_bands(series: pd.Series, period: int, std_dev: float, segment_breaks=None):
+    return _ci_bollinger_bands(series, period, std_dev, segment_breaks=segment_breaks)
 
 
 def directional_bar_colors(
@@ -919,9 +1035,32 @@ class AGMEngine:
         9: (0.78, 0.22), 10: (0.80, 0.20),
     }
 
+    def _cfg(self):
+        return getattr(self, "_config_mgr", None) or _CONFIG_MGR
+
+    def _emit_shield_ledger(self, round_no: Optional[int] = None, snap: Optional[Dict[str, Any]] = None) -> str:
+        ledger = getattr(self, "protection_ledger", None)
+        if ledger is None or not hasattr(ledger, "format_shield_ledger_line"):
+            return ""
+        bal = getattr(self, "current_balance", None)
+        line = ledger.format_shield_ledger_line(round_idx=round_no, snap=snap, current_balance=bal)
+        if line:
+            self.shield_emissions_count = int(getattr(self, "shield_emissions_count", 0) or 0) + 1
+            self.last_shield_ledger_line = line
+            logger.info(line)
+        return line
+
     def __init__(self, base_unit=1.0, base_T=6, base_M=15,
                  profit_target=50.0, stop_loss=-100.0, pure_martingale=False,
                  nro_dynamic_t_m=None, min_stake=None, **kwargs):
+        # Pull resolved 3-tier configuration from CockpitConfigManager (mtime-cached, zero I/O storms)
+        cfg_mgr = kwargs.get("config_manager") or _CONFIG_MGR
+        self._config_mgr = cfg_mgr
+        live_cfg = None
+        if cfg_mgr is not None:
+            cfg_mgr.reload_if_changed(force=False)
+            live_cfg = cfg_mgr.live
+
         self.base_unit     = base_unit
         self.base_T        = base_T
         self.base_M        = base_M
@@ -930,84 +1069,286 @@ class AGMEngine:
         self.pure_martingale = pure_martingale
 
         if min_stake is None:
-            min_stake = 1.0
-            try:
-                import yaml
-                import os
-                if os.path.exists("config_enhanced.yaml"):
-                    with open("config_enhanced.yaml", "r", encoding="utf-8") as f:
-                        config = yaml.safe_load(f) or {}
-                        bot_cfg = config.get("bot") or {}
-                        if isinstance(bot_cfg, dict):
-                            min_stake = float(bot_cfg.get("min_stake", 1.0))
-            except Exception:
-                pass
+            min_stake = float(live_cfg.min_stake) if live_cfg is not None else 1.0
         self.min_stake = float(min_stake)
-        self.auto_scale_stake = True
-        self.auto_scale_max_units = 32
-        self.auto_scale_reference = 0.0  # 0 = derive from M
-        self.auto_scale_max_start = 0.0  # 0 = no extra cap
+        self.auto_scale_stake = bool(live_cfg.auto_scale_stake) if live_cfg is not None else True
+        self.auto_scale_max_units = int(live_cfg.auto_scale_max_units) if live_cfg is not None else 20
+        self.auto_scale_reference = float(live_cfg.auto_scale_reference) if live_cfg is not None else 1682.0
+        self.auto_scale_max_start = float(live_cfg.auto_scale_max_start) if live_cfg is not None else 0.0
+        self.integer_stakes_only = bool(live_cfg.integer_stakes_only) if live_cfg is not None else True
+        self.max_bet_amount = float(live_cfg.max_bet_amount) if live_cfg is not None else 12276.0
         self.manual_base_stake = float(getattr(self, "base_stake", 1.0) or 1.0)
-        self.bare_min_balance = 100.0
-        self.base_capital_unit = 64.0
-        self.sec_reserve_rounds = 10
-        self.sec_reserve_unit = 10.0
-        self.max_start_stake_cap = 50.0
-        self.initial_session_balance = None
+        self.bare_min_balance = float(live_cfg.bare_min_balance) if live_cfg is not None else 100.0
+        self.base_capital_unit = float(live_cfg.base_capital_unit) if live_cfg is not None else 64.0
+        self.sec_reserve_rounds = int(live_cfg.sec_reserve_rounds) if live_cfg is not None else 10
+        self.sec_reserve_unit = float(live_cfg.sec_reserve_unit) if live_cfg is not None else 10.0
+        self.max_start_stake_cap = float(live_cfg.max_start_stake) if live_cfg is not None else 12.0
+        self.initial_session_balance = float(kwargs["initial_balance"]) if kwargs.get("initial_balance") is not None else None
+        if kwargs.get("initial_balance") is not None:
+            self.current_balance = float(kwargs["initial_balance"])
         self.last_sl_scale_time = 0.0
         self.sl_scale_multiplier = 1.0
-        self.stake_scaling_enabled = True
-        self.max_scaled_stake = 50.0
+        self.stake_scaling_enabled = bool(live_cfg.stake_scaling_enabled) if live_cfg is not None else True
+        self.disable_profit_stake_rescaling = bool(live_cfg.disable_profit_stake_rescaling) if live_cfg is not None else True
+        self.max_scaled_stake = float(live_cfg.max_scaled_stake) if live_cfg is not None else 12.0
         self.tripling_count = 0
         self.tripling_anchor_balance = None
 
+        if kwargs.get("max_daily_loss") is not None:
+            self.max_daily_loss = -abs(float(kwargs["max_daily_loss"]))
+        elif float(stop_loss) != -100.0:
+            self.max_daily_loss = -abs(float(stop_loss))
+        elif live_cfg is not None:
+            self.max_daily_loss = -abs(float(getattr(live_cfg, "max_daily_loss", live_cfg.stop_loss)))
+        else:
+            self.max_daily_loss = -abs(float(stop_loss))
+
+        self.cartridge_profile = str(
+            kwargs.get("cartridge_profile")
+            or (getattr(live_cfg, "cartridge_profile", "full_80k_baseline") if live_cfg is not None else "full_80k_baseline")
+        )
+        self.cartridge_budget_kes = float(
+            kwargs.get("cartridge_budget_kes")
+            if kwargs.get("cartridge_budget_kes") is not None
+            else (getattr(live_cfg, "cartridge_budget_kes", 0.0) if live_cfg is not None else 0.0)
+        )
+        self.decouple_legacy_overload_gate = bool(
+            kwargs.get("decouple_legacy_overload_gate")
+            if kwargs.get("decouple_legacy_overload_gate") is not None
+            else (getattr(live_cfg, "decouple_legacy_overload_gate", True) if live_cfg is not None else True)
+        )
+        self.require_positive_session_pnl_for_skim = bool(
+            kwargs.get("require_positive_session_pnl_for_skim")
+            if kwargs.get("require_positive_session_pnl_for_skim") is not None
+            else (getattr(live_cfg, "require_positive_session_pnl_for_skim", True) if live_cfg is not None else True)
+        )
+        self.p2_promoted = bool(
+            kwargs.get("p2_promoted")
+            if kwargs.get("p2_promoted") is not None
+            else (getattr(live_cfg, "p2_promoted", False) if live_cfg is not None else False)
+        )
+        self.pause_sidecars = False
+        self.stop_loss_overshoot_kes = 0.0
+        self.shield_emissions_count = 0
+        self.last_shield_ledger_line = ""
+        self.active_seq_T = int(base_T)
+        self.active_seq_unit = float(base_unit)
+
+        init_bal_hint = float(
+            kwargs.get("initial_balance")
+            or (live_cfg.dry_run_balance if live_cfg is not None else 0.0)
+            or 0.0
+        )
+        _m16_runway = 65535.0 * max(1.0, float(getattr(self, "min_stake", 1.0) or 1.0))
+        self.protection_ledger = (
+            CapitalProtectionLedger(
+                initial_principal=init_bal_hint,
+                shield_enabled=bool(live_cfg.principal_shield_enabled) if live_cfg is not None else True,
+                shield_trigger_mult=float(live_cfg.principal_shield_trigger_mult) if live_cfg is not None else 2.0,
+                retention_enabled=bool(live_cfg.rolling_24h_profit_retention_enabled) if live_cfg is not None else True,
+                retain_fraction=float(live_cfg.rolling_24h_retain_fraction) if live_cfg is not None else 0.75,
+                window_sec=float(live_cfg.rolling_24h_window_sec) if live_cfg is not None else 86400.0,
+                vault_frac=float(live_cfg.p1_to_vault_fraction) if live_cfg is not None else 0.50,
+                p2_frac=float(live_cfg.p1_to_p2_fraction) if live_cfg is not None else 0.25,
+                shield_tiers_enabled=bool(getattr(live_cfg, "principal_shield_tiers_enabled", True)) if live_cfg is not None else True,
+                min_working_runway_kes=_m16_runway if init_bal_hint >= _m16_runway else 0.0,
+                promote_expired_to_permanent=bool(getattr(live_cfg, "rolling_24h_promote_expired_to_permanent", True)) if live_cfg is not None else True,
+                require_positive_session_pnl=self.require_positive_session_pnl_for_skim,
+                p2_promoted=self.p2_promoted,
+            )
+            if CapitalProtectionLedger is not None
+            else None
+        )
+        self.deep_cold_radar = DeepColdRadar(gap_censor_sec=_GAP_CENSOR_SEC) if DeepColdRadar is not None else None
+        self.last_deep_cold_status = {}
+        self.last_protection_state = {}
+
+        # Triangle ACD Causal Climb Regime Controller & 72h Shadow Event Logger
+        self.triangle_acd_enabled = (
+            bool(kwargs["triangle_acd_enabled"])
+            if kwargs.get("triangle_acd_enabled") is not None
+            else (bool(getattr(live_cfg, "triangle_acd_enabled", True)) if live_cfg is not None else True)
+        )
+        self.triangle_acd_shadow_mode = (
+            bool(kwargs["triangle_acd_shadow_mode"])
+            if kwargs.get("triangle_acd_shadow_mode") is not None
+            else (bool(getattr(live_cfg, "triangle_acd_shadow_mode", True)) if live_cfg is not None else True)
+        )
+        _x12_t = int(kwargs["x12_eff_t"]) if kwargs.get("x12_eff_t") is not None else (int(getattr(live_cfg, "x12_eff_t", 3)) if live_cfg is not None else 3)
+        _x12_m = int(kwargs["x12_m"]) if kwargs.get("x12_m") is not None else (int(getattr(live_cfg, "x12_m", 7)) if live_cfg is not None else 7)
+        _x12_sm = str(kwargs.get("x12_scale_mode") or (getattr(live_cfg, "x12_scale_mode", "capped_15x") if live_cfg is not None else "capped_15x"))
+        _x12_cart = float(kwargs["x12_cartridge_kes"]) if kwargs.get("x12_cartridge_kes") is not None else (float(getattr(live_cfg, "x12_cartridge_kes", 14466.0)) if live_cfg is not None else 14466.0)
+        _xp_thr = float(kwargs["xp_thresh"]) if kwargs.get("xp_thresh") is not None else (float(getattr(live_cfg, "xp_thresh", 0.75)) if live_cfg is not None else 0.75)
+        _dp_pol = str(kwargs.get("descent_policy") or (getattr(live_cfg, "descent_policy", "let_finish") if live_cfg is not None else "let_finish"))
+        _xp_ee = bool(kwargs["xp_early_exit"]) if kwargs.get("xp_early_exit") is not None else (bool(getattr(live_cfg, "xp_early_exit", False)) if live_cfg is not None else False)
+        _acd_u = float(kwargs["acd_base_u"]) if kwargs.get("acd_base_u") is not None else max(1.0, float(base_unit))
+        _ma20_en = (
+            bool(kwargs["ma20_sieve_enabled"])
+            if kwargs.get("ma20_sieve_enabled") is not None
+            else (bool(getattr(live_cfg, "ma20_sieve_enabled", True)) if live_cfg is not None else True)
+        )
+        _ma20_dip = (
+            float(kwargs["ma20_dip_threshold"])
+            if kwargs.get("ma20_dip_threshold") is not None
+            else (float(getattr(live_cfg, "ma20_dip_threshold", 2.0)) if live_cfg is not None else 2.0)
+        )
+        _ma20_lb = (
+            int(kwargs["ma20_lookback_rounds"])
+            if kwargs.get("ma20_lookback_rounds") is not None
+            else (int(getattr(live_cfg, "ma20_lookback_rounds", 5)) if live_cfg is not None else 5)
+        )
+        _dy_tiers = (
+            tuple(kwargs["dyadic_active_tiers"])
+            if kwargs.get("dyadic_active_tiers") is not None
+            else (tuple(getattr(live_cfg, "dyadic_active_tiers", ("LOW_2_16", "MID_32_128"))) if live_cfg is not None else ("LOW_2_16", "MID_32_128"))
+        )
+        _cube_max = (
+            float(kwargs["cube_distortion_max"])
+            if kwargs.get("cube_distortion_max") is not None
+            else (float(getattr(live_cfg, "cube_distortion_max", 2.5)) if live_cfg is not None else 2.5)
+        )
+        _dyn_m = (
+            bool(kwargs["dynamic_m_enabled"])
+            if kwargs.get("dynamic_m_enabled") is not None
+            else (bool(getattr(live_cfg, "dynamic_m_enabled", False)) if live_cfg is not None else False)
+        )
+        _dyn_m_min = (
+            int(kwargs["dynamic_m_min"])
+            if kwargs.get("dynamic_m_min") is not None
+            else (int(getattr(live_cfg, "dynamic_m_min", 7)) if live_cfg is not None else 7)
+        )
+        _dyn_m_max = (
+            int(kwargs["dynamic_m_max"])
+            if kwargs.get("dynamic_m_max") is not None
+            else (int(getattr(live_cfg, "dynamic_m_max", 10)) if live_cfg is not None else 10)
+        )
+        _fdr_gate = (
+            bool(kwargs["require_fdr_edge_gate"])
+            if kwargs.get("require_fdr_edge_gate") is not None
+            else (bool(getattr(live_cfg, "require_fdr_edge_gate", False)) if live_cfg is not None else False)
+        )
+        _fdr_passed = bool(kwargs.get("fdr_edge_passed", False))
+        _dd_cap = (
+            float(kwargs["max_24h_dd_cap_kes"])
+            if kwargs.get("max_24h_dd_cap_kes") is not None
+            else (float(getattr(live_cfg, "max_24h_dd_cap_kes", 8192.0)) if live_cfg is not None else 8192.0)
+        )
+        _acr_kes = (
+            float(kwargs["adaptive_cycle_risk_kes"])
+            if kwargs.get("adaptive_cycle_risk_kes") is not None
+            else (float(getattr(live_cfg, "adaptive_cycle_risk_kes", 5100.0)) if live_cfg is not None else 5100.0)
+        )
+        self.triangle_acd = (
+            TriangleACDController(
+                base_T=int(base_T),
+                base_M=int(base_M),
+                base_u=_acd_u,
+                x12_eff_t=_x12_t,
+                x12_m=_x12_m,
+                x12_scale_mode=_x12_sm,
+                x12_cartridge_kes=_x12_cart,
+                xp_thresh=_xp_thr,
+                descent_policy=_dp_pol,
+                xp_early_exit=_xp_ee,
+                gap_censor_sec=_GAP_CENSOR_SEC,
+                ma20_sieve_enabled=_ma20_en,
+                ma20_dip_threshold=_ma20_dip,
+                ma20_lookback_rounds=_ma20_lb,
+                dyadic_active_tiers=_dy_tiers,
+                cube_distortion_max=_cube_max,
+                dynamic_m_enabled=_dyn_m,
+                dynamic_m_min=_dyn_m_min,
+                dynamic_m_max=_dyn_m_max,
+                require_fdr_edge_gate=_fdr_gate,
+                fdr_edge_passed=_fdr_passed,
+                max_24h_dd_cap_kes=_dd_cap,
+                adaptive_cycle_risk_kes=_acr_kes,
+            )
+            if (TriangleACDController is not None and self.triangle_acd_enabled)
+            else None
+        )
+        _s_log_path = kwargs.get("triangle_acd_shadow_log_path")
+        if _s_log_path is None:
+            _s_log_path = (
+                str(getattr(live_cfg, "triangle_acd_shadow_log_path", "") or "")
+                if (live_cfg is not None and cfg_mgr is not None and getattr(cfg_mgr, "_loaded_path", None))
+                else ""
+            )
+        _s_win_h = float(
+            kwargs.get("triangle_acd_shadow_window_hours")
+            if kwargs.get("triangle_acd_shadow_window_hours") is not None
+            else (getattr(live_cfg, "triangle_acd_shadow_window_hours", 72.0) if live_cfg is not None else 72.0)
+        )
+        self.shadow_event_logger = (
+            ShadowEventLogger(log_path=str(_s_log_path), window_hours=_s_win_h)
+            if ShadowEventLogger is not None
+            else None
+        )
+        self.active_seq_is_x12 = False
+        self.active_seq_locked_cap = 0.0
+        self.last_triangle_acd_state: Dict[str, Any] = {}
+        self._last_obs_ts_epoch: Optional[float] = None
+        self._shadow_x12_seq: Optional[Dict[str, Any]] = None
+        self.dual_panel_sniper = None
+        self.last_dual_panel_sniper_state: Dict[str, Any] = {}
+        if (
+            DualPanelExecutionEngine is not None
+            and DualPanelSniperConfig is not None
+            and (live_cfg is None or bool(getattr(live_cfg, "dual_panel_sniper_enabled", True)))
+        ):
+            try:
+                _dps_cfg = DualPanelSniperConfig(
+                    initial_bankroll=max(100.0, float(initial_balance)),
+                    p1_allocation_pct=float(getattr(live_cfg, "p1_allocation_pct", 0.80)) if live_cfg is not None else 0.80,
+                    p2_allocation_pct=float(getattr(live_cfg, "p2_allocation_pct", 0.20)) if live_cfg is not None else 0.20,
+                    m_base=int(getattr(live_cfg, "p1_m_base", 9)) if live_cfg is not None else 9,
+                    p1_base_t=int(getattr(live_cfg, "p1_base_t", 6)) if live_cfg is not None else 6,
+                    p1_t_cap=int(getattr(live_cfg, "p1_t_cap", 5)) if live_cfg is not None else 5,
+                    p1_target_mult=float(getattr(live_cfg, "p1_target_mult", 1.95)) if live_cfg is not None else 1.95,
+                    p1_vault_share=float(getattr(live_cfg, "p1_vault_share", 0.50)) if live_cfg is not None else 0.50,
+                    p1_vault_equity_weight=float(getattr(live_cfg, "p1_vault_equity_weight", 0.75)) if live_cfg is not None else 0.75,
+                    p1_post_stop_cooldown=int(getattr(live_cfg, "p1_post_stop_cooldown", 10)) if live_cfg is not None else 10,
+                    m_low_up=int(getattr(live_cfg, "p2_sniper_m_low_up", 5)) if live_cfg is not None else 5,
+                    m_low_dn=int(getattr(live_cfg, "p2_sniper_m_low_dn", 5)) if live_cfg is not None else 5,
+                    t_cap_up=int(getattr(live_cfg, "p2_sniper_t_cap_up", 1)) if live_cfg is not None else 1,
+                    t_cap_dn=int(getattr(live_cfg, "p2_sniper_t_cap_dn", 2)) if live_cfg is not None else 2,
+                    p2_compound_depth_target=int(getattr(live_cfg, "p2_compound_depth_target", 5)) if live_cfg is not None else 5,
+                    p2_reload_profit_share=float(getattr(live_cfg, "p2_reload_profit_share", 0.75)) if live_cfg is not None else 0.75,
+                    p2_vault_lock_share=float(getattr(live_cfg, "p2_vault_lock_share", 0.25)) if live_cfg is not None else 0.25,
+                    p2_min_idle_rounds_between_shots=int(getattr(live_cfg, "p2_min_idle_rounds_between_shots", 0)) if live_cfg is not None else 0,
+                    p2_allowed_signals=tuple(getattr(live_cfg, "p2_sniper_allowed_signals", ("ma_cross_macd_up", "ma_cross_macd_dn"))) if live_cfg is not None else ("ma_cross_macd_up", "ma_cross_macd_dn"),
+                    p2_shadow_mode=False,
+                    dynamic_target_enabled=bool(getattr(live_cfg, "dynamic_target_enabled", True)) if live_cfg is not None else True,
+                    candidate_targets=tuple(getattr(live_cfg, "candidate_targets", (1.5, 1.75, 2.0, 2.25, 2.5, 3.0))) if live_cfg is not None else (1.5, 1.75, 2.0, 2.25, 2.5, 3.0),
+                    lock_after_compound_step=int(getattr(live_cfg, "lock_after_compound_step", 5)) if live_cfg is not None else 5,
+                    lock_profit_floor_pct=float(getattr(live_cfg, "lock_profit_floor_pct", 0.50)) if live_cfg is not None else 0.50,
+                    max_24h_drawdown_pct=float(getattr(live_cfg, "max_24h_drawdown_pct", 0.25)) if live_cfg is not None else 0.25,
+                )
+                self.dual_panel_sniper = DualPanelExecutionEngine(cfg=_dps_cfg)
+            except Exception:
+                self.dual_panel_sniper = None
+
+        # Dampen-only & post-deep cold T-floor config bindings
+        self.allow_upsize = bool(live_cfg.allow_upsize) if live_cfg is not None else False
+        self.max_stake_multiplier = float(live_cfg.max_stake_multiplier) if live_cfg is not None else 1.0
+        self.min_stake_multiplier = float(live_cfg.min_stake_multiplier) if live_cfg is not None else 0.70
+        self._post_deep_cold_depth = int(live_cfg.post_deep_cold_depth) if live_cfg is not None else 5
+        self._post_deep_t_min = int(live_cfg.post_deep_t_min) if live_cfg is not None else 4
+        self._post_deep_t_floor_rounds = int(live_cfg.post_deep_t_floor_rounds) if live_cfg is not None else 8
+        self._post_deep_t_floor_left = 0
+
         if nro_dynamic_t_m is None:
-            nro_dynamic_t_m = True
-        try:
-            import yaml
-            import os
-            if os.path.exists("config_enhanced.yaml"):
-                with open("config_enhanced.yaml", "r", encoding="utf-8") as f:
-                    config = yaml.safe_load(f) or {}
-                    bot_cfg = config.get("bot") or {}
-                    if isinstance(bot_cfg, dict):
-                        self.bare_min_balance = float(bot_cfg.get("bare_min_balance", 100.0))
-                        self.base_capital_unit = float(bot_cfg.get("base_capital_unit", 64.0))
-                        self.sec_reserve_rounds = int(bot_cfg.get("sec_reserve_rounds", 10))
-                        self.sec_reserve_unit = float(bot_cfg.get("sec_reserve_unit", 10.0))
-                        self.max_start_stake_cap = float(bot_cfg.get("max_start_stake", 50.0))
-                        self.stake_scaling_enabled = bool(bot_cfg.get("stake_scaling_enabled", True))
-                        self.max_scaled_stake = float(bot_cfg.get("max_scaled_stake", 50.0))
-                        if "min_stake" in bot_cfg:
-                            self.min_stake = float(bot_cfg.get("min_stake", self.min_stake))
-                    strat = config.get("strategy") or {}
-                    if isinstance(strat, dict):
-                        if "nro_dynamic_t_m" in strat:
-                            nro_dynamic_t_m = strat.get("nro_dynamic_t_m", True)
-                        if "max_T" in strat:
-                            self.max_T = int(strat.get("max_T", 8))
-                        if "min_T" in strat:
-                            self.min_T = int(strat.get("min_T", 2))
-                        if "t_low_cover_kappa" in strat:
-                            self.t_low_cover_kappa = float(strat.get("t_low_cover_kappa", 1.0) or 1.0)
-                        if "t_low_max_unit" in strat:
-                            self.t_low_max_unit = float(strat.get("t_low_max_unit", 3.0) or 3.0)
-                        if "max_cooldown_rounds" in strat:
-                            self.max_cooldown_rounds = int(strat.get("max_cooldown_rounds", 40))
-                        if "overload_entry_threshold" in strat:
-                            self.overload_entry_threshold = float(strat.get("overload_entry_threshold", 0.50))
-                        if "T" in strat:
-                            self.base_T = int(strat.get("T", self.base_T))
-                            self.current_T = self.base_T
-                        if "M" in strat:
-                            self.base_M = int(strat.get("M", self.base_M))
-                            self.current_M = self.base_M
-        except Exception:
-            pass
+            nro_dynamic_t_m = bool(live_cfg.nro_dynamic_t_m) if live_cfg is not None else True
+        if live_cfg is not None:
+            self.t_low_cover_kappa = float(live_cfg.t_low_cover_kappa)
+            self.t_low_max_unit = float(live_cfg.t_low_max_unit)
+            if cfg_mgr is not None and cfg_mgr._loaded_path:
+                self.base_T = int(live_cfg.base_T)
+                self.base_M = int(live_cfg.base_M)
         self.nro_dynamic_t_m = nro_dynamic_t_m
 
-        self.p_hit = 0.483
-        self.q     = 1 - self.p_hit
+        self.p_hit = float(live_cfg.baseline_hit_prob) if live_cfg is not None else 0.485
+        self.q     = 1.0 - self.p_hit
 
         self.total_rounds    = 0
         self.current_streak  = 0
@@ -1021,20 +1362,19 @@ class AGMEngine:
         self.hot_class_gaps = {k: deque(maxlen=30) for k in range(30)}
         self.last_hot_occurrence = {k: None for k in range(30)}
 
-        self.current_T       = base_T
-        self.current_M       = base_M
+        self.current_T       = self.base_T
+        self.current_M       = self.base_M
         self.cooldown_factor = 0.25
         self.in_cooldown     = False
         self.cooldown_remaining = 0
-        # T-Intelligence calibration (memoryless game → prioritize bet frequency)
-        # Anchor T=5: pure martingale from T=5 + M covering hist max 15 never blew 1024 KES bankroll.
-        self.T_ANCHOR = 5
-        self.hist_max_cold_streak = 15  # observed max consecutive <2.00x
-        # Preserve strategy.min_T / max_T if already loaded from config_enhanced.yaml above
-        self.max_T = int(getattr(self, "max_T", 7) or 7)
-        self.min_T = int(getattr(self, "min_T", 2) or 2)  # absolute floor; t_regime_policy gates use
-        self.max_cooldown_rounds = 12     # short post-win pause (was 40–800; blocked hours)
-        self.overload_entry_threshold = 0.85  # only true overload blocks new entries
+
+        # Tier-2/Tier-3 coherent bounds (never clobbered by legacy unvalidated constants)
+        self.T_ANCHOR = int(live_cfg.dynamic_T_anchor) if live_cfg is not None else 5
+        self.hist_max_cold_streak = int(live_cfg.dynamic_hist_max_cold) if live_cfg is not None else HIST_MAX_COLD
+        self.max_T = int(live_cfg.dynamic_T_max) if live_cfg is not None else 7
+        self.min_T = int(live_cfg.dynamic_T_min) if live_cfg is not None else 2
+        self.max_cooldown_rounds = int(live_cfg.max_cooldown_rounds) if live_cfg is not None else 12
+        self.overload_entry_threshold = float(live_cfg.overload_entry_threshold) if live_cfg is not None else 0.85
 
         self.profit          = 0.0
         self.gross_loss      = 0.0
@@ -1052,6 +1392,7 @@ class AGMEngine:
         self.active_seq_drawdown = 0.0
         self.active_seq_actual_start_stake = 0.0
         self.active_seq_target_profit = 1.0
+        self.active_seq_target_mult = 2.0
 
         # ETI x Chi-Square composite signal tracking state
         self.recent_crashes      = deque(maxlen=200)
@@ -1092,6 +1433,18 @@ class AGMEngine:
         self.lead_lag_trend_signal = 0.0
         self.last_lead_lag_calc_round = 0
         self.round_counter_since_calibration = 0
+
+    def _acd_shadow_fields(self) -> Dict[str, Any]:
+        st = getattr(self, "last_triangle_acd_state", None) or {}
+        if not st and getattr(self, "triangle_acd", None) is not None:
+            st = self.triangle_acd.get_state()
+        return {
+            "dyadic_tier": str(st.get("dyadic_tier", "NONE")),
+            "ma20_raw_prev": float(st.get("ma20_raw_prev", 0.0) or 0.0),
+            "ma20_sieve_active": bool(st.get("ma20_sieve_active", False)),
+            "square_state": str(st.get("square_state", "x0")),
+            "cube_distortion_prev": float(st.get("cube_distortion_prev", 0.0) or 0.0),
+        }
 
     def get_current_window(self) -> Optional[list]:
         """Returns the last 10 normalized state feature vectors from history."""
@@ -1188,36 +1541,21 @@ class AGMEngine:
         return results
 
     def _load_t_regime_policy(self) -> dict:
-        """Optional t_regime_policy from config_enhanced.yaml (safe defaults)."""
-        pol = {
-            "enabled": True,
-            "low_T_floor": int(getattr(self, "min_T", 2) or 2),
-            "normal_floor": 4,
-            "hot_floor": int(getattr(self, "min_T", 2) or 2),
-            "max_step_down": 2,
-            "safe_actions": ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD", "STANDARD"),
-            "unsafe_actions": ("DEFEND",),
-            "safe_quadrant_substrings": ("HOT", "EQUILIBRIUM", "EXPLOIT"),
-            "unsafe_quadrant_substrings": ("COLD", "DEFEND", "OVERLOAD"),
-        }
-        try:
-            import yaml, os
-            path = "config_enhanced.yaml"
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    cfg = yaml.safe_load(f) or {}
-                raw = cfg.get("t_regime_policy") if isinstance(cfg.get("t_regime_policy"), dict) else {}
-                if raw:
-                    pol["enabled"] = bool(raw.get("enabled", True))
-                    for k in ("low_T_floor", "normal_floor", "hot_floor", "max_step_down"):
-                        if raw.get(k) is not None:
-                            pol[k] = int(raw[k])
-                    for k in ("safe_actions", "unsafe_actions", "safe_quadrant_substrings", "unsafe_quadrant_substrings"):
-                        if isinstance(raw.get(k), (list, tuple)):
-                            pol[k] = tuple(str(x) for x in raw[k])
-        except Exception:
-            pass
-        # Never below absolute engine min_T
+        """Authoritative cached t_regime_policy from CockpitConfigManager (zero repeated disk I/O)."""
+        if _CONFIG_MGR is not None:
+            pol = _CONFIG_MGR.get_t_regime_policy()
+        else:
+            pol = {
+                "enabled": True,
+                "low_T_floor": int(getattr(self, "min_T", 2) or 2),
+                "normal_floor": 4,
+                "hot_floor": int(getattr(self, "min_T", 2) or 2),
+                "max_step_down": 2,
+                "safe_actions": ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD", "STANDARD"),
+                "unsafe_actions": ("DEFEND",),
+                "safe_quadrant_substrings": ("HOT", "EQUILIBRIUM", "EXPLOIT"),
+                "unsafe_quadrant_substrings": ("COLD", "DEFEND", "OVERLOAD"),
+            }
         abs_min = int(getattr(self, "min_T", 2) or 2)
         pol["low_T_floor"] = max(abs_min, int(pol["low_T_floor"]))
         pol["hot_floor"] = max(abs_min, int(pol["hot_floor"]))
@@ -1719,41 +2057,36 @@ class AGMEngine:
 
     def select_secondary_panel_cashout(self, min_target: float = 1.5, max_target: Optional[float] = None, regime_action: Optional[str] = None) -> float:
         """
-        Analyzes overdelayed multiplier classes (i.e. [1.5, 2, 2.5, 3, 5, 10, 20, 50, 100])
-        across candidate targets within the specified [min_target, max_target] range.
-        Combines empirical pre-hit overdelay ratios (30%), Pre-Cursor Pattern Mining Tracker
-        prototype similarity & probability (40%), and empirical win accuracy (30%) into an integrated
-        confidence score to lock onto the most optimal trajectory.
-        
-        Dynamically adjusts secondary target cap based on regime action:
-        - EXPLOIT_AGGRESSIVE: up to 5.0x
-        - EXPLOIT_MILD: up to 3.0x
-        - STANDARD: capped at 2.0x
-        - DEFEND: capped at 1.5x
+        Scores & ranks candidate multiplier targets [min_target, max_target] by assimilating:
+          1. Causal SHTC telemetry (`gap_z`, `gap_pct`, `km_hazard`, `reliability_weight`)
+             through `_SIGNAL_CALIBRATOR` (which locks uncalibrated SHTC timing weights to
+             0.00 via its OOS Kill-Switch unless walk-forward FDR + EV lift is proven),
+          2. Pre-Cursor Pattern Mining prototype similarity & probability,
+          3. Empirical historical accuracy, and
+          4. BackboneGuardian posture ceilings & exposure scaling (`NORMAL/CAUTIOUS/DEFENSIVE/STAND-DOWN`).
         """
         thresholds = [1.5, 2.0, 2.5, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 250.0, 500.0]
-        
-        # Calculate expected vs live gaps for each class
-        # Under survival function P(X >= x) = 0.97 / x, expected gap is x / 0.97
-        ratios = {}
-        for x in thresholds:
-            last_round = getattr(self, "last_crash_threshold_rounds", {}).get(x, 0)
-            live_delay = max(0, self.total_rounds - last_round)
-            expected = max(1.0, x / 0.97)
-            ratios[x] = live_delay / expected
 
         comp = self.last_composite or {}
         action = regime_action or comp.get("action", "STANDARD")
 
-        # Caching optimization: reuse target for 5 rounds if bounds and regime action remain unchanged
-        cache_key = (min_target, max_target, action)
-        cached_data = getattr(self, "_sec_target_cache", None)
-        if cached_data is not None:
-            last_round, last_key, last_target = cached_data
-            if last_key == cache_key and (self.total_rounds - last_round < 5) and not getattr(self, "_is_backtesting", False):
-                return float(last_target)
-        
-        # Determine ceiling threshold based on regime intensity and max_target bound
+        # Pull causal Guardian status & SHTC microstructure snapshot
+        g_stat = _GUARDIAN.get_status() if _GUARDIAN is not None else {"posture": "NORMAL", "exposure_mult": 1.0, "cap_mult": 1.0}
+        g_posture = str(g_stat.get("posture", "NORMAL"))
+
+        shtc_feats = None
+        if _SHTC is not None:
+            try:
+                shtc_feats = _SHTC.extract_causal_signal_features(
+                    thresholds=thresholds,
+                    vol_valid=bool(_SHTC_SYNC_STATE.get("vol_valid", True)),
+                    vol_rel_chg=float(_SHTC_SYNC_STATE.get("vol_rel_chg", 0.0)),
+                    player_rel_chg=float(_SHTC_SYNC_STATE.get("player_rel_chg", 0.0)),
+                )
+            except Exception:
+                shtc_feats = None
+
+        # Determine ceiling threshold based on regime intensity + Guardian posture + Wave/Sub-2x gate
         if action == "EXPLOIT_AGGRESSIVE":
             regime_ceiling = 5.0
         elif action == "EXPLOIT_MILD":
@@ -1763,16 +2096,35 @@ class AGMEngine:
         else:
             regime_ceiling = 2.0
 
+        wave_phase = str((shtc_feats or {}).get("wave_phase", "EQUILIBRIUM"))
+        if _CONFIG_MGR is not None:
+            dyn_ceil = float(_CONFIG_MGR.live.secondary_target_ceiling)
+            sec_min_cfg = float(_CONFIG_MGR.live.sec_target_min)
+            sec_max_cfg = float(_CONFIG_MGR.live.sec_target_max)
+            regime_ceiling = min(regime_ceiling, dyn_ceil, sec_max_cfg)
+            min_target = max(min_target, sec_min_cfg)
+        elif wave_phase in ("SUB2X_GRIND", "POST_OUTAGE_REWARM"):
+            regime_ceiling = min(regime_ceiling, 2.0)
+
+        if g_posture == POSTURE_STAND_DOWN or g_posture == "DEFENSIVE":
+            regime_ceiling = min(regime_ceiling, 1.5)
+        elif g_posture == "CAUTIOUS":
+            regime_ceiling = min(regime_ceiling, 2.0)
+
         eff_max = min(regime_ceiling, max_target) if max_target is not None else regime_ceiling
         eff_min = min_target if min_target is not None else 1.5
-
-        # If user explicitly specified max_target greater than regime ceiling, honor user ceiling
-        if max_target is not None and max_target > regime_ceiling:
+        if max_target is not None and max_target > regime_ceiling and g_posture == "NORMAL" and wave_phase not in ("SUB2X_GRIND", "POST_OUTAGE_REWARM"):
             eff_max = max_target
+
+        cache_key = (eff_min, eff_max, action, g_posture, wave_phase)
+        cached_data = getattr(self, "_sec_target_cache", None)
+        if cached_data is not None:
+            last_round, last_key, last_target = cached_data
+            if last_key == cache_key and (self.total_rounds - last_round < 5) and not getattr(self, "_is_backtesting", False):
+                return float(last_target)
 
         valid_thresholds = [x for x in thresholds if eff_min - 1e-4 <= x <= eff_max + 1e-4]
         if not valid_thresholds:
-            # If no discrete thresholds fit inside the custom range, clamp to closest
             valid_thresholds = [min(thresholds, key=lambda x: abs(x - eff_min))]
 
         # Query Pre-Cursor Pattern Mining Intelligence Layer
@@ -1786,7 +2138,7 @@ class AGMEngine:
                     cur_window,
                     regime_action=action,
                     min_target=eff_min,
-                    max_target=eff_max
+                    max_target=eff_max,
                 )
                 try:
                     pattern_probs = self.pattern_tracker.compute_class_probabilities(cur_window)
@@ -1794,28 +2146,36 @@ class AGMEngine:
                 except Exception:
                     pass
 
-        # Composite multi-factor scoring for each candidate in valid_thresholds
-        candidate_composite_scores = {}
-        for c in valid_thresholds:
-            # 1. Overdelay ratio contribution (normalized, cap at 2.0)
-            c_ratio = min(2.0, ratios.get(c, 1.0))
-            score_overdelay = c_ratio / 2.0  # in [0.0, 1.0]
+        tri_feats = _TRIANGLE_SHADOW.get_snapshot() if _TRIANGLE_SHADOW is not None else None
+        self.last_panel2_shadow = tri_feats
 
-            # 2. Pattern similarity & probability contribution
+        # Score each candidate through CausalSignalCalibrator (SHTC + Pattern + Triangle + Guardian)
+        candidate_composite_scores = {}
+        candidate_breakdowns = {}
+        for c in valid_thresholds:
             c_prob = pattern_probs.get(c, 1.0 / max(1, len(valid_thresholds)))
             c_sim = pattern_scores.get(c, {}).get("similarity", 0.50) if pattern_scores else 0.50
-            score_pattern = 0.60 * c_sim + 0.40 * min(1.0, c_prob * 2.5)
-
-            # 3. Empirical historical accuracy contribution
             hist_wr = pattern_scores.get(c, {}).get("details", {}).get("historical_win_rate", 0.50) if pattern_scores else 0.50
-            score_accuracy = min(1.0, hist_wr)
 
-            # Combined weighted score (30% delay ratio, 40% pattern alignment, 30% empirical accuracy)
-            total_score = 0.30 * score_overdelay + 0.40 * score_pattern + 0.30 * score_accuracy
-            candidate_composite_scores[c] = total_score
+            if _SIGNAL_CALIBRATOR is not None:
+                scored = _SIGNAL_CALIBRATOR.score_candidate_target(
+                    target=c,
+                    shtc_features=shtc_feats,
+                    guardian_status=g_stat,
+                    pattern_sim=c_sim,
+                    pattern_prob=c_prob,
+                    hist_accuracy=hist_wr,
+                    triangle_features=tri_feats,
+                )
+                candidate_composite_scores[c] = float(scored["total_score"])
+                candidate_breakdowns[c] = scored
+            else:
+                score_pattern = 0.60 * c_sim + 0.40 * min(1.0, c_prob * 2.5)
+                candidate_composite_scores[c] = 0.60 * score_pattern + 0.40 * min(1.0, hist_wr)
 
-        # Temperature-softmax distribution over candidate scores
-        import math, random
+        self.last_target_ranking = candidate_breakdowns
+
+        # Temperature-softmax distribution over calibrated candidate scores
         temperature = 0.15
         max_s = max(candidate_composite_scores.values()) if candidate_composite_scores else 1.0
         exp_scores = {c: math.exp((s - max_s) / temperature) for c, s in candidate_composite_scores.items()}
@@ -1823,36 +2183,21 @@ class AGMEngine:
         prob_dist = {c: exp_scores[c] / sum_exp for c in exp_scores}
 
         sorted_candidates = sorted(candidate_composite_scores.keys(), key=lambda x: candidate_composite_scores[x], reverse=True)
-        top_c = sorted_candidates[0]
-        if prob_dist.get(top_c, 0.0) >= 0.45 or getattr(self, "_is_backtesting", False):
-            best_threshold = top_c
-        else:
+        best_threshold = sorted_candidates[0]
+        if prob_dist.get(best_threshold, 0.0) < 0.45 and not getattr(self, "_is_backtesting", False):
             r_val = random.random()
             cum = 0.0
-            best_threshold = top_c
             for c, p in prob_dist.items():
                 cum += p
                 if r_val <= cum:
                     best_threshold = c
                     break
 
-        # Honor high-confidence pattern sieve advice if present
-        if pattern_advice and pattern_advice.get("advised", False):
+        if pattern_advice and pattern_advice.get("advised", False) and g_posture not in (POSTURE_STAND_DOWN, "DEFENSIVE"):
             adv_target = pattern_advice.get("target_class")
             if adv_target in valid_thresholds or (adv_target and eff_min - 1e-4 <= adv_target <= eff_max + 1e-4):
                 best_threshold = adv_target
-                if not getattr(self, "_is_backtesting", False) and not getattr(self, "_is_warming_up", False):
-                    logger.info(
-                        f"🧠 [Pattern Tracker Sieve] Locked onto range target {best_threshold}x (Sim: {pattern_advice.get('similarity', 0):.2f}, "
-                        f"Prob: {pattern_advice.get('confidence', 0)*100:.1f}%, Range: [{eff_min:.1f}x - {eff_max:.1f}x], Reason: {pattern_advice.get('reason')})"
-                    )
 
-        if not getattr(self, "_is_backtesting", False) and not getattr(self, "_is_warming_up", False):
-            logger.info(
-                f"🎯 [Secondary Panel Cashout Advisor] Range: [{eff_min:.1f}x - {eff_max:.1f}x] | "
-                + "Composite scores: " + ", ".join([f"{x}x: {candidate_composite_scores.get(x, 0):.2f}" for x in valid_thresholds])
-                + f" | Selected Dynamic Target: {best_threshold:.2f}x | Regime: {action}"
-            )
         final_target = float(best_threshold)
         self._sec_target_cache = (self.total_rounds, cache_key, final_target)
         return final_target
@@ -1971,23 +2316,16 @@ class AGMEngine:
         """R1: True if bankroll can fund T<=2 at economic floor unit with full M cover."""
         try:
             bal = float(balance if balance is not None else getattr(self, "current_balance", 0.0) or 0.0)
-            hist = int(getattr(self, "hist_max_cold_streak", 15) or 15)
+            if _CONFIG_MGR is not None:
+                hist = max(int(getattr(self, "hist_max_cold_streak", 15) or 15), int(_CONFIG_MGR.live.dynamic_hist_max_cold))
+                floor_u = float(_CONFIG_MGR.live.t2_unit_floor)
+                kappa = float(_CONFIG_MGR.live.t2_cover_kappa)
+                frac = float(_CONFIG_MGR.live.t2_max_balance_frac)
+            else:
+                hist = int(getattr(self, "hist_max_cold_streak", 15) or 15)
+                floor_u, kappa, frac = 5.0, 1.05, 0.85
             T = 2
-            M = max(6, hist - T + 1)  # 14
-            floor_u = 5.0
-            try:
-                import os, yaml
-                if os.path.exists("config_enhanced.yaml"):
-                    with open("config_enhanced.yaml", "r", encoding="utf-8") as f:
-                        cfg = yaml.safe_load(f) or {}
-                    prec = ((cfg.get("intelligence") or {}).get("precision") or {})
-                    floor_u = float(prec.get("t2_unit_floor", 5.0) or 5.0)
-                    kappa = float(prec.get("t2_cover_kappa", 1.05) or 1.05)
-                    frac = float(prec.get("t2_max_balance_frac", 0.85) or 0.85)
-                else:
-                    kappa, frac = 1.05, 0.85
-            except Exception:
-                kappa, frac = 1.05, 0.85
+            M = max(6, hist - T + 1)  # 14+
             need = floor_u * ((2 ** M) - 1) * kappa
             ok = bal * frac >= need
             self._low_t_unit_ok = bool(ok)
@@ -1998,14 +2336,12 @@ class AGMEngine:
 
     def se_pause(self) -> bool:
         _, thr = self.COOLDOWN_PARAMS.get(min(self.current_T, 10), (0.65, 0.30))
+        if _CONFIG_MGR is not None:
+            thr = thr * float(_CONFIG_MGR.live.se_pause_thr_mult)
         gaps = self.class_gaps.get(self.current_T)
         if not gaps or len(gaps) < 3:
             return False
-        
-        # Regime-adaptive tolerance proportional to signal strength:
-        # In sustained hot regimes (EXPLOIT_MILD / EXPLOIT_AGGRESSIVE), dynamically expand threshold
-        # proportional to signal strength (e.g. + 0.05 + 0.08 * sig_strength) so high-conviction continuation
-        # opportunities are not prematurely paused. In DEFENSE, tighten proportionately.
+
         comp = getattr(self, "last_composite", None)
         if comp and isinstance(comp, dict):
             action = comp.get("action", "")
@@ -2019,23 +2355,15 @@ class AGMEngine:
 
     def compute_dynamic_T(self) -> int:
         """
-        T-Intelligence v3 — defender, not blocker.
-
-        Design principles (memoryless Aviator, hist max cold <2x ≈ 15):
-          • Anchor T = 5 (user reference). Pure martingale from T=5 with M covering
-            remaining depth has empirically survived long sessions.
-          • Lower T toward min_T=4 when Class-5/6 colds dominate (safe profit windows).
-          • Raise T only on factual deep-cold density (multiple 8+, any 12+, or active
-            extreme tail in progress) — never on weak ETI/disparity noise alone.
-          • Class-5 pre-hit is a *signal* that deeper tails are less immediate; use it
-            to capitalize frequency of small wins and build ruin buffer.
-
+        T-Intelligence v3 — wave-, session-, & sub-2x-cycle-aware defender.
         Returns integer T in [min_T, max_T].
         """
-        anchor = int(getattr(self, "T_ANCHOR", 5))
+        live_anchor = int(_CONFIG_MGR.live.dynamic_T_anchor) if _CONFIG_MGR is not None else int(getattr(self, "T_ANCHOR", 5))
+        self.T_ANCHOR = live_anchor
+        anchor = live_anchor
         base = int(getattr(self, "base_T", anchor) or anchor)
-        min_t = int(getattr(self, "min_T", 2))
-        max_t = int(getattr(self, "max_T", 7))
+        min_t = int(_CONFIG_MGR.live.dynamic_T_min) if _CONFIG_MGR is not None else int(getattr(self, "min_T", 2))
+        max_t = int(_CONFIG_MGR.live.dynamic_T_max) if _CONFIG_MGR is not None else int(getattr(self, "max_T", 7))
         # Prefer anchor as the neutral center when base was scaled too high (7–9)
         neutral = min(base, anchor) if base > anchor + 1 else base
         neutral = max(min_t, min(max_t, neutral if neutral else anchor))
@@ -2096,9 +2424,14 @@ class AGMEngine:
             try:
                 _pol = self._load_t_regime_policy()
                 _step = max(1, int(_pol.get("max_step_down", 2) or 2))
+                _prefer_t4 = bool(_pol.get("prefer_t4_before_t2", True))
+                _nfloor = max(min_t, int(_pol.get("normal_floor", 4) or 4))
             except Exception:
-                _step = 1
-            proposed = max(min_t, neutral - _step)
+                _step, _prefer_t4, _nfloor = 1, True, 4
+            if _prefer_t4 and neutral > _nfloor:
+                proposed = max(_nfloor, neutral - 1)
+            else:
+                proposed = max(min_t, neutral - _step)
             is_valid, rej = self.verify_negative_t_adjustment(proposed)
             if is_valid:
                 T = proposed
@@ -2179,8 +2512,35 @@ class AGMEngine:
                 T = neutral
                 reasons.append(f"anchor hold T={T}")
 
-        # Final clamp
+        # Final clamp & DeepColdRadar / CONTINUITY_GUARD T-defense
+        cfg_m = self._cfg()
+        dc_st = getattr(self, "last_deep_cold_status", None) or (
+            self.deep_cold_radar.get_status() if getattr(self, "deep_cold_radar", None) is not None else {}
+        )
+        dc_bump = int(dc_st.get("recommended_T_bump", 0) or 0)
+        if dc_bump > 0:
+            T = min(max_t, max(int(T), neutral + dc_bump))
+            reasons.append(f"DeepColdRadar({dc_st.get('warning_level', 'ELEVATED')}) → T={T}")
+        dc_floor = int(dc_st.get("recommended_T_floor", 0) or 0)
+        if dc_floor > 0:
+            cg_t = min(max_t, max(base, dc_floor))
+            if T < cg_t:
+                T = cg_t
+                reasons.append(f"ContinuityGuard → T={T} (warm {dc_st.get('warm_start_rounds', 0)}/10)")
+
         T = max(min_t, min(max_t, int(T)))
+        # Rolling 24h Drawdown Brake: clamp T >= max(5, neutral) when trailing 24h PnL retraces >25%
+        try:
+            _prot_st = getattr(self, "last_protection_state", None) or {}
+            _brake_on = bool(_prot_st.get("rolling_24h_drawdown_brake_active", False))
+            _brake_cfg = bool(getattr(cfg_m.live, "rolling_24h_drawdown_brake_enabled", True)) if cfg_m is not None else True
+            if _brake_on and _brake_cfg:
+                _brake_t = min(max_t, max(5, neutral))
+                if T < _brake_t:
+                    T = _brake_t
+                    reasons.append(f"Rolling24hBrake → T={T}")
+        except Exception:
+            pass
         # R5: after deep cold, ban T<=3 for N rounds (keep T>=4 profitable grind)
         try:
             _pdl = int(getattr(self, "_post_deep_t_floor_left", 0) or 0)
@@ -2235,22 +2595,54 @@ class AGMEngine:
         # Compute multi-factor dynamic T
         self.current_T = self.compute_dynamic_T()
 
-        # GOD-MODE T↔M pairing for observed max cold streak = 15:
-        #   coverage = T + M  >= 15  ⇒  M = max(6, 15 - T)
-        #   T=4 → M=11 | T=5 → M=10 | T=6 → M=9 | T=7 → M=8
-        # This guarantees martingale depth covers the empirical cold tail
-        # without relying on arbitrary base_M drift.
+        # Sync anchored dynamic hist_max_cold_streak from Tier-2 config & DeepColdRadar (never shrink below 15)
+        dc_obs_max = int((getattr(self, "last_deep_cold_status", None) or {}).get("obs_max_cold", 15) or 15)
+        if _CONFIG_MGR is not None:
+            self.hist_max_cold_streak = max(
+                int(getattr(self, "hist_max_cold_streak", 15) or 15),
+                int(_CONFIG_MGR.live.dynamic_hist_max_cold),
+                dc_obs_max,
+            )
+            self.overload_entry_threshold = float(_CONFIG_MGR.live.overload_entry_threshold)
+            self.max_cooldown_rounds = int(_CONFIG_MGR.live.max_cooldown_rounds)
+        else:
+            self.hist_max_cold_streak = max(int(getattr(self, "hist_max_cold_streak", 15) or 15), dc_obs_max)
+
         HIST_MAX_COLD = int(getattr(self, "hist_max_cold_streak", 15))
-        # Forensic: on max cold L=15, entry at T experiences ~L-T+1 loss steps → M >= L-T+1
-        paired_M = max(6, HIST_MAX_COLD - int(self.current_T) + 1)
-        # Soft floor/ceiling for solvency
-        paired_M = max(6, min(HIST_MAX_COLD, paired_M))
-        self.current_M = paired_M
+        bal_hint = float(getattr(self, "current_balance", 0.0) or 0.0)
+        if getattr(self, "protection_ledger", None) is not None and bal_hint > 0.0:
+            riskable_hint, _ = self.protection_ledger.get_riskable_balance(bal_hint)
+        else:
+            riskable_hint = bal_hint
+        base_u_hint = max(1.0, float(getattr(self, "min_stake", 1.0) or 1.0))
+        if resolve_adaptive_m_ceiling is not None and riskable_hint > 0.0:
+            paired_M, _ = resolve_adaptive_m_ceiling(
+                balance=riskable_hint,
+                unit=base_u_hint,
+                obs_max_cold=HIST_MAX_COLD,
+                T_entry=int(self.current_T),
+                prioritize_m16=bool(_CONFIG_MGR.live.prioritize_m16_enabled) if _CONFIG_MGR is not None else True,
+                m_default=int(_CONFIG_MGR.live.m_target_default) if _CONFIG_MGR is not None else 16,
+                extend_17_18=bool(_CONFIG_MGR.live.m_extend_to_17_18_enabled) if _CONFIG_MGR is not None else True,
+                buffer_steps=int(_CONFIG_MGR.live.m_extend_buffer_steps) if _CONFIG_MGR is not None else 2,
+                retained_cushion=0.0,
+                min_cover_base=6,
+                max_wallet_balance=bal_hint,
+            )
+        else:
+            paired_M = max(6, min(HIST_MAX_COLD, max(6, HIST_MAX_COLD - int(self.current_T) + 1)))
+        self.current_M = int(paired_M)
 
         if self.current_T > self.base_T:
-            self.stake_multiplier_override = 0.5 if (self.current_T - self.base_T >= 2) else 0.75
+            min_sm = float(_CONFIG_MGR.live.min_stake_multiplier) if _CONFIG_MGR is not None else float(getattr(self, "min_stake_multiplier", 0.70))
+            self.stake_multiplier_override = max(min_sm, 0.70 if (self.current_T - self.base_T >= 2) else 0.80)
         elif self.current_T < self.base_T:
-            self.stake_multiplier_override = 1.25 if (self.base_T - self.current_T >= 1) else 1.15
+            allow_up = bool(_CONFIG_MGR.live.allow_upsize) if _CONFIG_MGR is not None else bool(getattr(self, "allow_upsize", False))
+            max_sm = float(_CONFIG_MGR.live.max_stake_multiplier) if _CONFIG_MGR is not None else float(getattr(self, "max_stake_multiplier", 1.0))
+            if allow_up:
+                self.stake_multiplier_override = min(max_sm, 1.25 if (self.base_T - self.current_T >= 1) else 1.15)
+            else:
+                self.stake_multiplier_override = min(1.0, max_sm)
         else:
             self.stake_multiplier_override = 1.0
 
@@ -2270,7 +2662,8 @@ class AGMEngine:
         else:
             self.cooldown_factor = cf_default
 
-    def observe(self, crash: float, round_no: int, player_count=None, total_win=None):
+    def observe(self, crash: float, round_no: int, player_count=None, total_win=None,
+                ts_epoch: Optional[float] = None, gap_sec: Optional[float] = None):
         # Update moving averages in the neural optimizer
         self.neural_optimizer.update_moving_averages(player_count, total_win, crash)
 
@@ -2290,6 +2683,120 @@ class AGMEngine:
         # 2. Update states with the current round's crash first so we are completely up-to-date
         self.total_rounds = round_no
         self.recent_crashes.append(crash)
+        if int(getattr(self, "_post_deep_t_floor_left", 0) or 0) > 0:
+            self._post_deep_t_floor_left = max(0, int(self._post_deep_t_floor_left) - 1)
+
+        # Update DeepColdRadar continuously (unpooled 12+ tracking + CONTINUITY_GUARD)
+        self._last_obs_ts_epoch = ts_epoch
+        if getattr(self, "deep_cold_radar", None) is not None:
+            try:
+                self.last_deep_cold_status = self.deep_cold_radar.observe(
+                    crash, round_no, ts_epoch=ts_epoch, gap_sec=gap_sec
+                )
+                if _DEEP_COLD_RADAR is not None and not getattr(self, "_is_backtesting", False):
+                    _DEEP_COLD_RADAR.observe(crash, round_no, ts_epoch=ts_epoch, gap_sec=gap_sec)
+                self.pause_sidecars = bool(self.last_deep_cold_status.get("pause_sidecars", False))
+                if (
+                    bool(self.last_deep_cold_status.get("continuity_guard_active", False))
+                    and int(self.last_deep_cold_status.get("warm_start_rounds", 0) or 0) == 1
+                    and not getattr(self, "active_bet_sequence", False)
+                ):
+                    self.current_streak = 0
+                dc_max = int(self.last_deep_cold_status.get("obs_max_cold", 15) or 15)
+                if dc_max > int(getattr(self, "hist_max_cold_streak", 15) or 15):
+                    self.hist_max_cold_streak = dc_max
+            except Exception:
+                pass
+
+        # Settle shadow X12 sequence if tracking in shadow mode before causal ACD update
+        _sh_seq = getattr(self, "_shadow_x12_seq", None)
+        if _sh_seq is not None:
+            _sh_bet = float(_sh_seq.get("pending_bet", 0.0) or 0.0)
+            if _sh_bet > 0.0:
+                _sh_spent = float(_sh_seq.get("spent", 0.0) or 0.0) + _sh_bet
+                _sh_seq["spent"] = _sh_spent
+                _sh_step = int(_sh_seq.get("step", 0) or 0) + 1
+                _sh_seq["step"] = _sh_step
+                if crash >= 2.0:
+                    _sh_gross = _sh_bet * 2.0
+                    if getattr(self, "shadow_event_logger", None) is not None:
+                        self.shadow_event_logger.log_event(
+                            "x12_close",
+                            payload={
+                                "shadow": True,
+                                "won": True,
+                                "steps_taken": _sh_step,
+                                "cum_seq_spent_kes": round(_sh_spent, 2),
+                                "gross_payout_kes": round(_sh_gross, 2),
+                                "net_cycle_pnl_kes": round(_sh_gross - _sh_spent, 2),
+                                "reason": "SHADOW_CYCLE_WIN",
+                                **self._acd_shadow_fields(),
+                            },
+                            ts_epoch=ts_epoch,
+                            round_idx=round_no,
+                        )
+                    self._shadow_x12_seq = None
+                elif _sh_step >= int(_sh_seq.get("M", 7) or 7):
+                    if getattr(self, "shadow_event_logger", None) is not None:
+                        self.shadow_event_logger.log_event(
+                            "x12_close",
+                            payload={
+                                "shadow": True,
+                                "won": False,
+                                "steps_taken": _sh_step,
+                                "cum_seq_spent_kes": round(_sh_spent, 2),
+                                "gross_payout_kes": 0.0,
+                                "net_cycle_pnl_kes": round(-_sh_spent, 2),
+                                "reason": "SHADOW_DEPTH_CEILING",
+                                **self._acd_shadow_fields(),
+                            },
+                            ts_epoch=ts_epoch,
+                            round_idx=round_no,
+                        )
+                    self._shadow_x12_seq = None
+                else:
+                    _sh_seq["pending_bet"] = 0.0
+
+        # Strictly causal (< t) Triangle ACD regime update
+        if getattr(self, "triangle_acd", None) is not None and bool(getattr(self, "triangle_acd_enabled", True)):
+            try:
+                self.last_triangle_acd_state = self.triangle_acd.observe(
+                    crash,
+                    round_no,
+                    ts_epoch=ts_epoch,
+                    gap_sec=gap_sec,
+                    deep_cold_status=getattr(self, "last_deep_cold_status", None),
+                )
+                if (
+                    bool(self.last_triangle_acd_state.get("continuity_guard_active", False))
+                    and int(self.last_triangle_acd_state.get("warm_start_rounds", 0) or 0) == 1
+                    and not getattr(self, "active_bet_sequence", False)
+                ):
+                    self.current_streak = 0
+            except Exception:
+                pass
+
+        # Strictly causal (<= t-1) Dual-Panel P2 Sniper shadow tracker
+        if getattr(self, "dual_panel_sniper", None) is not None:
+            try:
+                _dps_dec, _dps_set = self.dual_panel_sniper.step_round(
+                    crash,
+                    ts_epoch=ts_epoch,
+                    total_bets=total_win,
+                    player_count=player_count,
+                )
+                self.last_dual_panel_sniper_state = {
+                    "p1_target_mult": float(self.dual_panel_sniper.cfg.p1_target_mult),
+                    "p1_vault_kes": round(float(self.dual_panel_sniper.p1_vault_kes), 2),
+                    "p1_realized_pnl": round(float(self.dual_panel_sniper.p1_realized_pnl), 2),
+                    "p2_state": _dps_set.get("p2_state"),
+                    "p2_compound_step": _dps_set.get("p2_compound_step"),
+                    "p2_vault_kes": round(float(self.dual_panel_sniper.p2_vault_kes), 2),
+                    "p2_realized_pnl": round(float(self.dual_panel_sniper.p2_realized_pnl), 2),
+                    "last_decision": _dps_dec,
+                }
+            except Exception:
+                pass
 
         # Update last crash threshold rounds
         if not hasattr(self, "last_crash_threshold_rounds"):
@@ -2298,9 +2805,52 @@ class AGMEngine:
             if crash >= x:
                 self.last_crash_threshold_rounds[x] = round_no
 
+        # Per-row volume telemetry for shadow triangle scoring (falls back to _SHTC_SYNC_STATE only if total_win is omitted)
+        row_v_ok = bool(_SHTC_SYNC_STATE.get("vol_valid", True))
+        _sync_chg = float(_SHTC_SYNC_STATE.get("vol_rel_chg", 0.0) or 0.0)
+        row_v_dir = 1 if _sync_chg > 0 else (-1 if _sync_chg < 0 else 0)
+        if total_win is not None:
+            try:
+                tw_f = float(total_win)
+            except (TypeError, ValueError):
+                tw_f = 0.0
+            row_v_ok = math.isfinite(tw_f) and tw_f > 0.0
+            prev_v_ok = bool(getattr(self, "_last_obs_vol_valid", False))
+            prev_v_val = float(getattr(self, "_last_obs_bets_vol", 0.0) or 0.0)
+            if row_v_ok and prev_v_ok and prev_v_val > 0.0:
+                row_v_dir = 1 if tw_f > prev_v_val else (-1 if tw_f < prev_v_val else 0)
+            else:
+                row_v_dir = 0
+            self._last_obs_vol_valid = row_v_ok
+            self._last_obs_bets_vol = tw_f if row_v_ok else 0.0
+
+        if _TRIANGLE_SHADOW is not None and not getattr(self, "_is_backtesting", False):
+            try:
+                _g_st = _GUARDIAN.get_status() if _GUARDIAN is not None else None
+                _w_ph = str((_CONFIG_MGR.wave_tracker.get_state() if _CONFIG_MGR is not None else {}).get("phase", "EQUILIBRIUM"))
+                _ks_lk = not bool(_SIGNAL_CALIBRATOR.shtc_signal_active) if _SIGNAL_CALIBRATOR is not None else True
+                self.last_panel2_shadow = _TRIANGLE_SHADOW.observe_and_score(
+                    crash=crash,
+                    round_idx=round_no,
+                    vol_valid=row_v_ok,
+                    vol_dir=row_v_dir,
+                    guardian_status=_g_st,
+                    wave_phase=_w_ph,
+                    kill_switch_locked=_ks_lk,
+                )
+            except Exception:
+                pass
+
         if crash >= 2.0:
             # Cold streak ends! Record length.
             cls = self.current_streak
+            deep_thr = int(_CONFIG_MGR.live.post_deep_cold_depth) if _CONFIG_MGR is not None else int(getattr(self, "_post_deep_cold_depth", 5) or 5)
+            deep_rounds = int(_CONFIG_MGR.live.post_deep_t_floor_rounds) if _CONFIG_MGR is not None else int(getattr(self, "_post_deep_t_floor_rounds", 8) or 8)
+            if _CONFIG_MGR is not None:
+                self._post_deep_t_min = int(_CONFIG_MGR.live.post_deep_t_min)
+            if cls >= deep_thr:
+                self._post_deep_t_floor_left = max(int(getattr(self, "_post_deep_t_floor_left", 0) or 0), deep_rounds)
+
             self.neural_optimizer.track_hot_regime_metrics(self, crash, ended_cold_streak=cls)
             prev = self.last_occurrence.get(cls)
             if prev is not None:
@@ -2420,56 +2970,81 @@ class AGMEngine:
             "chisq_sig":  int(chisq_sig),
         }
 
-        # ── Martingale Active Sequence (MUST complete frozen depth — no mid-flight WAIT) ──
+        # ── Martingale Active Sequence (MUST respect frozen depth + Pre-Step Stop-Loss & Net-Pos Guard) ──
+        cfg_m = self._cfg()
         if self.active_bet_sequence:
             actual_start = getattr(self, "active_seq_actual_start_stake", 0.0) or self.martingale_start_stake
             if not actual_start or actual_start <= 0:
                 actual_start = float(getattr(self, "martingale_start_stake", 0.0) or getattr(self, "base_unit", 1.0) or 1.0)
             doubling_stake = round(actual_start * (2 ** self.martingale_step), 2)
-            seq_drawdown = getattr(self, "active_seq_drawdown", 0.0)
-            target_p = getattr(self, "active_seq_target_profit", max(1.0, float(getattr(self, "base_unit", 1.0) or 1.0)))
-            recovery_full = float(math.ceil(seq_drawdown + max(1.0, target_p)))
-            final_stake = max(doubling_stake, recovery_full)
+            seq_drawdown = float(getattr(self, "active_seq_drawdown", 0.0) or 0.0)
+            target_p = float(getattr(self, "active_seq_target_profit", max(1.0, float(getattr(self, "base_unit", 1.0) or 1.0))))
+            target_mult = float(getattr(self, "active_seq_target_mult", 2.0) or 2.0)
+            min_st = float(getattr(self, "min_stake", 1.0) or 1.0)
+            int_only = bool(getattr(self, "integer_stakes_only", True))
+            req_net_pos = bool(cfg_m.live.require_net_positive_step_recovery) if cfg_m is not None else True
+            pure_surplus_only = bool(cfg_m.live.enforce_pure_surplus_vault_split) if cfg_m is not None else True
+            if compute_loss_free_step_stake is not None:
+                final_stake = compute_loss_free_step_stake(
+                    cum_seq_spent=seq_drawdown,
+                    nominal_stake=doubling_stake,
+                    target_mult=target_mult,
+                    min_target_profit=max(min_st, target_p),
+                    min_stake=min_st,
+                    integer_stakes_only=int_only,
+                    require_net_positive=req_net_pos,
+                )
+            else:
+                edge_m = max(0.05, target_mult - 1.0)
+                recovery_full = float(math.ceil((seq_drawdown + max(1.0, target_p)) / edge_m))
+                final_stake = max(doubling_stake, recovery_full)
             balance = getattr(self, "current_balance", 10000.0)
+            raw_bal = float(balance if balance is not None else 10000.0)
+            riskable_bal = raw_bal
+            if getattr(self, "protection_ledger", None) is not None and raw_bal > 0.0:
+                riskable_bal, prot_info = self.protection_ledger.get_riskable_balance(raw_bal)
+                self.last_protection_state = prot_info
 
             # Frozen sequence depth only — never follow live current_M shrink
             seq_M = int(getattr(self, "active_seq_M", 0) or 0)
             if seq_M < 1:
                 seq_M = max(1, int(getattr(self, "current_M", 10) or 10))
                 self.active_seq_M = seq_M
-            # Keep display M aligned with frozen sequence depth
             self.current_M = seq_M
 
-            if self.martingale_step >= seq_M:
-                self.active_bet_sequence = False
-                self.martingale_step = 0
-                self.martingale_start_stake = 0.0
-                self.active_seq_drawdown = 0.0
-                self.active_seq_actual_start_stake = 0.0
-                self.active_seq_M = 0
-                self.last_signal = "WAIT"
-                self.last_reason = (
-                    f"🛑 [Martingale Depth Exhausted] Sequence reached frozen maximum depth M={seq_M}. "
-                    f"Sequence terminated to protect remaining capital."
-                )
-                return self.last_signal, 0.0, self.last_reason
-
-            # Pre-flight: prefer continue sequence; only hard-stop if truly insolvent
-            if balance is not None and (balance - final_stake < 5.0 or balance < final_stake):
-                # Try minimum continuation stake if full recovery stake exceeds balance
-                min_st = float(getattr(self, "min_stake", 1.0) or 1.0)
-                if balance >= min_st + 5.0 and balance >= doubling_stake:
-                    final_stake = min(final_stake, max(min_st, float(math.floor((balance - 5.0) * 100) / 100.0)))
-                    self.last_signal = "BET"
-                    self.last_stake = final_stake
-                    self.last_reason = (
-                        f"Martingale Step {self.martingale_step + 1}/{seq_M} | "
-                        f"Stake: {final_stake:.2f} (capital-compressed, sequence CONTINUES) | "
-                        f"Frozen M={seq_M}"
+            def _abort_active_sequence(reason_msg: str, x12_close_reason: str = "ABORTED") -> Tuple[str, float, str]:
+                was_x12 = bool(getattr(self, "active_seq_is_x12", False))
+                steps_done = int(getattr(self, "martingale_step", 0) or 0)
+                if seq_drawdown > 0.0 and getattr(self, "protection_ledger", None) is not None:
+                    self.last_protection_state = self.protection_ledger.record_cycle_settlement(
+                        gross_win_payout=0.0,
+                        cum_seq_spent=seq_drawdown,
+                        ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                        enforce_pure_surplus_split=pure_surplus_only,
+                        cumulative_session_pnl=float(getattr(self, "profit", 0.0) or 0.0),
                     )
-                    return self.last_signal, final_stake, self.last_reason
-                # True insolvency — end sequence
+                    self._emit_shield_ledger(round_no=getattr(self, "total_rounds", None), snap=self.last_protection_state)
+                if was_x12 and getattr(self, "shadow_event_logger", None) is not None:
+                    self.shadow_event_logger.log_event(
+                        "x12_close",
+                        payload={
+                            "shadow": False,
+                            "won": False,
+                            "steps_taken": steps_done,
+                            "cum_seq_spent_kes": round(seq_drawdown, 2),
+                            "gross_payout_kes": 0.0,
+                            "net_cycle_pnl_kes": round(-seq_drawdown, 2),
+                            "reason": x12_close_reason,
+                            **self._acd_shadow_fields(),
+                        },
+                        ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                        round_idx=getattr(self, "total_rounds", None),
+                    )
+                if was_x12 and getattr(self, "triangle_acd", None) is not None:
+                    self.triangle_acd.record_x12_outcome(False)
                 self.active_bet_sequence = False
+                self.active_seq_is_x12 = False
+                self.active_seq_locked_cap = 0.0
                 self.martingale_step = 0
                 self.martingale_start_stake = 0.0
                 self.active_seq_drawdown = 0.0
@@ -2480,14 +3055,175 @@ class AGMEngine:
                 max_cd = int(getattr(self, "max_cooldown_rounds", 12))
                 self.cooldown_remaining = min(max_cd, max(5, int(self.current_T)))
                 self.last_signal = "WAIT"
-                self.last_reason = (
-                    f"🛑 [Capital Defense Stop-Loss] Step {self.martingale_step + 1}/{self.current_M} stake ({final_stake:.2f} KES) "
-                    f"exceeds available balance ({balance:.2f} KES). Sequence terminated to protect remaining capital."
-                )
+                self.last_reason = reason_msg
                 return self.last_signal, 0.0, self.last_reason
 
+            if bool(getattr(self, "active_seq_is_x12", False)) and getattr(self, "triangle_acd", None) is not None:
+                exit_early, exit_reason = self.triangle_acd.should_exit_open_x12(
+                    getattr(self, "last_deep_cold_status", None)
+                )
+                if exit_early:
+                    return _abort_active_sequence(
+                        f"🛑 [Triangle ACD {exit_reason}] Closed open X12 sequence cleanly before step {self.martingale_step + 1}/{seq_M}.",
+                        x12_close_reason=exit_reason,
+                    )
+
+            if self.martingale_step >= seq_M:
+                return _abort_active_sequence(
+                    f"🛑 [Martingale Depth Exhausted] Sequence reached frozen maximum depth M={seq_M}. "
+                    f"Sequence terminated to protect remaining capital.",
+                    x12_close_reason="DEPTH_CEILING_REACHED",
+                )
+
+            # Pre-Step Solvency & Stop-Loss Guard: cum_seq_spent + s_k <= min(riskable, |max_daily_loss|, cartridge_budget)
+            prior_session_dd = max(0.0, -(float(getattr(self, "profit", 0.0) or 0.0) + seq_drawdown))
+            mdl_raw = abs(float(getattr(self, "max_daily_loss", getattr(self, "stop_loss", -8500.0)) or 0.0))
+            eff_daily_cap = max(0.0, mdl_raw - prior_session_dd) if mdl_raw > 0.0 else 0.0
+            cart_budget = float(getattr(self, "cartridge_budget_kes", 0.0) or 0.0)
+            locked_cap = float(getattr(self, "active_seq_locked_cap", 0.0) or 0.0)
+            eff_cart_budget = (
+                min(cart_budget, locked_cap)
+                if (cart_budget > 0.0 and locked_cap > 0.0)
+                else (locked_cap if locked_cap > 0.0 else cart_budget)
+            )
+            if mdl_raw > 0.0 and eff_daily_cap <= 1e-6:
+                if getattr(self, "shadow_event_logger", None) is not None:
+                    self.shadow_event_logger.log_event(
+                        "solvency_guard_trip",
+                        payload={
+                            "is_x12": bool(getattr(self, "active_seq_is_x12", False)),
+                            "step": self.martingale_step + 1,
+                            "req_stake_kes": round(final_stake, 2),
+                            "projected_kes": round(seq_drawdown + final_stake, 2),
+                            "step_limit_kes": 0.0,
+                            "equity_kes": round(raw_bal, 2),
+                            "reason": "DAILY_LOSS_BUDGET_EXHAUSTED",
+                        },
+                        ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                        round_idx=getattr(self, "total_rounds", None),
+                    )
+                return _abort_active_sequence(
+                    f"🛑 [Pre-Step Solvency & Stop-Loss Guard] Remaining daily loss budget exhausted "
+                    f"(prior_dd={prior_session_dd:.2f} KES >= limit={mdl_raw:.2f} KES). Aborted BEFORE submission.",
+                    x12_close_reason="DAILY_LOSS_BUDGET_EXHAUSTED",
+                )
+            if check_pre_step_solvency_and_stop_loss is not None:
+                sol_ok, proj_spend, step_lim, sol_msg = check_pre_step_solvency_and_stop_loss(
+                    cum_seq_spent=seq_drawdown,
+                    step_stake=final_stake,
+                    riskable_balance=riskable_bal,
+                    max_daily_loss=eff_daily_cap if mdl_raw > 0.0 else None,
+                    cartridge_budget_kes=eff_cart_budget if eff_cart_budget > 0.0 else None,
+                )
+            else:
+                cum_limits: List[float] = []
+                if mdl_raw > 0.0:
+                    cum_limits.append(eff_daily_cap)
+                if eff_cart_budget > 0.0:
+                    cum_limits.append(eff_cart_budget)
+                cum_lim = min(cum_limits) if cum_limits else (seq_drawdown + max(0.0, riskable_bal))
+                step_lim = min(max(0.0, riskable_bal), max(0.0, cum_lim - seq_drawdown))
+                proj_spend = seq_drawdown + final_stake
+                sol_ok = (final_stake > 0.0) and (final_stake <= step_lim + 1e-6)
+                sol_msg = "PRE_STEP_STOP_LOSS_GUARD" if not sol_ok else "STEP_SOLVENT"
+
+            wallet_tight = (balance is not None) and (raw_bal < final_stake or raw_bal - final_stake < 5.0)
+            if (not sol_ok) or wallet_tight:
+                # Only allow compressed stake if it ALSO clears step_lim, raw_bal - 5.0, AND guarantees strict net-positive win
+                cap_headroom = max(0.0, min(step_lim, raw_bal - 5.0))
+                compressed_stake = (
+                    max(min_st, float(math.floor(cap_headroom)))
+                    if int_only
+                    else max(min_st, float(math.floor(cap_headroom * 100.0) / 100.0))
+                ) if cap_headroom >= min_st else 0.0
+                net_if_win = (compressed_stake * max(0.05, target_mult - 1.0)) - seq_drawdown
+                if (
+                    compressed_stake >= min_st
+                    and compressed_stake <= step_lim + 1e-6
+                    and raw_bal >= compressed_stake
+                    and compressed_stake >= doubling_stake
+                    and (not req_net_pos or net_if_win > 0.0)
+                ):
+                    final_stake = min(final_stake, compressed_stake)
+                    if bool(getattr(self, "active_seq_is_x12", False)) and getattr(self, "shadow_event_logger", None) is not None:
+                        self.shadow_event_logger.log_event(
+                            "x12_step",
+                            payload={
+                                "shadow": False,
+                                "step": self.martingale_step + 1,
+                                "M": seq_M,
+                                "step_stake_kes": round(final_stake, 2),
+                                "cum_seq_spent_kes": round(seq_drawdown, 2),
+                                "regime_state": str((getattr(self, "last_triangle_acd_state", None) or {}).get("regime_state", _TRI_STATE_X1_X2)),
+                                **self._acd_shadow_fields(),
+                            },
+                            ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                            round_idx=getattr(self, "total_rounds", None),
+                        )
+                    self.last_signal = "BET"
+                    self.last_stake = final_stake
+                    self.last_reason = (
+                        f"Martingale Step {self.martingale_step + 1}/{seq_M} | "
+                        f"Stake: {final_stake:.2f} (cap-compressed net+{net_if_win:.2f}, sequence CONTINUES) | "
+                        f"Frozen M={seq_M}"
+                    )
+                    return self.last_signal, final_stake, self.last_reason
+
+                if getattr(self, "shadow_event_logger", None) is not None:
+                    self.shadow_event_logger.log_event(
+                        "solvency_guard_trip",
+                        payload={
+                            "is_x12": bool(getattr(self, "active_seq_is_x12", False)),
+                            "step": self.martingale_step + 1,
+                            "req_stake_kes": round(final_stake, 2),
+                            "projected_kes": round(proj_spend, 2),
+                            "step_limit_kes": round(step_lim, 2),
+                            "equity_kes": round(raw_bal, 2),
+                            "reason": sol_msg,
+                        },
+                        ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                        round_idx=getattr(self, "total_rounds", None),
+                    )
+                return _abort_active_sequence(
+                    f"🛑 [Pre-Step Solvency & Stop-Loss Guard] Step {self.martingale_step + 1}/{seq_M} stake {final_stake:.2f} KES "
+                    f"(step_limit={step_lim:.2f} KES, projected={proj_spend:.2f} KES, bal={raw_bal:.2f} KES, {sol_msg}). "
+                    f"Aborted BEFORE submission to guarantee zero stop-loss overshoot & zero net-loss wins.",
+                    x12_close_reason=f"PRE_STEP_GUARD({sol_msg})",
+                )
+
+            if bool(getattr(self, "active_seq_is_x12", False)) and getattr(self, "shadow_event_logger", None) is not None:
+                self.shadow_event_logger.log_event(
+                    "x12_step",
+                    payload={
+                        "shadow": False,
+                        "step": self.martingale_step + 1,
+                        "M": seq_M,
+                        "step_stake_kes": round(final_stake, 2),
+                        "cum_seq_spent_kes": round(seq_drawdown, 2),
+                        "regime_state": str((getattr(self, "last_triangle_acd_state", None) or {}).get("regime_state", _TRI_STATE_X1_X2)),
+                        **self._acd_shadow_fields(),
+                    },
+                    ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                    round_idx=getattr(self, "total_rounds", None),
+                )
+
+            # Pre-Bet Intelligent Network & Datalink Gate (Continuation Step)
+            if _NET_GUARDIAN is not None and not getattr(self, "_is_backtesting", False):
+                try:
+                    _ng_gate = _NET_GUARDIAN.evaluate_execution_gate(
+                        is_mid_sequence=True,
+                        bet_confirmed_in_flight=False,
+                    )
+                    if not _ng_gate.get("allow_live_bet", True):
+                        self.last_signal = "WAIT"
+                        self.last_reason = f"📡 [{_ng_gate.get('posture', 'NET_CAUTIOUS')}] {_ng_gate.get('reason', 'Unstable internet')}"
+                        return self.last_signal, 0.0, self.last_reason
+                except Exception:
+                    pass
+
             self.last_signal = "BET"
-            self.last_reason = (f"Martingale Step {self.martingale_step + 1}/{self.current_M} "
+            _x12_tag = " [Triangle ACD X12]" if bool(getattr(self, "active_seq_is_x12", False)) else ""
+            self.last_reason = (f"Martingale Step {self.martingale_step + 1}/{self.current_M}{_x12_tag} "
                                 f"| Stake: {final_stake:.2f} (Start: {actual_start:.2f}, DD: {seq_drawdown:.2f}) "
                                 f"| Streak: {self.current_streak}")
             return self.last_signal, final_stake, self.last_reason
@@ -2511,62 +3247,66 @@ class AGMEngine:
         if getattr(self, "pure_martingale", False):
             pass
         else:
+            # Pre-Bet Intelligent Network & Datalink Gate (New Sequence Entry)
+            if _NET_GUARDIAN is not None and not getattr(self, "_is_backtesting", False):
+                try:
+                    _ng_gate = _NET_GUARDIAN.evaluate_execution_gate(
+                        is_mid_sequence=False,
+                        bet_confirmed_in_flight=False,
+                    )
+                    if not _ng_gate.get("allow_live_bet", True):
+                        self.last_signal = "WAIT"
+                        self.last_reason = f"📡 [{_ng_gate.get('posture', 'NET_CAUTIOUS')}] {_ng_gate.get('reason', 'Unstable internet')}"
+                        return self.last_signal, 0.0, self.last_reason
+                except Exception:
+                    pass
+
+            # Autonomous Backbone Change-Point Defense: freeze new sequence starts on STAND-DOWN
+            if _GUARDIAN is not None:
+                try:
+                    g_stat = _GUARDIAN.get_status()
+                    if g_stat.get("posture") == POSTURE_STAND_DOWN and self.current_streak < self.current_T + 2:
+                        self.last_signal = "WAIT"
+                        self.last_reason = (
+                            f"🛡️ [Backbone Guardian STAND-DOWN] {g_stat.get('reason', 'Structural drift detected')} — "
+                            f"revalidating ({g_stat.get('clean_streak', 0)}/{g_stat.get('revalidation_target', 120)})"
+                        )
+                        return self.last_signal, 0.0, self.last_reason
+                except Exception:
+                    pass
+
             if action == "DEFEND":
                 if self.current_streak < self.current_T:
                     self.last_signal = "WAIT"
                     self.last_reason = f"Confirmed COLD Regime Shift (p={chisq_p:.4f}) — protecting capital"
                     return self.last_signal, 0.0, self.last_reason
 
-            # Overload / cluster: soft defense only — never block when streak already >= T
-            # (memoryless game: once threshold is met, fire; overload is not a hard veto)
-            ol_thr = float(getattr(self, "overload_entry_threshold", 0.85))
-            if (ol > ol_thr or cl) and self.current_streak < self.current_T:
-                # Audit: near T mirror R3 — soft size, not hard WAIT (preserve rate)
-                _near = max(0, int(self.current_T) - 2)
-                _soft_ol = True
-                try:
-                    import os, yaml
-                    if os.path.exists("config_enhanced.yaml"):
-                        with open("config_enhanced.yaml", "r", encoding="utf-8") as _f:
-                            _cfg = yaml.safe_load(_f) or {}
-                        _prec = ((_cfg.get("intelligence") or {}).get("precision") or {})
-                        _soft_ol = bool(_prec.get("overload_soft_near_t", True))
-                        _ssm = float(_prec.get("overload_soft_size_mult", 0.90) or 0.90)
-                        _near = max(0, int(self.current_T) - int(_prec.get("overload_soft_streak_margin", 2) or 2))
+            # Legacy class-8 overload gate is decoupled by default (telemetry only; 0 live overrides)
+            if not bool(getattr(self, "decouple_legacy_overload_gate", True)):
+                ol_thr = float(cfg_m.live.overload_entry_threshold) if cfg_m is not None else float(getattr(self, "overload_entry_threshold", 0.85))
+                if (ol > ol_thr or cl) and self.current_streak < self.current_T:
+                    _soft_ol = bool(cfg_m.live.overload_soft_near_t) if cfg_m is not None else True
+                    _ssm = float(cfg_m.live.overload_soft_size_mult) if cfg_m is not None else 0.90
+                    _margin = int(cfg_m.live.overload_soft_streak_margin) if cfg_m is not None else 2
+                    _near = max(0, int(self.current_T) - _margin)
+                    if _soft_ol and int(self.current_streak) >= _near:
+                        self._se_soft_size_mult = min(
+                            float(getattr(self, "_se_soft_size_mult", 1.0) or 1.0),
+                            max(0.80, min(0.95, _ssm)),
+                        )
                     else:
-                        _ssm = 0.90
-                except Exception:
-                    _ssm = 0.90
-                if _soft_ol and int(self.current_streak) >= _near:
-                    self._se_soft_size_mult = min(
-                        float(getattr(self, "_se_soft_size_mult", 1.0) or 1.0),
-                        max(0.80, min(0.95, _ssm)),
-                    )
-                    # fall through — no hard WAIT near threshold
-                else:
-                    self.last_signal = "WAIT"
-                    self.last_reason = f"High-risk regime (overload={ol:.2f}, cluster={cl}, thr={ol_thr:.2f})"
-                    return self.last_signal, 0.0, self.last_reason
+                        self.last_signal = "WAIT"
+                        self.last_reason = f"High-risk regime (overload={ol:.2f}, cluster={cl}, thr={ol_thr:.2f})"
+                        return self.last_signal, 0.0, self.last_reason
 
             if sp and self.current_streak < self.current_T:
-                # R3: SE/mean never hard-blocks near threshold (streak >= T-2).
-                # Soft size demote only — preserves rate without inventing edge.
                 _near = max(0, int(self.current_T) - 2)
                 if int(self.current_streak) >= _near:
-                    try:
-                        import os, yaml
-                        _ssm = 0.90
-                        if os.path.exists("config_enhanced.yaml"):
-                            with open("config_enhanced.yaml", "r", encoding="utf-8") as _f:
-                                _cfg = yaml.safe_load(_f) or {}
-                            _ssm = float((((_cfg.get("intelligence") or {}).get("precision") or {}).get("se_soft_size_mult", 0.90)) or 0.90)
-                    except Exception:
-                        _ssm = 0.90
+                    _ssm = float(cfg_m.live.se_soft_size_mult) if cfg_m is not None else 0.90
                     self._se_soft_size_mult = min(
                         float(getattr(self, "_se_soft_size_mult", 1.0) or 1.0),
                         max(0.80, min(0.95, _ssm)),
                     )
-                    # fall through — no hard WAIT
                 else:
                     self.last_signal = "WAIT"
                     self.last_reason = f"SE/mean too high for class {self.current_T} — estimate unreliable"
@@ -2577,33 +3317,286 @@ class AGMEngine:
                 self.last_reason = f"Cooldown: {self.cooldown_remaining} rounds remaining"
                 return self.last_signal, 0.0, self.last_reason
 
+        # ── Triangle ACD Causal Climb Entry (`STATE_X1_X2`) / 72h Shadow Tracker ──
+        if (
+            getattr(self, "triangle_acd", None) is not None
+            and bool(getattr(self, "triangle_acd_enabled", True))
+            and not getattr(self, "pure_martingale", False)
+        ):
+            _tri_raw_bal = float(getattr(self, "current_balance", 10000.0) or 0.0)
+            _tri_riskable = _tri_raw_bal
+            if getattr(self, "protection_ledger", None) is not None and _tri_raw_bal > 0.0:
+                if self.protection_ledger.initial_principal <= 0.0:
+                    self.protection_ledger.initial_principal = float(getattr(self, "initial_session_balance", None) or _tri_raw_bal)
+                _tri_riskable, _tri_prot = self.protection_ledger.get_riskable_balance(_tri_raw_bal)
+                self.last_protection_state = _tri_prot
+            _tri_mdl = abs(float(getattr(self, "max_daily_loss", getattr(self, "stop_loss", -8500.0)) or 0.0))
+            _tri_prior_loss = max(0.0, -float(getattr(self, "profit", 0.0) or 0.0))
+            _tri_eff_daily = max(0.0, _tri_mdl - _tri_prior_loss) if _tri_mdl > 0.0 else None
+
+            if getattr(self, "_shadow_x12_seq", None) is not None and bool(getattr(self, "triangle_acd_shadow_mode", True)):
+                _sh_seq = self._shadow_x12_seq
+                _exit_sh, _exit_sh_reason = self.triangle_acd.should_exit_open_x12(getattr(self, "last_deep_cold_status", None))
+                if _exit_sh:
+                    if getattr(self, "shadow_event_logger", None) is not None:
+                        self.shadow_event_logger.log_event(
+                            "x12_close",
+                            payload={
+                                "shadow": True,
+                                "won": False,
+                                "steps_taken": int(_sh_seq.get("step", 0) or 0),
+                                "cum_seq_spent_kes": round(float(_sh_seq.get("spent", 0.0) or 0.0), 2),
+                                "gross_payout_kes": 0.0,
+                                "net_cycle_pnl_kes": round(-float(_sh_seq.get("spent", 0.0) or 0.0), 2),
+                                "reason": f"SHADOW_{_exit_sh_reason}",
+                                **self._acd_shadow_fields(),
+                            },
+                            ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                            round_idx=getattr(self, "total_rounds", None),
+                        )
+                    self._shadow_x12_seq = None
+                else:
+                    _sh_step = int(_sh_seq.get("step", 0) or 0)
+                    _sh_spent = float(_sh_seq.get("spent", 0.0) or 0.0)
+                    _sh_u = float(_sh_seq.get("unit", 2.0) or 2.0)
+                    _sh_M = int(_sh_seq.get("M", 7) or 7)
+                    _sh_cap = float(_sh_seq.get("locked_cap", 0.0) or 0.0)
+                    _sh_bet = _sh_u * float(2 ** _sh_step)
+                    if _sh_spent + _sh_bet <= _sh_cap + 1e-6 and _tri_raw_bal >= _sh_bet:
+                        _sh_seq["pending_bet"] = _sh_bet
+                        if getattr(self, "shadow_event_logger", None) is not None:
+                            self.shadow_event_logger.log_event(
+                                "x12_step",
+                                payload={
+                                    "shadow": True,
+                                    "step": _sh_step + 1,
+                                    "M": _sh_M,
+                                    "step_stake_kes": round(_sh_bet, 2),
+                                    "cum_seq_spent_kes": round(_sh_spent, 2),
+                                    "regime_state": str((getattr(self, "last_triangle_acd_state", None) or {}).get("regime_state", _TRI_STATE_X1_X2)),
+                                    **self._acd_shadow_fields(),
+                                },
+                                ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                                round_idx=getattr(self, "total_rounds", None),
+                            )
+                    else:
+                        if getattr(self, "shadow_event_logger", None) is not None:
+                            self.shadow_event_logger.log_event(
+                                "solvency_guard_trip",
+                                payload={
+                                    "shadow": True,
+                                    "is_x12": True,
+                                    "step": _sh_step + 1,
+                                    "req_stake_kes": round(_sh_bet, 2),
+                                    "projected_kes": round(_sh_spent + _sh_bet, 2),
+                                    "step_limit_kes": round(max(0.0, _sh_cap - _sh_spent), 2),
+                                    "equity_kes": round(_tri_raw_bal, 2),
+                                    "reason": "SHADOW_CARTRIDGE_CAP",
+                                },
+                                ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                                round_idx=getattr(self, "total_rounds", None),
+                            )
+                        self._shadow_x12_seq = None
+
+            _tri_prot_cur = getattr(self, "last_protection_state", None) or {}
+            _tri_24h_dd = max(0.0, float(_tri_prot_cur.get("rolling_24h_drawdown_kes", 0.0) or 0.0))
+            _tri_24h_brake = bool(_tri_prot_cur.get("rolling_24h_drawdown_brake_active", False))
+            _x12_cand = self.triangle_acd.evaluate_x12_contract(
+                riskable_equity=_tri_riskable,
+                max_daily_loss=_tri_eff_daily,
+                deep_cold_status=getattr(self, "last_deep_cold_status", None),
+                rolling_24h_dd_kes=_tri_24h_dd,
+                rolling_24h_brake_active=_tri_24h_brake,
+            )
+            _acd_sf = self._acd_shadow_fields()
+            self.last_prediction["triangle_acd_state"] = _x12_cand.regime_state
+            self.last_prediction["triangle_acd_reason"] = _x12_cand.reason
+            self.last_prediction["dyadic_tier"] = _acd_sf["dyadic_tier"]
+            self.last_prediction["ma20_raw_prev"] = _acd_sf["ma20_raw_prev"]
+            self.last_prediction["ma20_sieve_active"] = _acd_sf["ma20_sieve_active"]
+            self.last_prediction["square_state"] = _acd_sf["square_state"]
+            self.last_prediction["cube_distortion_prev"] = _acd_sf["cube_distortion_prev"]
+            if getattr(self, "dual_panel_sniper", None) is not None:
+                _dps_preview = self.dual_panel_sniper.peek_snapshot()
+                self.last_prediction["p1_sniper_target_mult"] = _dps_preview.get("p1_target_mult")
+                self.last_prediction["p1_sniper_vault_kes"] = _dps_preview.get("p1_vault_kes")
+                self.last_prediction["p2_sniper_state"] = _dps_preview.get("p2_state")
+                self.last_prediction["p2_sniper_compound_step"] = _dps_preview.get("p2_compound_step")
+                self.last_prediction["p2_sniper_target"] = _dps_preview.get("p2_target")
+                self.last_prediction["p2_sniper_signal"] = _dps_preview.get("p2_signal")
+                self.last_prediction["p2_sniper_vault_kes"] = _dps_preview.get("p2_vault_kes")
+            if _x12_cand.should_upscale and _tri_raw_bal >= _x12_cand.unit:
+                if bool(getattr(self, "triangle_acd_shadow_mode", True)):
+                    if getattr(self, "_shadow_x12_seq", None) is None:
+                        self._shadow_x12_seq = {
+                            "T": _x12_cand.T,
+                            "M": _x12_cand.M,
+                            "unit": float(_x12_cand.unit),
+                            "locked_cap": float(_x12_cand.locked_cap_kes),
+                            "step": 0,
+                            "spent": 0.0,
+                            "pending_bet": float(_x12_cand.unit),
+                        }
+                        if getattr(self, "shadow_event_logger", None) is not None:
+                            self.shadow_event_logger.log_event(
+                                "x12_open",
+                                payload={
+                                    "shadow": True,
+                                    "T": _x12_cand.T,
+                                    "M": _x12_cand.M,
+                                    "unit_kes": round(_x12_cand.unit, 2),
+                                    "locked_cap_kes": round(_x12_cand.locked_cap_kes, 2),
+                                    "scale_mode": self.triangle_acd.x12_scale_mode,
+                                    "regime_state": _x12_cand.regime_state,
+                                    **_acd_sf,
+                                },
+                                ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                                round_idx=getattr(self, "total_rounds", None),
+                            )
+                            self.shadow_event_logger.log_event(
+                                "x12_step",
+                                payload={
+                                    "shadow": True,
+                                    "step": 1,
+                                    "M": _x12_cand.M,
+                                    "step_stake_kes": round(_x12_cand.unit, 2),
+                                    "cum_seq_spent_kes": 0.0,
+                                    "regime_state": _x12_cand.regime_state,
+                                    **_acd_sf,
+                                },
+                                ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                                round_idx=getattr(self, "total_rounds", None),
+                            )
+                else:
+                    _stake_fl = float(getattr(self, "min_stake", 1.0) or 1.0)
+                    _max_bet_cap = float(getattr(self, "max_bet_amount", 65536.0) or 65536.0)
+                    _bare_min = float(getattr(self, "bare_min_balance", 100.0) or 100.0)
+                    if (
+                        _tri_riskable >= _bare_min
+                        and _x12_cand.unit >= _stake_fl
+                        and _x12_cand.unit <= _max_bet_cap
+                    ):
+                        self.current_T = int(_x12_cand.T)
+                        self.current_M = int(_x12_cand.M)
+                        self.active_seq_T = int(_x12_cand.T)
+                        self.active_seq_M = int(_x12_cand.M)
+                        self.active_seq_unit = float(_x12_cand.unit)
+                        self.active_seq_is_x12 = True
+                        self.active_seq_locked_cap = float(_x12_cand.locked_cap_kes)
+                        self.active_bet_sequence = True
+                        self.martingale_step = 0
+                        self.martingale_start_stake = float(_x12_cand.unit)
+                        self.active_seq_actual_start_stake = float(_x12_cand.unit)
+                        self.active_seq_target_profit = max(_stake_fl, float(_x12_cand.unit))
+                        self.active_seq_drawdown = 0.0
+                        self.active_seq_target_mult = 2.0
+                        if getattr(self, "shadow_event_logger", None) is not None:
+                            self.shadow_event_logger.log_event(
+                                "x12_open",
+                                payload={
+                                    "shadow": False,
+                                    "T": self.active_seq_T,
+                                    "M": self.active_seq_M,
+                                    "unit_kes": round(self.active_seq_unit, 2),
+                                    "locked_cap_kes": round(self.active_seq_locked_cap, 2),
+                                    "scale_mode": self.triangle_acd.x12_scale_mode,
+                                    "regime_state": _x12_cand.regime_state,
+                                    **_acd_sf,
+                                },
+                                ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                                round_idx=getattr(self, "total_rounds", None),
+                            )
+                            self.shadow_event_logger.log_event(
+                                "x12_step",
+                                payload={
+                                    "shadow": False,
+                                    "step": 1,
+                                    "M": self.active_seq_M,
+                                    "step_stake_kes": round(self.active_seq_unit, 2),
+                                    "cum_seq_spent_kes": 0.0,
+                                    "regime_state": _x12_cand.regime_state,
+                                    **_acd_sf,
+                                },
+                                ts_epoch=getattr(self, "_last_obs_ts_epoch", None),
+                                round_idx=getattr(self, "total_rounds", None),
+                            )
+                        self.last_signal = "BET"
+                        self.last_reason = (
+                            f"📐 [Triangle ACD X12 Climb] {_x12_cand.reason} "
+                            f"| Locked Contract (T={self.active_seq_T}, M={self.active_seq_M}, u={self.active_seq_unit:.2f}) "
+                            f"| Step 1/{self.active_seq_M}"
+                        )
+                        return self.last_signal, self.active_seq_unit, self.last_reason
+
         # ── Trigger a new martingale sequence when cold streak reaches dynamic T ──
-        # Note: Exploitation shifts are dedicated to Secondary Panel (Panel 2).
-        # Primary Panel exclusively triggers on its statistically guarded streak >= T invariant.
         if self.current_streak >= self.current_T:
             balance = getattr(self, "current_balance", 10000.0)
             stake_floor = getattr(self, "min_stake", 1.0)
 
-            # Hot variance primary panel scaling multiplier
+            allow_up = bool(cfg_m.live.allow_upsize) if cfg_m is not None else bool(getattr(self, "allow_upsize", False))
+            max_sm = float(cfg_m.live.max_stake_multiplier) if cfg_m is not None else float(getattr(self, "max_stake_multiplier", 1.0))
             regime_mult = 1.0
-            if action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE"):
+            if allow_up and action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE"):
                 signed_adj = self.current_T - self.base_T
-                # Only scale up if T was legitimately raised for deep conviction, NEVER if T was lowered
                 if signed_adj > 0:
                     if signed_adj == 2:
-                        regime_mult = 1.5
+                        regime_mult = min(max_sm, 1.5)
                     elif signed_adj > 2:
-                        regime_mult = 2.0
+                        regime_mult = min(max_sm, 2.0)
+            regime_mult = min(regime_mult, max_sm if allow_up else 1.0)
 
-            # Capital hierarchy first — decide what the bankroll can fully support
-            alloc = self.allocate_system_capital(float(balance or 0.0))
+            # Assimilate BackboneGuardian posture AND WaveSessionTracker campaign_cap_mult coherently
+            if _GUARDIAN is not None:
+                try:
+                    g_s = _GUARDIAN.get_status()
+                    g_exp = float(g_s.get("exposure_mult", 1.0))
+                    if g_exp < 1.0:
+                        regime_mult = min(regime_mult, max(0.25, g_exp))
+                    self.last_prediction["guardian_posture"] = g_s.get("posture", "NORMAL")
+                    self.last_prediction["guardian_exp"] = g_exp
+                except Exception:
+                    pass
+            if cfg_m is not None:
+                cap_m = float(cfg_m.live.campaign_cap_mult)
+                if 0.0 < cap_m < 1.0:
+                    regime_mult = min(regime_mult, max(0.25, cap_m))
+                self.last_prediction["wave_phase"] = cfg_m.wave_tracker.phase
+            if _SIGNAL_CALIBRATOR is not None:
+                self.last_prediction["shtc_weight_active"] = bool(_SIGNAL_CALIBRATOR.shtc_signal_active)
+
+            # Register initial principal lazily & subtract protected Shield + 24h Floor before sizing
+            raw_bal = float(balance or 0.0)
+            riskable_bal = raw_bal
+            if getattr(self, "protection_ledger", None) is not None and raw_bal > 0.0:
+                if self.protection_ledger.initial_principal <= 0.0:
+                    self.protection_ledger.initial_principal = float(getattr(self, "initial_session_balance", None) or raw_bal)
+                riskable_bal, prot_info = self.protection_ledger.get_riskable_balance(raw_bal)
+                self.last_protection_state = prot_info
+                self.last_prediction["protected_floor"] = prot_info["total_protected_floor"]
+                self.last_prediction["riskable_balance"] = prot_info["riskable_balance"]
+                if riskable_bal < float(getattr(self, "bare_min_balance", 100.0)):
+                    self.active_bet_sequence = False
+                    self.last_signal = "WAIT"
+                    self.last_reason = (
+                        f"🛡️ [Principal Shield & 24h Retention] Riskable equity {riskable_bal:.2f} KES "
+                        f"below bare_min (Protected floor={prot_info['total_protected_floor']:.2f} KES)"
+                    )
+                    return self.last_signal, 0.0, self.last_reason
+
+            alloc = self.allocate_system_capital(riskable_bal)
             paired_M = int(alloc["M"])
-            self.current_M = paired_M  # lock full cover depth before dual-panel stake sizing
+            self.current_M = paired_M
 
             start_stake, eff_M, intel_reason = self.compute_intelligent_martingale_parameters(
-                balance=balance,
+                balance=riskable_bal,
                 regime_mult=regime_mult
             )
+
+            # DeepColdRadar regime lock: EXTREME_15PLUS / CEILING_BREAK_RISK locks start stake N to 1u
+            dc_st = getattr(self, "last_deep_cold_status", None) or {}
+            if bool(dc_st.get("lock_N_to_1u", False)):
+                start_stake = min(float(start_stake), float(stake_floor))
+                intel_reason = f"{intel_reason} | DeepColdLock=1u"
 
             if start_stake < stake_floor or eff_M < 1:
                 self.active_bet_sequence = False
@@ -2611,30 +3604,23 @@ class AGMEngine:
                 self.last_reason = f"🛑 [Solvency/Stop-Loss Guard] Cannot place bet: {intel_reason}"
                 return self.last_signal, 0.0, self.last_reason
 
-            # R1: T<=2 must clear economic unit floor or snap back (no 1 KES spam)
-            # NOTE: do NOT "import math" here — shadows module-level math and breaks
-            # active-sequence path (math.ceil) with UnboundLocalError.
+            # R1: T<=2 must clear economic unit floor or snap back (from CockpitConfigManager)
             try:
                 if int(self.current_T) <= 2:
-                    floor_u = 5.0
-                    try:
-                        import os, yaml
-                        if os.path.exists("config_enhanced.yaml"):
-                            with open("config_enhanced.yaml", "r", encoding="utf-8") as _f:
-                                _cfg = yaml.safe_load(_f) or {}
-                            floor_u = float((((_cfg.get("intelligence") or {}).get("precision") or {}).get("t2_unit_floor", 5.0)) or 5.0)
-                    except Exception:
-                        pass
+                    if cfg_m is not None:
+                        floor_u = float(cfg_m.live.t2_unit_floor)
+                        kappa = float(cfg_m.live.t2_cover_kappa)
+                        frac = float(cfg_m.live.t2_max_balance_frac)
+                    else:
+                        floor_u, kappa, frac = 5.0, 1.05, 0.85
                     hist = int(getattr(self, "hist_max_cold_streak", 15) or 15)
                     M_need = max(int(self.current_M or 14), hist - 2 + 1)
-                    kappa, frac = 1.05, 0.85
-                    bal = float(balance or 0.0)
+                    bal = float(riskable_bal or 0.0)
                     need = floor_u * ((2 ** M_need) - 1) * kappa
                     if bal * frac >= need and float(start_stake) < floor_u - 1e-9:
                         start_stake = float(floor_u)
                         intel_reason = f"{intel_reason} | T2UnitFloor→{floor_u:.0f}"
                     elif float(start_stake) < floor_u - 1e-9:
-                        # Cannot fund economic T=2 — refuse entry (prefer waiting for higher T)
                         self.active_bet_sequence = False
                         self.last_signal = "WAIT"
                         self.last_reason = (
@@ -2651,27 +3637,83 @@ class AGMEngine:
                 intel_reason = f"{intel_reason} | M compressed {paired_M}→{self.current_M} (capital floor)"
             else:
                 self.current_M = paired_M
-            # Freeze depth for the entire sequence — never shrink mid-flight
-            self.active_seq_M = int(self.current_M)
-            self.active_bet_sequence = True
-            self.martingale_step = 0
-            self.martingale_start_stake = start_stake
-            self._capital_alloc_mode = alloc.get("mode")
 
-            self.last_signal = "BET"
-            final_stake = self.martingale_start_stake
-            # P0: apply SE soft size demote if flagged (near-T SE path), keep ladder cover intact
+            final_stake = float(start_stake)
             try:
                 _ssm = float(getattr(self, "_se_soft_size_mult", 1.0) or 1.0)
                 if 0.5 <= _ssm < 0.999 and final_stake > 0:
-                    final_stake = max(float(getattr(self, "min_stake", 1.0) or 1.0), round(final_stake * _ssm, 2))
-                    self.martingale_start_stake = final_stake
+                    final_stake = max(float(stake_floor), round(final_stake * _ssm, 2))
                     self._se_soft_size_mult = 1.0
+                if bool(getattr(self, "integer_stakes_only", True)):
+                    final_stake = float(max(int(stake_floor), int(math.floor(final_stake))))
+                max_bet_cap = float(getattr(self, "max_bet_amount", 12276.0) or 12276.0)
+                final_stake = min(final_stake, max_bet_cap)
             except Exception:
                 pass
-            self.last_reason = (f"Trigger reached! (Streak {self.current_streak} >= T={self.current_T}) "
-                                f"| Starting Martingale | Step 1/{self.current_M} | Stake: {final_stake:.2f} KES "
-                                f"| {intel_reason}")
+
+            # Upfront Contract Lock: u * (2^M - 1) <= min(cartridge_budget, riskable_bal, remaining_daily_loss)
+            cart_budget = float(getattr(self, "cartridge_budget_kes", 0.0) or 0.0)
+            mdl_raw = abs(float(getattr(self, "max_daily_loss", getattr(self, "stop_loss", -8500.0)) or 0.0))
+            prior_loss = max(0.0, -float(getattr(self, "profit", 0.0) or 0.0))
+            eff_daily_cap = max(0.0, mdl_raw - prior_loss) if mdl_raw > 0.0 else 0.0
+            eff_M_lock = int(self.current_M)
+            c_cost = float(final_stake) * float((2 ** eff_M_lock) - 1)
+            if validate_cartridge_contract is not None:
+                c_ok, c_cost, c_cap, c_msg = validate_cartridge_contract(
+                    unit=final_stake,
+                    M=eff_M_lock,
+                    cartridge_budget_kes=cart_budget if cart_budget > 0.0 else None,
+                    riskable_balance=riskable_bal,
+                    max_daily_loss=eff_daily_cap if mdl_raw > 0.0 else None,
+                )
+                if not c_ok:
+                    # Step unit down toward stake_floor first, then step M down to largest solvent depth >= 6
+                    while not c_ok and final_stake > stake_floor + 1e-9:
+                        final_stake = max(stake_floor, math.floor(final_stake * 0.5))
+                        c_ok, c_cost, c_cap, c_msg = validate_cartridge_contract(
+                            unit=final_stake,
+                            M=eff_M_lock,
+                            cartridge_budget_kes=cart_budget if cart_budget > 0.0 else None,
+                            riskable_balance=riskable_bal,
+                            max_daily_loss=eff_daily_cap if mdl_raw > 0.0 else None,
+                        )
+                    while not c_ok and eff_M_lock > 6:
+                        eff_M_lock -= 1
+                        c_ok, c_cost, c_cap, c_msg = validate_cartridge_contract(
+                            unit=final_stake,
+                            M=eff_M_lock,
+                            cartridge_budget_kes=cart_budget if cart_budget > 0.0 else None,
+                            riskable_balance=riskable_bal,
+                            max_daily_loss=eff_daily_cap if mdl_raw > 0.0 else None,
+                        )
+                    if not c_ok:
+                        self.active_bet_sequence = False
+                        self.last_signal = "WAIT"
+                        self.last_reason = f"🛑 [Upfront Contract Lock] {c_msg} (T={self.current_T}, M={eff_M_lock}, u={final_stake:.2f})"
+                        return self.last_signal, 0.0, self.last_reason
+                    if eff_M_lock != int(self.current_M):
+                        intel_reason = f"{intel_reason} | ContractCapM={eff_M_lock} (cap={c_cap:.0f})"
+                        self.current_M = eff_M_lock
+
+            # Freeze contract (T, M, u) for the entire sequence — zero mid-cycle mutation
+            self.active_seq_T = int(self.current_T)
+            self.active_seq_M = int(self.current_M)
+            self.active_seq_unit = float(final_stake)
+            self.active_seq_is_x12 = False
+            self.active_seq_locked_cap = float(c_cost)
+            self.active_bet_sequence = True
+            self.martingale_step = 0
+            self.martingale_start_stake = final_stake
+            self.active_seq_actual_start_stake = final_stake
+            self.active_seq_target_profit = max(stake_floor, final_stake)
+            self.active_seq_drawdown = 0.0
+            self.active_seq_target_mult = 2.0
+            self._capital_alloc_mode = alloc.get("mode")
+
+            self.last_signal = "BET"
+            self.last_reason = (f"Trigger reached! (Streak {self.current_streak} >= T={self.active_seq_T}) "
+                                f"| Locked Contract (T={self.active_seq_T}, M={self.active_seq_M}, u={self.active_seq_unit:.2f}) "
+                                f"| Step 1/{self.active_seq_M} | Stake: {final_stake:.2f} KES | {intel_reason}")
             return self.last_signal, final_stake, self.last_reason
 
         self.last_signal = "WAIT"
@@ -2699,9 +3741,8 @@ class AGMEngine:
         """
         bal = max(0.0, float(balance or 0.0))
         T = int(getattr(self, "current_T", getattr(self, "base_T", 5)) or 5)
-        hist = int(getattr(self, "hist_max_cold_streak", 15) or 15)
-        # Cover-15: M >= hist - T + 1 (T=5→11, T=4→12, T=2→14)
-        M = max(6, hist - T + 1)
+        dc_obs = int((getattr(self, "last_deep_cold_status", None) or {}).get("obs_max_cold", 15) or 15)
+        hist = max(int(getattr(self, "hist_max_cold_streak", 15) or 15), dc_obs)
 
         # P0 SCALE PIN: single source of truth for base unit (never mix 12 vs 1 silently)
         base_unit = max(1.0, float(
@@ -2712,29 +3753,50 @@ class AGMEngine:
             or 1.0
         ))
         # Hierarchy unit is "packs" of 1.0 KES min ladder; if config base is high, treat as min stake floor only
-        # Prefer unit growth via N from bankroll, not via inflating base_unit to 12
         if base_unit > 2.0 and bool(getattr(self, "auto_scale_stake", True)):
-            # Keep design pack at 1 KES; high start_bet_amount was collapsing N logic
             base_unit = 1.0
+        disable_rescaling = bool(getattr(self, "disable_profit_stake_rescaling", True))
+        if _CONFIG_MGR is not None:
+            disable_rescaling = bool(_CONFIG_MGR.live.disable_profit_stake_rescaling)
         auto_scale = bool(getattr(self, "auto_scale_stake", True))
         max_units = int(getattr(self, "auto_scale_max_units", 32) or 32)
+
+        # Lock stake-scaling reference balance to initial_session_balance when disable_profit_stake_rescaling is True
+        init_bal_lock = float(getattr(self, "initial_session_balance", 0.0) or 0.0)
+        scale_bal = min(bal, init_bal_lock) if (disable_rescaling and init_bal_lock > 0.0) else bal
+
+        # Prioritize M=16 with capital-gated extension to 17/18 when riskable equity covers (2^M - 1) * unit
+        if resolve_adaptive_m_ceiling is not None:
+            M, m_mode = resolve_adaptive_m_ceiling(
+                balance=bal,
+                unit=base_unit,
+                obs_max_cold=hist,
+                T_entry=T,
+                prioritize_m16=bool(_CONFIG_MGR.live.prioritize_m16_enabled) if _CONFIG_MGR is not None else True,
+                m_default=int(_CONFIG_MGR.live.m_target_default) if _CONFIG_MGR is not None else 16,
+                extend_17_18=bool(_CONFIG_MGR.live.m_extend_to_17_18_enabled) if _CONFIG_MGR is not None else True,
+                buffer_steps=int(_CONFIG_MGR.live.m_extend_buffer_steps) if _CONFIG_MGR is not None else 2,
+                retained_cushion=0.0,
+                min_cover_base=6,
+                max_wallet_balance=bal,
+            )
+        else:
+            M = max(6, hist - T + 1)
+            m_mode = f"LEGACY_M{M}"
+
         # Reference cost of one full-system pack at unit=1
         ref_p1 = (2 ** M) - 1
         ref_full = float(getattr(self, "auto_scale_reference", 0.0) or 0.0)
         if ref_full <= 0:
             ref_full = ref_p1 + 150.0 + 254.0 + 254.0  # ~1681 at M=10
 
-        # N = how many full-system packs the bankroll funds (integer).
-        # unit = base_unit * N  → start stake for P1/P2.
-        # Bucket costs scale linearly with N (not with unit twice).
+        # Protect depth M=16/17/18 before allowing N>1 pack upsizing; lock to scale_bal when profit rescaling is disabled
         if not auto_scale:
             N = 1
         else:
-            # Always allow N>=1 when bal can fund a unit=base ladder of depth M
-            if bal >= ref_full:
-                N = max(1, min(max_units, int(math.floor(bal / ref_full))))
-            elif bal >= ref_p1 * base_unit:
-                N = 1
+            eff_ref = max(ref_full, float(ref_p1) * base_unit)
+            if scale_bal >= eff_ref:
+                N = max(1, min(max_units, int(math.floor(scale_bal / eff_ref))))
             else:
                 N = 1
 
@@ -2880,10 +3942,14 @@ class AGMEngine:
             self.last_sl_scale_time = time.time()
             self.sl_scale_multiplier = 1.0
 
+        disable_rescaling = bool(getattr(self, "disable_profit_stake_rescaling", True))
+        if _CONFIG_MGR is not None:
+            disable_rescaling = bool(_CONFIG_MGR.live.disable_profit_stake_rescaling)
+
         # Compounding Capital Growth & Active Drawdown Stake Reduction:
-        # Step up starting stake whenever account balance triples (3x, 9x, 27x progression).
-        # Step down starting stake gracefully during active drawdown so risk is never escalated.
-        stake_scaling_active = getattr(self, "stake_scaling_enabled", True)
+        # Strictly bypassed whenever disable_profit_stake_rescaling=True so session profits
+        # never upscale or re-base future martingale stakes onto deep cold tails.
+        stake_scaling_active = (not disable_rescaling) and bool(getattr(self, "stake_scaling_enabled", True))
         max_scaled_cap = float(getattr(self, "max_scaled_stake", 50.0))
         tripling_growth_mult = 1.0
 
@@ -2908,7 +3974,7 @@ class AGMEngine:
                 if count > 0:
                     tripling_growth_mult = float(2 ** count)
 
-        # Intelligent Watcher profit scaling check
+        # Intelligent Watcher profit scaling check (also bypassed when profit rescaling is disabled)
         verified_profit = float(getattr(self, "profit", 0.0))
         opening_bal = float(getattr(self, "initial_session_balance", bal) or bal)
         now_ts = time.time()
@@ -2925,7 +3991,8 @@ class AGMEngine:
             pass
 
         if (
-            opening_bal > 0
+            not disable_rescaling
+            and opening_bal > 0
             and verified_profit >= (2.0 * opening_bal * self.sl_scale_multiplier)
             and (now_ts - last_scale_ts) >= cooldown_sec
             and is_market_stable
@@ -3382,15 +4449,54 @@ class AGMEngine:
         )
         return p1_start, eff_M, rationale
 
-    def settle(self, won: bool, stake: float, round_no: int, actual_stake: Optional[float] = None):
+    def settle(self, won: bool, stake: float, round_no: int, actual_stake: Optional[float] = None, cashout_mult: Optional[float] = None, ts_epoch: Optional[float] = None):
         if stake <= 0:
             return
         if actual_stake is None:
             actual_stake = stake
+        target_mult = float(cashout_mult if cashout_mult is not None else getattr(self, "active_seq_target_mult", 2.0) or 2.0)
+        prior_dd = float(getattr(self, "active_seq_drawdown", 0.0) or 0.0)
+        cfg_m = self._cfg()
+        pure_surplus_only = bool(cfg_m.live.enforce_pure_surplus_vault_split) if cfg_m is not None else True
+
         if won:
-            self.profit += actual_stake
+            gross_win = float(actual_stake) * target_mult
+            round_net = gross_win - float(actual_stake)
+            self.profit += round_net
+            total_seq_cost = prior_dd + float(actual_stake)
+            was_x12 = bool(getattr(self, "active_seq_is_x12", False))
+            steps_taken = int(getattr(self, "martingale_step", 0) or 0) + 1
+            if getattr(self, "protection_ledger", None) is not None:
+                self.last_protection_state = self.protection_ledger.record_cycle_settlement(
+                    gross_win_payout=gross_win,
+                    cum_seq_spent=total_seq_cost,
+                    ts_epoch=ts_epoch,
+                    enforce_pure_surplus_split=pure_surplus_only,
+                    cumulative_session_pnl=self.profit,
+                )
+                self._emit_shield_ledger(round_no=round_no, snap=self.last_protection_state)
+            if was_x12 and getattr(self, "shadow_event_logger", None) is not None:
+                self.shadow_event_logger.log_event(
+                    "x12_close",
+                    payload={
+                        "shadow": False,
+                        "won": True,
+                        "steps_taken": steps_taken,
+                        "cum_seq_spent_kes": round(total_seq_cost, 2),
+                        "gross_payout_kes": round(gross_win, 2),
+                        "net_cycle_pnl_kes": round(gross_win - total_seq_cost, 2),
+                        "reason": "CYCLE_WIN",
+                        **self._acd_shadow_fields(),
+                    },
+                    ts_epoch=ts_epoch if ts_epoch is not None else getattr(self, "_last_obs_ts_epoch", None),
+                    round_idx=round_no,
+                )
+            if was_x12 and getattr(self, "triangle_acd", None) is not None:
+                self.triangle_acd.record_x12_outcome(True)
             # Reset martingale state
             self.active_bet_sequence = False
+            self.active_seq_is_x12 = False
+            self.active_seq_locked_cap = 0.0
             self.martingale_step = 0
             self.martingale_start_stake = 0.0
             self.active_seq_drawdown = 0.0
@@ -3408,17 +4514,48 @@ class AGMEngine:
         else:
             self.gross_loss += actual_stake
             self.profit     -= actual_stake
-            # Increment martingale step (uses base stake for drawdown progression)
+            # Increment martingale step (uses actual risked stake for exact loss-free recovery drawdown)
             if self.active_bet_sequence:
-                self.active_seq_drawdown = getattr(self, "active_seq_drawdown", 0.0) + stake
+                self.active_seq_drawdown = prior_dd + float(actual_stake)
                 self.martingale_step += 1
                 seq_M = int(getattr(self, "active_seq_M", self.current_M) or self.current_M)
                 if self.martingale_step >= seq_M:
+                    was_x12 = bool(getattr(self, "active_seq_is_x12", False))
+                    if getattr(self, "protection_ledger", None) is not None:
+                        self.last_protection_state = self.protection_ledger.record_cycle_settlement(
+                            gross_win_payout=0.0,
+                            cum_seq_spent=self.active_seq_drawdown,
+                            ts_epoch=ts_epoch,
+                            enforce_pure_surplus_split=pure_surplus_only,
+                            cumulative_session_pnl=self.profit,
+                        )
+                        self._emit_shield_ledger(round_no=round_no, snap=self.last_protection_state)
+                    if was_x12 and getattr(self, "shadow_event_logger", None) is not None:
+                        self.shadow_event_logger.log_event(
+                            "x12_close",
+                            payload={
+                                "shadow": False,
+                                "won": False,
+                                "steps_taken": self.martingale_step,
+                                "cum_seq_spent_kes": round(self.active_seq_drawdown, 2),
+                                "gross_payout_kes": 0.0,
+                                "net_cycle_pnl_kes": round(-self.active_seq_drawdown, 2),
+                                "reason": "DEPTH_CEILING_REACHED",
+                                **self._acd_shadow_fields(),
+                            },
+                            ts_epoch=ts_epoch if ts_epoch is not None else getattr(self, "_last_obs_ts_epoch", None),
+                            round_idx=round_no,
+                        )
+                    if was_x12 and getattr(self, "triangle_acd", None) is not None:
+                        self.triangle_acd.record_x12_outcome(False)
                     # Martingale depth hit stop loss! Terminate sequence.
                     self.active_bet_sequence = False
+                    self.active_seq_is_x12 = False
+                    self.active_seq_locked_cap = 0.0
                     self.martingale_step = 0
                     self.martingale_start_stake = 0.0
                     self.active_seq_drawdown = 0.0
+                    self.active_seq_M = 0
                     self.active_seq_actual_start_stake = 0.0
 
         _append_csv(BETS_LOG_PATH, {
@@ -3461,19 +4598,14 @@ class AGMEngine:
 
 
 # ── Global engine instance ──────────────────────────────────────────────────
-try:
-    from config_manager import load_yaml
-    _cfg_path = "config_enhanced.yaml" if os.path.exists("config_enhanced.yaml") else ("config.yaml" if os.path.exists("config.yaml") else None)
-    _cfg = load_yaml(_cfg_path) if _cfg_path else {}
-    _strat = _cfg.get("strategy") or {}
-    _bot = _cfg.get("bot") or {}
-    _T = int(_strat.get("T", 6))
-    _M = int(_strat.get("M", 10))
-    _base = float(_bot.get("start_bet_amount", 1.0))
-    _pt = float(_strat.get("profit_target", 50.0))
-    _sl = float(_strat.get("stop_loss", -100.0))
-except Exception:
-    _T, _M, _base, _pt, _sl = 6, 10, 1.0, 50.0, -100.0
+if _CONFIG_MGR is not None:
+    _T = int(_CONFIG_MGR.live.base_T)
+    _M = int(_CONFIG_MGR.live.base_M)
+    _base = float(_CONFIG_MGR.live.start_bet_amount)
+    _pt = float(_CONFIG_MGR.live.profit_target)
+    _sl = float(_CONFIG_MGR.live.stop_loss)
+else:
+    _T, _M, _base, _pt, _sl = 6, 15, 1.0, 50.0, -100.0
 
 _engine = AGMEngine(base_unit=_base, base_T=_T, base_M=_M,
                     profit_target=_pt, stop_loss=_sl)
@@ -3625,18 +4757,24 @@ def save_backtest_results(results: list, path: str = "backtest_results.csv"):
 # =============================================================================
 def _find_cockpit_badge_file() -> Optional[str]:
     """Locate The Cockpit Armageddon v15.3 primary badge PNG on disk."""
-    badge_name = "The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png"
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        os.path.join(base_dir, badge_name),
-        os.path.join(base_dir, "assets", badge_name),
-        os.path.join(base_dir, "..", "assets", "aistudio", badge_name),
-        os.path.join(os.getcwd(), "assets", badge_name),
-        os.path.join(os.getcwd(), "public", "assets", "aistudio", badge_name),
+    names = [
+        "The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png",
+        "cockpit_badge.png",
+        "The_Cockpit_Badge.png",
     ]
-    for p in candidates:
-        if os.path.isfile(p):
-            return p
+    for badge_name in names:
+        candidates = [
+            os.path.join(base_dir, badge_name),
+            os.path.join(base_dir, "assets", badge_name),
+            os.path.join(base_dir, "..", "assets", "aistudio", badge_name),
+            os.path.join(os.getcwd(), badge_name),
+            os.path.join(os.getcwd(), "assets", badge_name),
+            os.path.join(os.getcwd(), "public", "assets", "aistudio", badge_name),
+        ]
+        for p in candidates:
+            if os.path.isfile(p):
+                return p
     return None
 
 
@@ -3749,6 +4887,40 @@ def _serve_cockpit_backdrop():
     if path:
         return send_file(path, mimetype="image/png", max_age=86400)
     return Response(_BACKDROP_FALLBACK_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@server.route("/api/network-health")
+def _api_network_health():
+    from flask import jsonify
+    fh = _feed_engine.get_health_fast()
+    if _NET_GUARDIAN is not None:
+        _NET_GUARDIAN.report_feed_health(
+            state=fh.state,
+            last_data_age_sec=fh.last_data_age_sec,
+            gap_breaks_in_window=fh.gap_breaks_in_window,
+        )
+        return jsonify(_NET_GUARDIAN.get_snapshot().to_dict())
+    return jsonify({
+        "posture": "NET_GREEN" if fh.state == "ONLINE" else "NET_CAUTIOUS",
+        "live_bets_allowed": fh.state == "ONLINE",
+        "feed_state": fh.state,
+        "feed_age_sec": fh.last_data_age_sec,
+    })
+
+
+@server.route("/api/boot-status")
+def _api_boot_status():
+    from flask import jsonify
+    fh = _feed_engine.get_health_fast()
+    net = _NET_GUARDIAN.get_snapshot().to_dict() if _NET_GUARDIAN is not None else {"posture": "NET_GREEN", "score": 100}
+    return jsonify({
+        "feed_state": fh.state,
+        "loaded_rows": int(fh.loaded_rows or 0),
+        "total_indexed_rows": int(fh.total_indexed_rows or 0),
+        "network_posture": net.get("posture", "NET_GREEN"),
+        "network_score": net.get("score", 100),
+        "ready": bool(fh.state in ("ONLINE", "WAITING")),
+    })
 
 threshold_options = [{"label": f"≥ {t}", "value": t} for t in THRESHOLDS]
 
@@ -5600,14 +6772,173 @@ def update_status(n, theme):
     except Exception:
         pass
     age_txt = f"{h.last_data_age_sec:.0f}s ago" if h.last_data_age_sec >= 0 else "age?"
+    gap_cnt = int(getattr(h, "gap_breaks_in_window", 0) or 0)
+    vdrop_cnt = int(getattr(h, "vol_dropout_count", 0) or 0)
     return html.Span([
         badge, "  ",
         f"{len(df):,}/{max(len(df), h.total_indexed_rows):,} rounds | ",
         f"Latest: {float(df['crash'].iloc[-1]):.2f}x | ",
         f"Dedup: {h.dedup_dropped} | ",
+        f"Gaps: {gap_cnt} · VolDrop: {vdrop_cnt} | ",
         f"Data: {data_clock} ({age_txt}) | ",
         f"UI: {now.strftime('%H:%M:%S')}",
     ], style={"color": t["text"]})
+
+
+def _sync_shtc_and_guardian(df: pd.DataFrame) -> None:
+    """
+    Synchronize SHTC and BackboneGuardian strictly in canonical `round_idx` space.
+    - Hydrates full JSONL archive history once per generation (no 2,500-row index mismatch).
+    - Replays every unseen round (`round_idx > last_ridx`) chronologically so hits like
+      155.09x never get skipped between 5-second heavy ticks.
+    - Guarantees SHTC.live_dry == TopCard.Below across all tracked thresholds.
+    """
+    if df is None or df.empty:
+        return
+    with _shtc_sync_lock:
+        cur_gen = _feed_engine.get_generation()
+        ridx_series = df["round_idx"] if "round_idx" in df.columns else pd.Series(np.arange(1, len(df) + 1), index=df.index)
+        cur_max_ridx = int(ridx_series.iloc[-1])
+        first_ridx = int(ridx_series.iloc[0])
+
+        gen_changed = (_SHTC_SYNC_STATE["gen"] != cur_gen)
+        if gen_changed:
+            _SHTC_SYNC_STATE["gen"] = cur_gen
+            _SHTC_SYNC_STATE["last_ridx"] = 0
+            _SHTC_SYNC_STATE["hydrated_archive"] = False
+            if _SHTC is not None:
+                _SHTC.reset(targets=list(DEFAULT_TRACKED_T))
+            if _GUARDIAN is not None:
+                _GUARDIAN.reset()
+
+        # One-time full-archive hydration for SHTC + Guardian baseline calibration
+        if _SHTC is not None and not _SHTC_SYNC_STATE["hydrated_archive"]:
+            hydrated_rows = 0
+            if not MANUAL_MODE and os.path.isfile(JSONL_PATH) and hasattr(_SHTC, "bootstrap_from_jsonl"):
+                try:
+                    hydrated_rows = _SHTC.bootstrap_from_jsonl(JSONL_PATH, targets=list(DEFAULT_TRACKED_T))
+                except Exception:
+                    hydrated_rows = 0
+            if hydrated_rows <= 0:
+                try:
+                    crashes_arr = df["crash"].astype(float).tolist()
+                    ridx_list = [int(x) for x in ridx_series.tolist()]
+                    ts_list = df["timestamp"].tolist() if "timestamp" in df.columns else None
+                    _SHTC.bootstrap_from_crashes(
+                        crashes_arr,
+                        targets=list(DEFAULT_TRACKED_T),
+                        start_round_idx=first_ridx,
+                        round_indices=ridx_list,
+                        timestamps=ts_list,
+                    )
+                except Exception:
+                    pass
+            _SHTC_SYNC_STATE["hydrated_archive"] = True
+            _SHTC_SYNC_STATE["last_ridx"] = _SHTC.get_last_round_idx() if hasattr(_SHTC, "get_last_round_idx") else cur_max_ridx
+
+            if _GUARDIAN is not None:
+                try:
+                    base_map = {r["T"]: r for r in _SHTC.dashboard_rows(list(DEFAULT_TRACKED_T))}
+                    _GUARDIAN.set_baseline(base_map)
+                except Exception:
+                    pass
+            if _CONFIG_MGR is not None:
+                try:
+                    gaps_map = _SHTC.get_gaps_snapshot() if hasattr(_SHTC, "get_gaps_snapshot") else None
+                    max_cold_obs = None
+                    if 2.0 in (gaps_map or {}):
+                        # Gaps above 2.0x minus 1 approximate completed <2x streaks
+                        max_cold_obs = max((max(0, g - 1) for g in gaps_map[2.0]), default=0)
+                    _CONFIG_MGR.update_anchored_reference(
+                        gaps_by_target=gaps_map,
+                        max_cold_streak_observed=max_cold_obs,
+                        archive_rounds=int(_SHTC.get_last_round_idx() or len(df)),
+                    )
+                except Exception:
+                    pass
+
+        # Replay unseen canonical rows chronologically into SHTC, Guardian & Config/Wave Engine
+        shtc_cursor = _SHTC.get_last_round_idx() if (_SHTC is not None and hasattr(_SHTC, "get_last_round_idx")) else _SHTC_SYNC_STATE["last_ridx"]
+        guard_cursor = _GUARDIAN.get_status().get("last_round_idx", 0) if _GUARDIAN is not None else cur_max_ridx
+        min_cursor = min(shtc_cursor, guard_cursor)
+
+        if cur_max_ridx > min_cursor:
+            unseen = df[ridx_series > min_cursor]
+            if not unseen.empty:
+                # For Guardian on initial cold startup, seed with tail 600 rows for instant KS/ACF readiness
+                if guard_cursor == 0 and len(unseen) > 600 and _GUARDIAN is not None:
+                    unseen_g = unseen.tail(600)
+                else:
+                    unseen_g = unseen
+
+                for _, row in unseen.iterrows():
+                    r_idx = int(row["round_idx"]) if "round_idx" in row else 0
+                    c_val = float(row["crash"])
+                    ts_val = row.get("timestamp")
+                    ts_ep = ts_val.timestamp() if hasattr(ts_val, "timestamp") else None
+                    if _SHTC is not None and r_idx > shtc_cursor:
+                        _SHTC.observe_crash(c_val, r_idx, ts_epoch=ts_ep)
+                        shtc_cursor = r_idx
+
+                if _GUARDIAN is not None:
+                    drift_z_ref = 0.0
+                    if _SHTC is not None:
+                        try:
+                            feats_tmp = _SHTC.extract_causal_signal_features(list(DEFAULT_TRACKED_T))
+                            drift_z_ref = float(feats_tmp.get("max_regime_drift_z", 0.0))
+                        except Exception:
+                            drift_z_ref = 0.0
+                    for _, row in unseen_g.iterrows():
+                        r_idx = int(row["round_idx"]) if "round_idx" in row else 0
+                        if r_idx <= guard_cursor:
+                            continue
+                        c_val = float(row["crash"])
+                        ts_val = row.get("timestamp")
+                        ts_ep = ts_val.timestamp() if hasattr(ts_val, "timestamp") else None
+                        v_ok = bool(row.get("vol_valid", True))
+                        g_sec = row.get("gap_sec")
+                        g_stat = _GUARDIAN.observe(
+                            c_val,
+                            r_idx,
+                            ts_epoch=ts_ep,
+                            vol_valid=v_ok,
+                            gap_sec=float(g_sec) if g_sec is not None else None,
+                            shtc_drift_z=drift_z_ref,
+                        )
+                        if _CONFIG_MGR is not None:
+                            _CONFIG_MGR.step_round(
+                                c_val,
+                                r_idx,
+                                ts_epoch=ts_ep,
+                                gap_sec=float(g_sec) if g_sec is not None else None,
+                                guardian_status=g_stat,
+                                calibrator_status=_SIGNAL_CALIBRATOR.get_status() if _SIGNAL_CALIBRATOR is not None else None,
+                            )
+                        guard_cursor = r_idx
+
+        # Update causal volume & player flow microstructure snapshot for AGMEngine scoring
+        try:
+            if len(df) >= 2 and "total_bets" in df.columns:
+                b_cur = float(df["total_bets"].iloc[-1] or 0.0)
+                b_prev = float(df["total_bets"].iloc[-2] or 0.0)
+                v_ok_cur = bool(df["vol_valid"].iloc[-1]) if "vol_valid" in df.columns else (b_cur > 0.0)
+                v_ok_prev = bool(df["vol_valid"].iloc[-2]) if "vol_valid" in df.columns else (b_prev > 0.0)
+                _SHTC_SYNC_STATE["vol_valid"] = bool(v_ok_cur)
+                if v_ok_cur and v_ok_prev and b_prev > 0.0:
+                    _SHTC_SYNC_STATE["vol_rel_chg"] = (b_cur - b_prev) / b_prev
+                else:
+                    _SHTC_SYNC_STATE["vol_rel_chg"] = 0.0
+            if len(df) >= 2 and "players" in df.columns:
+                p_cur = float(df["players"].iloc[-1] or 0.0)
+                p_prev = float(df["players"].iloc[-2] or 0.0)
+                if p_cur > 0.0 and p_prev > 0.0:
+                    _SHTC_SYNC_STATE["player_rel_chg"] = (p_cur - p_prev) / p_prev
+                else:
+                    _SHTC_SYNC_STATE["player_rel_chg"] = 0.0
+        except Exception:
+            pass
+
+        _SHTC_SYNC_STATE["last_ridx"] = cur_max_ridx
 
 
 @app.callback(
@@ -5627,6 +6958,9 @@ def update_counters(n, theme):
             if "update_counters" in _callback_cache and _callback_cache["update_counters"].get("key") == cache_key:
                 return _callback_cache["update_counters"]["value"]
 
+        if not df.empty:
+            _sync_shtc_and_guardian(df)
+
         t = _get_theme(theme)
         if df.empty:
             val = html.Div("No logs processed yet.", style={"color": t["subtext"], "padding": "20px", "textAlign": "center"})
@@ -5639,9 +6973,9 @@ def update_counters(n, theme):
                 cards.append(html.Div([
                     html.Div(f"≥ {thr:g}x", style={"fontWeight": "600", "fontSize": "12px", "color": t["subtext"], "marginBottom": "6px"}),
                     html.Div([
-                        html.Span(f"Below: ", style={"fontSize": "11px", "color": t["subtext"]}),
+                        html.Span("Below: ", style={"fontSize": "11px", "color": t["subtext"]}),
                         html.Span(f"{cz}", style={"color": t["down"], "fontSize": "16px", "fontWeight": "700", "marginRight": "8px"}),
-                        html.Span(f"Above: ", style={"fontSize": "11px", "color": t["subtext"]}),
+                        html.Span("Above: ", style={"fontSize": "11px", "color": t["subtext"]}),
                         html.Span(f"{co}", style={"color": t["up"], "fontSize": "16px", "fontWeight": "700"}),
                     ], style={"display": "flex", "justifyContent": "center", "alignItems": "center", "gap": "2px"}),
                 ], style=card_style))
@@ -5659,92 +6993,74 @@ def update_counters(n, theme):
     [Input("interval-heavy", "n_intervals"), Input("theme-store", "data")],
 )
 def update_shtc_residuals(n, theme):
-    """SHTC residual table — heavy interval only; never blocks live lock-on callbacks."""
+    """SHTC residual table — canonical round_idx synced with TopCard counters."""
     if not _HEAVY_CB_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
-        t = THEMES.get(theme, THEMES.get("dark", {})) if isinstance(THEMES, dict) else {}
+        t = _get_theme(theme)
         text_c = t.get("text", "#eee")
         sub = t.get("subtext", "#aaa")
         panel = t.get("panel_bg", "#1a1a2e")
         border = t.get("border", "#333")
-        # Lightweight: observe last crash every heavy tick; full gap bootstrap throttled
-        try:
-            df = refresh_data()
-            if _SHTC is not None and df is not None and not df.empty:
+
+        df = refresh_data()
+        if _SHTC is not None and df is not None and not df.empty:
+            _sync_shtc_and_guardian(df)
+            try:
+                eng = globals().get("_engine") or globals().get("engine")
                 n_rows = int(df["round_idx"].iloc[-1]) if "round_idx" in df.columns else int(len(df))
-                # Cap series used for bootstrap (tail only) — keeps UI responsive
-                tail_n = min(len(df), 2500)
-                crashes = df["crash"].astype(float).values[-tail_n:].tolist()
-                global _SHTC_BOOT_LEN, _SHTC_BOOT_TS
-                try:
-                    _SHTC_BOOT_LEN
-                except NameError:
-                    _SHTC_BOOT_LEN = -1
-                try:
-                    _SHTC_BOOT_TS
-                except NameError:
-                    _SHTC_BOOT_TS = 0.0
-                now = time.time()
-                # Bootstrap at most every 20s or when +40 new rounds accumulated
-                need_boot = (
-                    n_rows > 5
-                    and (
-                        _SHTC_BOOT_LEN < 0
-                        or (n_rows - _SHTC_BOOT_LEN) >= 40
-                        or (now - float(_SHTC_BOOT_TS or 0)) >= 20.0
-                    )
-                )
-                if need_boot:
-                    try:
-                        _SHTC.bootstrap_from_crashes(crashes, targets=list(DEFAULT_TRACKED_T), max_samples_per_t=300)
-                        _SHTC_BOOT_LEN = n_rows
-                        _SHTC_BOOT_TS = now
-                    except Exception:
-                        pass
-                try:
-                    last = float(crashes[-1])
-                    _SHTC.observe_crash(last, n_rows)
-                except Exception:
-                    pass
-                try:
-                    eng = globals().get("_engine") or globals().get("engine")
-                    if eng is not None and str(getattr(eng, "last_signal", "") or "").upper() == "BET":
-                        streak = int(getattr(eng, "current_streak", 0) or 0)
-                        _SHTC.open_episode("agm_bet", 2.0, n_rows, streak=streak, p_hat=0.5)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                if eng is not None and str(getattr(eng, "last_signal", "") or "").upper() == "BET":
+                    streak = int(getattr(eng, "current_streak", 0) or 0)
+                    _SHTC.open_episode("agm_bet", 2.0, n_rows, streak=streak, p_hat=0.5)
+            except Exception:
+                pass
+
         rows = []
         if _SHTC is not None:
             try:
                 rows = _SHTC.dashboard_rows(list(DEFAULT_TRACKED_T))
             except Exception:
                 rows = []
-        # Build HTML table with Dry/Mean ratio decision column and tabular numbers
-        header = ["T", "n", "mean", "med", "mode", "SD", "SE", "p10", "p90", "miss%", "live_dry", "dry/mean", "status"]
-        th_style = {"padding": "5px 8px", "fontSize": "11px", "color": sub, "borderBottom": f"1px solid {border}", "whiteSpace": "nowrap"}
-        td_style = {"padding": "5px 8px", "fontSize": "12px", "color": text_c, "textAlign": "center", "whiteSpace": "nowrap", "fontVariantNumeric": "tabular-nums"}
+
+        # Reconcile live_dry against TopCard get_current_streak_fast when latest hit is inside df
+        topcard_below_map = {}
+        if df is not None and not df.empty:
+            for thr_v in DEFAULT_TRACKED_T:
+                cz, _ = get_current_streak_fast(df, float(thr_v))
+                topcard_below_map[float(thr_v)] = int(cz)
+
+        header = [
+            "T", "n", "mean", "med", "mode", "SD", "SE", "p10", "p90",
+            "miss%", "live_dry", "dry/mean", "gap_z", "pct%", "drift", "status",
+        ]
+        th_style = {"padding": "5px 6px", "fontSize": "11px", "color": sub, "borderBottom": f"1px solid {border}", "whiteSpace": "nowrap"}
+        td_style = {"padding": "5px 6px", "fontSize": "12px", "color": text_c, "textAlign": "center", "whiteSpace": "nowrap", "fontVariantNumeric": "tabular-nums"}
         head_cells = [html.Th(h, style=th_style) for h in header]
         body = []
         for r in rows:
-            st = str(r.get("status", ""))
-            st_color = "#4caf50" if st == "RELIABLE" else "#ff9800"
+            t_val = float(r.get("T", 0) or 0)
+            st_txt = str(r.get("status", ""))
+            st_color = "#4caf50" if st_txt == "RELIABLE" else ("#f59e0b" if st_txt.startswith("THIN") else "#ef4444")
             mean_v = float(r.get("mean", 0) or 0)
-            dry_v = float(r.get("live_dry", 0) or 0)
-            ratio_v = (dry_v / mean_v) if mean_v > 0 else None
-            ratio_str = f"{ratio_v:.2f}x" if ratio_v is not None else "—"
+            dry_v = int(r.get("live_dry", 0) or 0)
+            if t_val in topcard_below_map and df is not None and topcard_below_map[t_val] < len(df):
+                dry_v = topcard_below_map[t_val]
+            ratio_v = (float(dry_v) / mean_v) if mean_v > 0 else float(r.get("dry_mean_ratio") or 0.0)
+            ratio_str = f"{ratio_v:.2f}x" if mean_v > 0 or ratio_v > 0 else "—"
             ratio_col = (
-                "#ef4444" if (ratio_v is not None and ratio_v >= 3.0)
-                else "#f59e0b" if (ratio_v is not None and ratio_v >= 1.5)
-                else "#10b981" if (ratio_v is not None and ratio_v <= 0.5)
+                "#ef4444" if ratio_v >= 3.0
+                else "#f59e0b" if ratio_v >= 1.5
+                else "#10b981" if ratio_v <= 0.5
                 else text_c
             )
-            # highlight 250
-            row_bg = "rgba(156,39,176,0.12)" if float(r.get("T", 0)) == 250.0 else "transparent"
+            gz_v = float(r.get("gap_z", 0.0) or 0.0)
+            gpct_v = 100.0 * float(r.get("gap_pct", 0.0) or 0.0)
+            dr_v = float(r.get("regime_drift_z", 0.0) or 0.0)
+            dr_col = "#ef4444" if abs(dr_v) >= 2.5 else ("#f59e0b" if abs(dr_v) >= 1.7 else sub)
+            cens_tag = " · GAP" if r.get("censored_live") else ""
+            row_bg = "rgba(156,39,176,0.12)" if t_val == 250.0 else "transparent"
             cells = [
-                html.Td(f"{float(r.get('T', 0)):g}x", style={**td_style, "fontWeight": "700"}),
+                html.Td(f"{t_val:g}x", style={**td_style, "fontWeight": "700"}),
                 html.Td(str(r.get("n", 0)), style=td_style),
                 html.Td(f"{mean_v:.1f}", style=td_style),
                 html.Td(f"{float(r.get('median', 0)):.1f}", style=td_style),
@@ -5754,9 +7070,12 @@ def update_shtc_residuals(n, theme):
                 html.Td(f"{float(r.get('p10', 0)):.0f}", style=td_style),
                 html.Td(f"{float(r.get('p90', 0)):.0f}", style=td_style),
                 html.Td(f"{100*float(r.get('miss_rate', 0)):.0f}%", style=td_style),
-                html.Td(str(r.get("live_dry", 0)), style={**td_style, "fontWeight": "700"}),
+                html.Td(f"{dry_v}{cens_tag}", style={**td_style, "fontWeight": "700"}),
                 html.Td(ratio_str, style={**td_style, "color": ratio_col, "fontWeight": "700"}),
-                html.Td(st, style={**td_style, "color": st_color, "fontWeight": "600"}),
+                html.Td(f"{gz_v:+.2f}", style={**td_style, "color": ratio_col}),
+                html.Td(f"{gpct_v:.0f}%", style=td_style),
+                html.Td(f"{dr_v:+.1f}σ", style={**td_style, "color": dr_col}),
+                html.Td(st_txt, style={**td_style, "color": st_color, "fontWeight": "600"}),
             ]
             body.append(html.Tr(cells, style={"background": row_bg}))
         if not body:
@@ -5767,9 +7086,32 @@ def update_shtc_residuals(n, theme):
             html.Thead(html.Tr(head_cells)),
             html.Tbody(body),
         ], style={"width": "100%", "borderCollapse": "collapse", "background": panel})
+
+        guard_note = ""
+        if _GUARDIAN is not None:
+            gs = _GUARDIAN.get_status()
+            guard_note = (
+                f" | 🛡️ Guardian: {gs.get('posture')} (exp ×{gs.get('exposure_mult', 1.0):.2f}, "
+                f"CUSUM_cold={gs.get('max_cusum_cold', 0):.2f}, KS_p={gs.get('ks_p', 1.0):.3f})"
+            )
+        cal_note = ""
+        if _SIGNAL_CALIBRATOR is not None:
+            cs = _SIGNAL_CALIBRATOR.get_status()
+            cal_note = f" | ⚙️ SHTC Signal Weight: {cs.get('total_shtc_weight', 0.0):.2f} ({'ACTIVE' if cs.get('shtc_signal_active') else 'ADVISORY/KILL-SWITCH'})"
+        wave_note = ""
+        if _CONFIG_MGR is not None:
+            csnap = _CONFIG_MGR.get_snapshot()
+            wv = csnap.get("wave") or {}
+            lv = csnap.get("live") or {}
+            n_conf = len(csnap.get("conflicts") or [])
+            wave_note = (
+                f" | 🌊 Wave: {wv.get('phase')} (sub2x={float(wv.get('sub2x_pressure', 0.0)):.2f}, "
+                f"anchorT={lv.get('dynamic_T_anchor')}, ceil={lv.get('secondary_target_ceiling')}x, "
+                f"conflicts={n_conf})"
+            )
         note = html.Div(
-            "SHTC: n/mean/SD from inter-hit gaps in live crash feed (+ signal episodes when BET/hunter arms). "
-            "HOLD if live_dry ≪ mean−k·SD (reliable); ADVANCE if overdue + geo. Never aborts P1.",
+            "SHTC (canonical round_idx, gap-censored >180s, right-censored survival pct%): "
+            f"live_dry == TopCard Below.{guard_note}{cal_note}{wave_note}",
             style={"fontSize": "11px", "color": sub, "textAlign": "center", "marginTop": "6px"},
         )
         return html.Div([table, note])
@@ -5990,27 +7332,37 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
         df_calc = df.tail(slice_len).copy()
         df_display = df_calc.tail(min(len(df_calc), display_limit)).copy()
 
-        # Compute full-precision indicators on df_calc BEFORE decimation so warm-up is exact
-        ma_full = compute_moving_average(df_calc["crash"], ma_period) if ("MA" in indicators and ma_period) else None
+        # Isolate warm-ups across feed outage breaks (gap > 180s) and mask Bets-Vol dropouts
+        if "is_gap_break" in df_calc.columns:
+            seg_breaks = df_calc["is_gap_break"]
+        else:
+            seg_breaks = df_calc["timestamp"].diff().dt.total_seconds().fillna(0.0) > 180.0
+        vol_mask = df_calc["vol_valid"] if "vol_valid" in df_calc.columns else (df_calc["total_bets"].astype(float) > 0.0)
+        players_mask = df_calc["players_valid"] if "players_valid" in df_calc.columns else (df_calc["players"].astype(float) > 0.0)
+        vol_clean = clean_volume_series(df_calc["total_bets"], valid_mask=vol_mask)
+        players_clean = clean_volume_series(df_calc["players"], valid_mask=players_mask)
+
+        # Compute full-precision gap-isolated indicators on df_calc BEFORE decimation so warm-up is exact
+        ma_full = compute_moving_average(df_calc["crash"], ma_period, segment_breaks=seg_breaks) if ("MA" in indicators and ma_period) else None
         bb_upper_full = bb_lower_full = None
         if "BB" in indicators and bb_period:
-            _, bb_upper_full, bb_lower_full = compute_bollinger_bands(df_calc["crash"], bb_period, bb_std)
+            _, bb_upper_full, bb_lower_full = compute_bollinger_bands(df_calc["crash"], bb_period, bb_std, segment_breaks=seg_breaks)
         rsi_full = rsi_ma_full = None
         if show_rsi and rsi_period:
-            rsi_full, rsi_ma_full = compute_wilder_rsi(df_calc["crash"], rsi_period, max(5, int(rsi_period)))
+            rsi_full, rsi_ma_full = compute_wilder_rsi(df_calc["crash"], rsi_period, max(5, int(rsi_period)), segment_breaks=seg_breaks)
         macd_res = None
         if show_macd:
-            macd_res = compute_macd(df_calc["crash"], macd_fast or 12, macd_slow or 26, macd_signal or 9)
+            macd_res = compute_macd(df_calc["crash"], macd_fast or 12, macd_slow or 26, macd_signal or 9, segment_breaks=seg_breaks)
         vol_colors_full, _ = compute_directional_volume_colors(
             df_calc["total_bets"], up_color=t["up"], down_color=t["down"],
-            flat_color=t["flat"], compare_mode=vol_compare_mode or "prev"
+            flat_color=t["flat"], compare_mode=vol_compare_mode or "prev", valid_mask=vol_mask,
         )
-        vol_ma_full = compute_moving_average(df_calc["total_bets"].astype(float), vol_ma_period) if ("VOL_MA" in indicators and vol_ma_period) else None
+        vol_ma_full = compute_moving_average(vol_clean, vol_ma_period, segment_breaks=seg_breaks) if ("VOL_MA" in indicators and vol_ma_period) else None
         players_colors_full, _ = compute_directional_volume_colors(
             df_calc["players"], up_color=t["up"], down_color=t["down"],
-            flat_color=t["flat"], compare_mode=vol_compare_mode or "prev"
+            flat_color=t["flat"], compare_mode=vol_compare_mode or "prev", valid_mask=players_mask,
         )
-        players_ma_full = compute_moving_average(df_calc["players"].astype(float), players_ma_period) if ("PLAYERS_MA" in indicators and players_ma_period) else None
+        players_ma_full = compute_moving_average(players_clean, players_ma_period, segment_breaks=seg_breaks) if ("PLAYERS_MA" in indicators and players_ma_period) else None
 
         # Align indicator arrays to df_display, then apply spike-preserving Min-Max decimation
         disp_idx = df_display.index
@@ -6688,6 +8040,8 @@ def update_agm(n, agm_mode, theme):
 
 def _update_agm_impl(n, agm_mode, theme):
     df = refresh_data()
+    if not df.empty:
+        _sync_shtc_and_guardian(df)
     cur_gen = _feed_engine.get_generation()
 
     with _engine_lock:
@@ -6913,6 +8267,40 @@ def _update_agm_impl(n, agm_mode, theme):
         f"({cs.get('n_classes_tested', cs.get('n_classes', 0))} bins)"
     )
 
+    guardian_div = None
+    if _GUARDIAN is not None:
+        gs = _GUARDIAN.get_status()
+        g_posture = gs.get("posture", "NORMAL")
+        g_col = (
+            t["down"] if g_posture == POSTURE_STAND_DOWN
+            else "#ff9800" if g_posture in ("DEFENSIVE", "CAUTIOUS")
+            else t["up"]
+        )
+        cal_txt = ""
+        if _SIGNAL_CALIBRATOR is not None:
+            cs_stat = _SIGNAL_CALIBRATOR.get_status()
+            cal_txt = f" · SHTC_w={cs_stat.get('total_shtc_weight', 0.0):.2f} ({'ACTIVE' if cs_stat.get('shtc_signal_active') else 'KILL-SWITCH'})"
+        guardian_div = html.Div([
+            html.Span("🛡️ Backbone Guardian Posture: ", style={"fontWeight": "700", "color": t["subtext"], "fontSize": "12px"}),
+            html.Span(
+                f"{g_posture} (Size ×{gs.get('exposure_mult', 1.0):.2f} | Cap ×{gs.get('cap_mult', 1.0):.2f})",
+                style={"fontWeight": "800", "color": g_col, "fontSize": "12px", "marginRight": "12px"},
+            ),
+            html.Span(
+                f"CUSUM_cold={gs.get('max_cusum_cold', 0):.2f} · KS_D={gs.get('ks_d', 0):.3f} (p={gs.get('ks_p', 1):.3f}) · "
+                f"ACF1={gs.get('acf1', 0):+.3f} · VolDrop={gs.get('vol_dropout_rate', 0)*100:.0f}% · "
+                f"Clean={gs.get('clean_streak', 0)}/{gs.get('revalidation_target', 120)}{cal_txt} · {gs.get('reason', '')}",
+                style={"fontSize": "11px", "color": t["subtext"]},
+            ),
+        ], style={"marginTop": "6px", "paddingTop": "6px", "borderTop": f"1px dashed {t['border']}"})
+
+    footer_children = [
+        html.Span("System Advisor Directive: ", style={"fontWeight": "600", "color": t["subtext"], "fontSize": "12px"}),
+        html.Span(_engine.last_reason, style={"fontSize": "13px", "fontWeight": "600", "color": t["accent"], "fontStyle": "italic"}),
+    ]
+    if guardian_div is not None:
+        footer_children.append(guardian_div)
+
     # 3-Column Bento Grid Layout
     status_div = html.Div([
         # Header Row
@@ -7004,11 +8392,8 @@ def _update_agm_impl(n, agm_mode, theme):
             ], style={"flex": "1", "minWidth": "250px", "padding": "12px", "border": f"1px solid {t['border']}", "borderRadius": "6px", "background": t["bg"]})
         ], style={"display": "flex", "flexWrap": "wrap", "gap": "12px", "marginBottom": "12px"}),
 
-        # Footer Row / Action Reason
-        html.Div([
-            html.Span("System Advisor Directive: ", style={"fontWeight":"600","color":t["subtext"], "fontSize": "12px"}),
-            html.Span(_engine.last_reason, style={"fontSize":"13px","fontWeight": "600", "color":t["accent"],"fontStyle":"italic"})
-        ], style={"borderTop": f"1px solid {t['border']}", "paddingTop": "10px", "marginTop": "8px"})
+        # Footer Row / Action Reason + Autonomous Backbone Guardian Posture
+        html.Div(footer_children, style={"borderTop": f"1px solid {t['border']}", "paddingTop": "10px", "marginTop": "8px"})
     ], style={"color":t["text"], "background": t["panel_bg"], "border": f"1px solid {t['border']}", "padding": "16px", "borderRadius": "8px", "boxShadow": "0 2px 8px rgba(0,0,0,0.03)"})
 
     with _cache_lock:
@@ -7880,9 +9265,14 @@ if __name__ == "__main__":
     # Let's default host to "0.0.0.0" and port to 3000 so it can be viewed live in the AI Studio iframe!
     atexit.register(_feed_engine.stop)
     _feed_engine.start()
+    if _NET_GUARDIAN is not None:
+        atexit.register(_NET_GUARDIAN.stop)
+        _NET_GUARDIAN.start()
     _port = int(os.environ.get("CHARTPRO_PORT", "3000"))
     print(f"   Serving       : http://127.0.0.1:{_port}")
     try:
         app.run(debug=False, host="0.0.0.0", port=_port, threaded=True, use_reloader=False)
     finally:
+        if _NET_GUARDIAN is not None:
+            _NET_GUARDIAN.stop()
         _feed_engine.stop()

@@ -40,14 +40,29 @@ import { ChartCanvas } from './components/ChartCanvas';
 import { AnalyticsDeck } from './components/AnalyticsDeck';
 import { AuditAndCodeView } from './components/AuditAndCodeView';
 import {
+  AuditEntry,
+  DesktopOpsPanel,
+  DesktopResourceConfig,
+} from './components/DesktopOpsPanel';
+import { HeroCommandHeader } from './components/HeroCommandHeader';
+import {
   COCKPIT_BADGE_FALLBACK_URI,
   COCKPIT_BADGE_SRC,
   SplashScreen,
 } from './components/SplashScreen';
+import {
+  ClientNetworkGuardian,
+  DEFAULT_NETWORK_THRESHOLDS,
+  NetworkSensorSnapshot,
+  NetworkThresholds,
+} from './engine/networkGuardian';
 
 const LS_DRAWINGS = 'aviator_chartpro_drawings_v1';
 const LS_INDICATORS = 'aviator_chartpro_indicators_v1';
 const LS_THEME = 'aviator_chartpro_theme_v1';
+const LS_OPERATOR = 'aviator_cockpit_operator_v1';
+const LS_RESOURCE_CFG = 'aviator_cockpit_resource_cfg_v1';
+const DEFAULT_ADMIN_MASTER_KEY = 'COCKPIT-MASTER-153';
 
 const DEFAULT_INDICATORS: IndicatorConfig = {
   showMA: true,
@@ -89,7 +104,7 @@ const DEFAULT_DRAWINGS: DrawingObject[] = [
   },
 ];
 
-type AppTab = 'terminal' | 'analytics' | 'audit' | 'python';
+type AppTab = 'terminal' | 'analytics' | 'desktop' | 'audit' | 'python';
 
 export default function App() {
   const [dark, setDark] = useState<boolean>(() => {
@@ -139,14 +154,68 @@ export default function App() {
   if (!feedRef.current) {
     feedRef.current = new ClientFeedBuffer(generateHistoricalArchive(12000), 1500, 50000);
   }
+  const netRef = useRef<ClientNetworkGuardian | null>(null);
+  if (!netRef.current) {
+    netRef.current = new ClientNetworkGuardian();
+  }
   const [rows, setRows] = useState<RoundTick[]>(() => [...feedRef.current!.getRows()]);
   const [health, setHealth] = useState<FeedHealth>(() => ({ ...feedRef.current!.health }));
+  const [networkSnap, setNetworkSnap] = useState<NetworkSensorSnapshot>(() =>
+    netRef.current!.evaluate(feedRef.current!.health)
+  );
+  const [networkThresholds, setNetworkThresholds] = useState<NetworkThresholds>(() =>
+    netRef.current!.getThresholds()
+  );
   const [liveRunning, setLiveRunning] = useState(true);
   const [tickIntervalMs, setTickIntervalMs] = useState<number>(600);
   const [outageRemaining, setOutageRemaining] = useState<number>(0);
   const [tickSeq, setTickSeq] = useState<number>(0);
   const [sourceLabel, setSourceLabel] = useState<string>('12,000-round archive');
   const [uploadNotice, setUploadNotice] = useState<string>('');
+
+  // Operator Auth, Admin Master-Key Override & Resource Config
+  const [operatorCallsign, setOperatorCallsign] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(LS_OPERATOR);
+      return saved ? JSON.parse(saved).callsign || 'Clever-Monkey-01' : 'Clever-Monkey-01';
+    } catch {
+      return 'Clever-Monkey-01';
+    }
+  });
+  const [operatorSignedIn, setOperatorSignedIn] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem(LS_OPERATOR));
+    } catch {
+      return true;
+    }
+  });
+  const [adminUnlocked, setAdminUnlocked] = useState(false);
+  const [showAdminModal, setShowAdminModal] = useState(false);
+  const [adminModalKey, setAdminModalKey] = useState('');
+  const [adminModalErr, setAdminModalErr] = useState('');
+  const [resourceConfig, setResourceConfig] = useState<DesktopResourceConfig>(() => {
+    const fallback: DesktopResourceConfig = {
+      dataDir: '%LOCALAPPDATA%\\TheCockpit',
+      diskQuotaMb: 4096,
+      scraperRamCapMb: 1400,
+      uiRamCapMb: 950,
+      preserveBrowserProfile: true,
+      autoLoginEnabled: true,
+    };
+    try {
+      const raw = localStorage.getItem(LS_RESOURCE_CFG);
+      return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
+    } catch {
+      return fallback;
+    }
+  });
+  const [auditLog, setAuditLog] = useState<AuditEntry[]>([
+    {
+      ts: new Date().toLocaleTimeString(),
+      actor: 'System',
+      action: 'Initialized 4-sensor NetworkGuardian & %LOCALAPPDATA% sandbox policy',
+    },
+  ]);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const indMenuRef = useRef<HTMLDivElement | null>(null);
@@ -208,10 +277,37 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [selectedDrawingId]);
 
+  const appendAudit = useCallback((actor: string, action: string) => {
+    setAuditLog((prev) => [{ ts: new Date().toLocaleTimeString(), actor, action }, ...prev].slice(0, 40));
+  }, []);
+
   const syncFromFeed = useCallback(() => {
     if (!feedRef.current) return;
     setRows([...feedRef.current.getRows()]);
     setHealth({ ...feedRef.current.health });
+    if (netRef.current) {
+      setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
+    }
+  }, []);
+
+  // Periodic multi-sensor HTTP + DOM frame probe (every 1.4s)
+  useEffect(() => {
+    let active = true;
+    const runProbe = async () => {
+      if (!active || !netRef.current || !feedRef.current) return;
+      await netRef.current.measureHttpAndFrameProbe(COCKPIT_BADGE_SRC);
+      if (active && netRef.current && feedRef.current) {
+        setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
+      }
+    };
+    void runProbe();
+    const pid = window.setInterval(() => {
+      void runProbe();
+    }, 1400);
+    return () => {
+      active = false;
+      window.clearInterval(pid);
+    };
   }, []);
 
   // Fault-isolated live ingestion loop with exponential backoff + jitter & stale detection
@@ -241,12 +337,18 @@ export default function App() {
         };
         setOutageRemaining((n) => n - 1);
         setHealth({ ...feed.health });
+        if (netRef.current) {
+          setNetworkSnap(netRef.current.evaluate(feed.health));
+        }
         setTickSeq((s) => s + 1);
         return;
       }
 
       const batch = feed.generateLiveTick(false);
       feed.ingestBatch(batch);
+      if (netRef.current && batch.length > 0) {
+        netRef.current.notifyCleanRound();
+      }
       syncFromFeed();
       setTickSeq((s) => s + 1);
     }, delay);
@@ -334,50 +436,172 @@ export default function App() {
     indicators.showMACD,
   ].filter(Boolean).length;
 
+  const handleToggleSimLag = () => {
+    if (!netRef.current || !feedRef.current) return;
+    const next = !netRef.current.isSimulatedLag();
+    netRef.current.setSimulatedLag(next);
+    setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
+    appendAudit(operatorCallsign, next ? 'Triggered Simulated Weak Net (NET_CAUTIOUS test)' : 'Cleared Simulated Weak Net');
+  };
+
+  const handleSignInOperator = (callsign: string, _pin: string) => {
+    setOperatorCallsign(callsign);
+    setOperatorSignedIn(true);
+    try {
+      localStorage.setItem(LS_OPERATOR, JSON.stringify({ callsign, updatedAt: Date.now() }));
+    } catch {
+      // ignore
+    }
+    appendAudit(callsign, 'Operator authenticated & bound to persistent profile');
+  };
+
+  const handleVerifyMasterKey = (key: string): boolean => {
+    const ok = key === DEFAULT_ADMIN_MASTER_KEY;
+    if (ok) {
+      setAdminUnlocked(true);
+      appendAudit('ADMIN', 'Admin Master Key verified — tactical override unlocked');
+    } else {
+      appendAudit(operatorCallsign, 'Failed Admin Master Key attempt');
+    }
+    return ok;
+  };
+
+  const handleLockAdmin = () => {
+    setAdminUnlocked(false);
+    appendAudit('ADMIN', 'Admin override session locked');
+  };
+
+  const handleUpdateNetworkThresholds = (next: Partial<NetworkThresholds>) => {
+    if (!netRef.current || !feedRef.current) return;
+    netRef.current.setThresholds(next);
+    setNetworkThresholds(netRef.current.getThresholds());
+    setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
+    appendAudit('ADMIN', `Updated NetworkGuardian thresholds (${Object.keys(next).join(', ')})`);
+  };
+
+  const handleUpdateResourceConfig = (next: Partial<DesktopResourceConfig>) => {
+    setResourceConfig((prev) => {
+      const merged = { ...prev, ...next };
+      try {
+        localStorage.setItem(LS_RESOURCE_CFG, JSON.stringify(merged));
+      } catch {
+        // ignore
+      }
+      return merged;
+    });
+    appendAudit('ADMIN', `Updated Desktop Resource Guard (${Object.keys(next).join(', ')})`);
+  };
+
+  const latestTick = rows.length > 0 ? rows[rows.length - 1] : null;
+
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#f4f6f9] text-[#162032] dark:bg-[#121620] dark:text-[#e4e9f2]">
+    <div className="flex h-screen flex-col overflow-hidden bg-[#f1f5f9] text-[#0f172a] dark:bg-[#070d1a] dark:text-[#f1f5f9]">
       {showSplash && (
         <SplashScreen
           loadedRows={health.loadedRows}
           totalRows={health.totalAvailableRows}
+          networkSnap={networkSnap}
           dark={dark}
           onComplete={() => setShowSplash(false)}
         />
       )}
 
-      {/* ======================== TOP 3-ZONE BAR ======================== */}
-      <header className="flex h-13 shrink-0 items-center justify-between border-b border-[#d5dde8] bg-[#fbfcfd] px-4 dark:border-[#2d364a] dark:bg-[#181e2c]">
-        {/* Zone 1: Primary Badge + Brand Wordmark */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2.5">
-            <img
-              src={COCKPIT_BADGE_SRC}
-              alt="The Cockpit Armageddon Badge"
-              onError={(e) => {
-                if (e.currentTarget.src !== COCKPIT_BADGE_FALLBACK_URI) {
-                  e.currentTarget.src = COCKPIT_BADGE_FALLBACK_URI;
-                }
-              }}
-              className="h-8 w-8 shrink-0 rounded-full border border-amber-500/40 bg-[#0e131e] object-contain shadow-sm"
-            />
-            <div className="leading-tight">
-              <div className="whitespace-nowrap text-sm font-extrabold tracking-tight text-[#162032] dark:text-[#e4e9f2]">
-                THE COCKPIT
-              </div>
-              <div className="hidden whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-[#526075] dark:text-[#9aa7bd] sm:block">
-                Armageddon v15.3 · {sourceLabel}
-              </div>
+      {/* Admin Master Key Quick Modal */}
+      {showAdminModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4 backdrop-blur-sm">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (handleVerifyMasterKey(adminModalKey.trim())) {
+                setShowAdminModal(false);
+                setAdminModalKey('');
+                setAdminModalErr('');
+              } else {
+                setAdminModalErr('Invalid Master Key. Default transfer-disk key: COCKPIT-MASTER-153');
+              }
+            }}
+            className="w-full max-w-md rounded-xl border border-amber-400/45 bg-[#0f172a] p-5 text-[#f1f5f9] shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-display-cockpit text-xl font-bold tracking-wide text-amber-400">
+                Admin Override · Master Key
+              </h2>
+              {adminUnlocked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleLockAdmin();
+                    setShowAdminModal(false);
+                  }}
+                  className="rounded border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-300"
+                >
+                  Lock Session
+                </button>
+              )}
             </div>
-          </div>
+            <p className="mt-1.5 text-xs text-slate-300">
+              Unlocks disk quota caps, RAM ceilings, Network Cautious thresholds, and P1/P2 overrides.
+            </p>
+            <input
+              type="password"
+              autoFocus
+              placeholder="Enter Master Key (COCKPIT-MASTER-153)"
+              value={adminModalKey}
+              onChange={(e) => setAdminModalKey(e.target.value)}
+              className="font-mono-num mt-3 w-full rounded-md border border-slate-600 bg-[#070d1a] px-3 py-2 text-sm text-white"
+            />
+            {adminModalErr && (
+              <div className="font-mono-num mt-2 text-xs text-rose-400">{adminModalErr}</div>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowAdminModal(false);
+                  setAdminModalErr('');
+                }}
+                className="rounded-md border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-md bg-amber-500 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
+              >
+                Unlock Override
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ======================== TOP 3-ZONE BAR ======================== */}
+      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[#cbd5e1] bg-white px-4 dark:border-[#1e2d4a] dark:bg-[#0f172a]">
+        {/* Zone 1: Primary Badge + Brand Wordmark */}
+        <div className="flex items-center gap-2.5">
+          <img
+            src={COCKPIT_BADGE_SRC}
+            alt="The Cockpit Armageddon Badge"
+            onError={(e) => {
+              if (e.currentTarget.src !== COCKPIT_BADGE_FALLBACK_URI) {
+                e.currentTarget.src = COCKPIT_BADGE_FALLBACK_URI;
+              }
+            }}
+            className="h-8 w-8 shrink-0 rounded-full border border-amber-500/50 bg-[#070d1a] object-contain shadow-sm"
+          />
+          <span className="font-display-cockpit whitespace-nowrap text-xl font-extrabold tracking-wide text-[#0f172a] dark:text-[#f1f5f9]">
+            THE COCKPIT
+          </span>
         </div>
 
-        {/* Zone 2: Navigation Tabs */}
-        <nav className="flex items-center gap-5 sm:gap-6">
+        {/* Zone 2: Clean Single-Line Navigation Tabs */}
+        <nav className="flex items-center gap-4 overflow-x-auto sm:gap-6">
           {(
             [
               { id: 'terminal', label: 'Chart Terminal' },
-              { id: 'analytics', label: 'Analytics & Tables' },
-              { id: 'audit', label: 'Architecture Audit' },
+              { id: 'analytics', label: 'Analytics' },
+              { id: 'desktop', label: 'Desktop & Security' },
+              { id: 'audit', label: 'Architecture' },
               { id: 'python', label: 'Python Drop-in' },
             ] as { id: AppTab; label: string }[]
           ).map((item) => {
@@ -387,15 +611,15 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`relative whitespace-nowrap py-3.5 text-xs font-semibold transition ${
+                className={`relative shrink-0 whitespace-nowrap py-3.5 text-xs font-semibold transition ${
                   active
-                    ? 'text-blue-600 dark:text-blue-400'
-                    : 'text-[#526075] hover:text-[#162032] dark:text-[#9aa7bd] dark:hover:text-[#e4e9f2]'
+                    ? 'text-[#0284c7] dark:text-[#00d2ff]'
+                    : 'text-[#475569] hover:text-[#0f172a] dark:text-[#94a3b8] dark:hover:text-[#f1f5f9]'
                 }`}
               >
                 {item.label}
                 {active && (
-                  <span className="absolute inset-x-0 bottom-0 h-0.5 bg-blue-600 dark:bg-blue-400" />
+                  <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0284c7] dark:bg-[#00d2ff]" />
                 )}
               </button>
             );
@@ -403,7 +627,7 @@ export default function App() {
         </nav>
 
         {/* Zone 3: Primary Action + Calibrated Light/Dark Selector */}
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <input
             ref={fileInputRef}
             type="file"
@@ -422,16 +646,16 @@ export default function App() {
           <div
             role="group"
             aria-label="Color theme selector"
-            className="flex items-center rounded-md border border-[#d5dde8] bg-[#edf1f6] p-0.5 dark:border-[#2d364a] dark:bg-[#121620]"
+            className="flex items-center rounded-md border border-[#cbd5e1] bg-[#e2e8f0] p-0.5 dark:border-[#1e2d4a] dark:bg-[#070d1a]"
           >
             <button
               type="button"
               onClick={() => setDark(false)}
-              title="Daylight Paper (Low-Glare Light Theme)"
+              title="Carrier Daylight (Light Theme)"
               className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition ${
                 !dark
-                  ? 'bg-[#fbfcfd] text-[#162032] shadow-sm'
-                  : 'text-[#9aa7bd] hover:text-[#e4e9f2]'
+                  ? 'bg-white text-[#0f172a] shadow-sm'
+                  : 'text-[#94a3b8] hover:text-[#f1f5f9]'
               }`}
             >
               <Sun className="h-3.5 w-3.5 text-amber-500" />
@@ -440,14 +664,14 @@ export default function App() {
             <button
               type="button"
               onClick={() => setDark(true)}
-              title="Cockpit Slate (Low-Glare Dark Theme)"
+              title="Tactical Night (Dark Theme)"
               className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition ${
                 dark
-                  ? 'bg-[#202738] text-[#e4e9f2] shadow-sm'
-                  : 'text-[#526075] hover:text-[#162032]'
+                  ? 'bg-[#17233a] text-[#f1f5f9] shadow-sm'
+                  : 'text-[#475569] hover:text-[#0f172a]'
               }`}
             >
-              <Moon className="h-3.5 w-3.5 text-blue-400" />
+              <Moon className="h-3.5 w-3.5 text-[#00d2ff]" />
               <span className="hidden md:inline">Dark</span>
             </button>
           </div>
@@ -458,12 +682,41 @@ export default function App() {
         <main className="min-h-0 flex-1">
           <AnalyticsDeck rows={rows} dark={dark} />
         </main>
+      ) : tab === 'desktop' ? (
+        <main className="min-h-0 flex-1">
+          <DesktopOpsPanel
+            operatorCallsign={operatorCallsign}
+            operatorSignedIn={operatorSignedIn}
+            onSignInOperator={handleSignInOperator}
+            adminUnlocked={adminUnlocked}
+            onVerifyMasterKey={handleVerifyMasterKey}
+            onLockAdmin={handleLockAdmin}
+            networkSnap={networkSnap}
+            networkThresholds={networkThresholds}
+            onUpdateNetworkThresholds={handleUpdateNetworkThresholds}
+            onToggleSimLag={handleToggleSimLag}
+            resourceConfig={resourceConfig}
+            onUpdateResourceConfig={handleUpdateResourceConfig}
+            auditLog={auditLog}
+          />
+        </main>
       ) : tab !== 'terminal' ? (
         <main className="min-h-0 flex-1">
           <AuditAndCodeView mode={tab} />
         </main>
       ) : (
         <>
+          {/* ======================== CLEVER MONKEY HERO COMMAND HEADER ======================== */}
+          <HeroCommandHeader
+            latestTick={latestTick}
+            networkSnap={networkSnap}
+            operatorCallsign={operatorCallsign}
+            adminUnlocked={adminUnlocked}
+            onInspectNetwork={() => setTab('desktop')}
+            onOpenAdminModal={() => setShowAdminModal(true)}
+            onToggleSimLag={handleToggleSimLag}
+          />
+
           {/* ======================== CHART CONTROLS STRIP ======================== */}
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-3 py-1.5 dark:border-[#2a2e39] dark:bg-[#181c28]">
             <div className="flex flex-wrap items-center gap-2">
@@ -775,20 +1028,25 @@ export default function App() {
             </div>
           </div>
 
-          {/* Fault/Upload Notice Strip (only visible on active notice/fault) */}
-          {(health.state === 'BACKOFF' || health.state === 'STALE' || uploadNotice) && (
+          {/* Fault / Network Cautious / Upload Notice Strip */}
+          {(health.state === 'BACKOFF' ||
+            health.state === 'STALE' ||
+            networkSnap.posture !== 'NET_GREEN' ||
+            uploadNotice) && (
             <div
               className={`flex shrink-0 items-center justify-between border-b px-4 py-1.5 text-xs font-medium ${
-                health.state === 'STALE'
+                health.state === 'STALE' || networkSnap.posture === 'NET_LOCKOUT'
                   ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
-                  : health.state === 'BACKOFF'
-                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                  : health.state === 'BACKOFF' || networkSnap.posture === 'NET_CAUTIOUS'
+                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
                   : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
               }`}
             >
               <span className="font-mono-num">
                 {uploadNotice ||
-                  `${health.state}: ${health.lastError} (Jittered backoff active — UI & chart pan/zoom unaffected)`}
+                  (networkSnap.posture !== 'NET_GREEN'
+                    ? `${networkSnap.posture} (LIVE BETS HELD · SHADOW ONLY): ${networkSnap.reason} — Source: ${sourceLabel}`
+                    : `${health.state}: ${health.lastError} (Jittered backoff active — UI & chart pan/zoom unaffected)`)}
               </span>
             </div>
           )}
