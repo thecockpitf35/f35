@@ -1,0 +1,1257 @@
+# -*- coding: utf-8 -*-
+"""
+Neural Regime Optimizer (NRO) for Adaptive Geometric Martingale.
+Pure-Python MLP trained via SGD + MAE.
+
+Tier-1 + Tier-2 precision hardening (preserves all features / subsystems):
+  • Feature schema lock + finite-value guard (fail closed → zero adjustment)
+  • T-only live authority (m_adj forced to 0 — never cut martingale depth)
+  • Softer error-boosted learning rate (cap 1.25x)
+  • Immutable decision snapshots for audit / replay
+  • Named feature contract + optional calendar-feature dampening
+  • Training diagnostics JSONL export + promotion-gate helpers
+  • Nested threshold probability heads P(>=2/3/5/10) (Tier-3)
+  • Soft Panel-2 eligibility helper (no stake upsize)
+  • Tier-4: temperature calibration, shadow log, head persistence, target tighten
+  • All neurons, Markov, GARCH, class multi-window features retained
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import logging
+import os
+import sys
+import json
+import hashlib
+import time
+from collections import deque
+from typing import Optional, List, Dict, Tuple, Any, Union
+
+from garch import GARCH11
+from threshold_heads import NestedThresholdHeads
+from model_prediction import ModelPrediction, soft_panel2_eligibility
+
+logger = logging.getLogger("neural_optimizer")
+
+# ─── Schema / precision policy ───────────────────────────────────────────────
+SCHEMA_VERSION = "aviator-nro-v4-tier4"
+# Expected feature width once class multi-window block is active (~284).
+# First successful build locks the live schema_dim; mismatches fail closed.
+DEFAULT_EXPECTED_DIM = 284
+MAX_LR_ERROR_BOOST = 1.25          # was up to 3.0 — precision: dampen update explosions
+T_ONLY_AUTHORITY = True            # m_adj always 0 at inference
+ALLOW_NETWORK_REINIT_ON_DIM_CHANGE = False  # do not silently rebuild MLP mid-session
+DAMPEN_CALENDAR_FEATURES = True   # Neutralize wall-clock / dawn-night influence until OOS-proven
+DIAGNOSTICS_PATH = "logs/nro_training_diagnostics.jsonl"
+SNAPSHOT_PATH = "logs/nro_decision_snapshots.jsonl"
+
+# Fixed prefix feature names (indices 0..28). Class multi-window block follows.
+PREFIX_FEATURE_NAMES = [
+    "curr_streak", "curr_hot_streak", "overload", "eti", "chi_p", "chi_stat", "quad_idx",
+    "emp_avg_0", "exp_gap_0", "live_gap_0", "emp_avg_1", "exp_gap_1", "live_gap_1",
+    "player_count_ma", "total_win_ma", "recent_crash_ma",
+    "z_1_5", "z_2_0", "z_3_0", "net_activation_sum",
+    "dawn_night_factor", "player_count_ratio", "entropy_divergence", "composite_weight",
+    "markov_q1", "markov_q2", "markov_q3", "markov_q4", "garch_vol",
+]
+# Indices neutralized when dampen_calendar_features=True (values kept in vector, set to neutral)
+CALENDAR_FEATURE_INDICES = {
+    20: 0.2,   # dawn_night_factor → neutral daytime baseline
+    23: 1.0,   # composite_weight → no calendar multiplier
+}
+
+
+class MLPNetwork:
+    """
+    Lightweight pure-Python MLP regressor.
+    Tanh hidden activations, linear output, SGD + MAE loss.
+    """
+    def __init__(self, input_dim, hidden_dims=None, learning_rate=0.01):
+        if hidden_dims is None:
+            hidden_dims = [32, 16]
+        self.input_dim = input_dim
+        self.hidden_dims = list(hidden_dims)
+        self.lr = learning_rate
+
+        self.layer_sizes = [input_dim] + self.hidden_dims + [1]
+        self.weights = []
+        self.biases = []
+
+        for i in range(len(self.layer_sizes) - 1):
+            n_in = self.layer_sizes[i]
+            n_out = self.layer_sizes[i + 1]
+            limit = math.sqrt(6.0 / (n_in + n_out))
+            layer_w = [[random.uniform(-limit, limit) for _ in range(n_in)] for _ in range(n_out)]
+            layer_b = [0.0 for _ in range(n_out)]
+            self.weights.append(layer_w)
+            self.biases.append(layer_b)
+
+    def _tanh(self, x):
+        x = max(-20.0, min(20.0, x))
+        return math.tanh(x)
+
+    def _tanh_deriv(self, out_val):
+        return 1.0 - out_val ** 2
+
+    def forward(self, x_in):
+        activations = [x_in]
+        net_inputs = []
+        curr_act = x_in
+        for i in range(len(self.weights)):
+            w = self.weights[i]
+            b = self.biases[i]
+            n_out = len(w)
+            next_act = []
+            next_net = []
+            for j in range(n_out):
+                net = sum(curr_act[k] * w[j][k] for k in range(len(curr_act))) + b[j]
+                next_net.append(net)
+                if i < len(self.weights) - 1:
+                    next_act.append(self._tanh(net))
+                else:
+                    next_act.append(net)
+            net_inputs.append(next_net)
+            curr_act = next_act
+            activations.append(curr_act)
+        return activations, net_inputs
+
+    def predict(self, x_in):
+        activations, _ = self.forward(x_in)
+        return activations[-1][0]
+
+    def backward(self, activations, net_inputs, target):
+        y_pred = activations[-1][0]
+        error = y_pred - target
+        if error > 0:
+            grad_out = 1.0
+        elif error < 0:
+            grad_out = -1.0
+        else:
+            grad_out = 0.0
+
+        deltas = [[grad_out]]
+        for i in range(len(self.weights) - 2, -1, -1):
+            w_next = self.weights[i + 1]
+            act_curr = activations[i + 1]
+            n_curr = len(w_next[0])
+            n_next = len(w_next)
+            layer_deltas = []
+            for j in range(n_curr):
+                back_grad = sum(deltas[0][k] * w_next[k][j] for k in range(n_next))
+                act_deriv = self._tanh_deriv(act_curr[j])
+                layer_deltas.append(back_grad * act_deriv)
+            deltas.insert(0, layer_deltas)
+
+        for i in range(len(self.weights)):
+            act_prev = activations[i]
+            w = self.weights[i]
+            b = self.biases[i]
+            d = deltas[i]
+            for j in range(len(w)):
+                for k in range(len(w[j])):
+                    grad_w = d[j] * act_prev[k]
+                    w[j][k] -= self.lr * grad_w
+                b[j] -= self.lr * d[j]
+
+    def weights_finite(self) -> bool:
+        try:
+            for w in self.weights:
+                for row in w:
+                    for v in row:
+                        if not math.isfinite(v):
+                            return False
+            for b in self.biases:
+                for v in b:
+                    if not math.isfinite(v):
+                        return False
+            return True
+        except Exception:
+            return False
+
+
+class ThresholdNeuron:
+    def __init__(self, threshold, window_size=32, house_edge=0.03):
+        self.threshold = threshold
+        self.window_size = window_size
+        self.p_base = (1.0 - house_edge) / threshold
+        self.history = deque(maxlen=window_size)
+        self.current_streak = 0
+
+    def record_outcome(self, multiplier):
+        is_hit = (multiplier >= self.threshold)
+        self.history.append(is_hit)
+        if is_hit:
+            self.current_streak = 0
+        else:
+            self.current_streak += 1
+
+    def get_clt_zscore(self):
+        n = len(self.history)
+        if n < 5:
+            return 0.0
+        actual_hits = sum(self.history)
+        expected_hits = n * self.p_base
+        variance = n * self.p_base * (1.0 - self.p_base)
+        if variance <= 0:
+            return 0.0
+        return (actual_hits - expected_hits) / math.sqrt(variance)
+
+    def get_entropy_divergence(self):
+        n = len(self.history)
+        if n < 10:
+            return 0.0
+        p_emp = sum(self.history) / n
+        if p_emp <= 0 or p_emp >= 1:
+            emp_entropy = 0.0
+        else:
+            emp_entropy = -p_emp * math.log2(p_emp) - (1.0 - p_emp) * math.log2(1.0 - p_emp)
+        p_theo = self.p_base
+        theo_entropy = -p_theo * math.log2(p_theo) - (1.0 - p_theo) * math.log2(1.0 - p_theo)
+        return emp_entropy - theo_entropy
+
+
+class MarkovRegimeClassifier:
+    def __init__(self, window_size=120):
+        self.window_size = window_size
+        self.history = deque(maxlen=window_size)
+        self.states = ['Q1_NORMAL_COLD', 'Q2_CONFIRMED_COLD_SHIFT', 'Q3_NORMAL_HOT', 'Q4_CONFIRMED_HOT_SHIFT']
+        self.state_to_idx = {s: i for i, s in enumerate(self.states)}
+
+    def record_state(self, state_name):
+        if state_name in self.state_to_idx:
+            self.history.append(state_name)
+
+    def get_transition_matrix(self):
+        counts = [[0.1 for _ in range(4)] for _ in range(4)]
+        for i in range(len(self.history) - 1):
+            s_curr = self.history[i]
+            s_next = self.history[i + 1]
+            counts[self.state_to_idx[s_curr]][self.state_to_idx[s_next]] += 1.0
+        matrix = [[0.0 for _ in range(4)] for _ in range(4)]
+        for i in range(4):
+            row_sum = sum(counts[i])
+            for j in range(4):
+                matrix[i][j] = counts[i][j] / row_sum if row_sum > 0 else 0.25
+        return matrix
+
+    def get_transition_probs_from_state(self, state_name):
+        matrix = self.get_transition_matrix()
+        if state_name not in self.state_to_idx:
+            return [0.25, 0.25, 0.25, 0.25]
+        return matrix[self.state_to_idx[state_name]]
+
+
+class RealTimeNeuralOptimizer:
+    """
+    Feature extraction, online MAE training, and soft T-adjustment advice.
+    Tier-1: T-only authority, schema lock, finite guards, audit snapshots.
+    """
+
+    def __init__(self, base_T=6, learning_rate=0.005):
+        self.base_T = base_T
+        self.base_lr = learning_rate
+
+        self.net = None
+        self.feature_means = None
+        self.feature_stds = None
+        self.n_samples_seen = 0
+
+        # Schema lock
+        self.schema_version = SCHEMA_VERSION
+        self.schema_dim = None  # locked after first successful build
+        self.schema_hash = None
+        self.expected_dim = DEFAULT_EXPECTED_DIM
+        self.t_only_authority = T_ONLY_AUTHORITY
+        self.max_lr_error_boost = MAX_LR_ERROR_BOOST
+        self.dampen_calendar_features = DAMPEN_CALENDAR_FEATURES
+        self.diagnostics_path = DIAGNOSTICS_PATH
+        self.snapshot_path = SNAPSHOT_PATH
+        self.prefix_feature_names = list(PREFIX_FEATURE_NAMES)
+        self._promo_baseline_mae = None
+        self.threshold_heads = None  # lazy init at first feature dim
+        self._last_feature_for_heads = None
+        self.tier3_soft_gate_enabled = True
+        self.tier3_min_p_ge_2x = 0.42
+        self.tier3_train_heads = True
+        self.last_threshold_prediction = None
+        self.tier4_shadow_enabled = True
+        self.tier4_heads_path = "logs/nro_threshold_heads.json"
+        self.tier4_shadow_path = "logs/nro_shadow_decisions.jsonl"
+        self.tier4_min_head_samples = 50
+        self._shadow_log = deque(maxlen=500)
+        self._calib_buffer = deque(maxlen=400)  # (norm_features, crash)
+
+        self.garch = GARCH11()
+        self._markov_classifier = MarkovRegimeClassifier(window_size=120)
+
+        self.neurons = {
+            1.5: ThresholdNeuron(1.5),
+            2.0: ThresholdNeuron(2.0),
+            3.0: ThresholdNeuron(3.0),
+            5.0: ThresholdNeuron(5.0),
+            10.0: ThresholdNeuron(10.0),
+        }
+
+        self.last_player_count = 500.0
+        self.last_total_win = 1000.0
+        self.last_crash_val = 1.95
+
+        self.player_count_history = deque(maxlen=20)
+        self.total_win_history = deque(maxlen=20)
+        self.crash_history = deque(maxlen=50)
+
+        self.training_buffer = deque(maxlen=1000)
+        self.unsettled_rounds = {}
+
+        self.mae_history = deque(maxlen=500)
+        self.disparity_history = deque(maxlen=500)
+
+        self.t_min = -2
+        self.t_max = 2
+        self.m_min = -1
+        self.m_max = 1
+
+        self.hot_regime_pre_hits = deque(maxlen=30)
+        self.hot_regime_post_hits = deque(maxlen=30)
+
+        # Audit
+        self.last_decision_snapshot: Dict[str, Any] = {}
+        self.decision_log: deque = deque(maxlen=200)
+        self._train_diagnostics: deque = deque(maxlen=200)
+        self._inference_cache = {}
+
+        self.load_range_from_config()
+        try:
+            self.load_threshold_heads()
+        except Exception:
+            pass
+
+    @property
+    def markov_classifier(self):
+        if getattr(self, "_markov_classifier", None) is None:
+            self._markov_classifier = MarkovRegimeClassifier(window_size=120)
+        return self._markov_classifier
+
+    @markov_classifier.setter
+    def markov_classifier(self, value):
+        self._markov_classifier = value
+
+    def _ensure_network_initialized(self, input_dim):
+        if self.net is not None and getattr(self.net, "input_dim", 0) == input_dim:
+            return True
+        if self.net is not None and not ALLOW_NETWORK_REINIT_ON_DIM_CHANGE:
+            logger.warning(
+                f"🧠 [NRO] Feature dim mismatch locked={getattr(self.net, 'input_dim', None)} "
+                f"got={input_dim} — refusing silent re-init (Tier-1 schema lock)"
+            )
+            return False
+        self.net = MLPNetwork(input_dim=input_dim, hidden_dims=[32, 16], learning_rate=self.base_lr)
+        self.feature_means = [0.0] * input_dim
+        self.feature_stds = [1.0] * input_dim
+        self.n_samples_seen = 0
+        self.schema_dim = int(input_dim)
+        logger.info(
+            f"🧠 [NRO] Initialized MLP input_dim={input_dim} schema={self.schema_version}"
+        )
+        return True
+
+    def _lock_schema(self, features: List[float]) -> None:
+        dim = len(features)
+        if self.schema_dim is None:
+            self.schema_dim = dim
+            # Stable hash of length + coarse fingerprint of first build
+            payload = f"{self.schema_version}|dim={dim}"
+            self.schema_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+            logger.info(f"🧠 [NRO] Schema locked dim={dim} hash={self.schema_hash}")
+
+    def validate_features(self, features: List[float]) -> Tuple[bool, str]:
+        if features is None:
+            return False, "features_none"
+        if not isinstance(features, (list, tuple)):
+            return False, "features_type"
+        n = len(features)
+        if self.schema_dim is not None and n != self.schema_dim:
+            return False, f"dim_mismatch locked={self.schema_dim} got={n}"
+        if n < 16:
+            return False, f"dim_too_small={n}"
+        for i, v in enumerate(features):
+            try:
+                fv = float(v)
+            except Exception:
+                return False, f"non_numeric_idx={i}"
+            if not math.isfinite(fv):
+                return False, f"non_finite_idx={i}"
+        return True, "ok"
+
+    def load_range_from_config(self):
+        try:
+            strat = {}
+            path = "config_enhanced.yaml"
+            if os.path.exists(path):
+                try:
+                    import yaml
+                    with open(path, "r", encoding="utf-8") as f:
+                        config = yaml.safe_load(f) or {}
+                        strat = config.get("strategy", {}) or {}
+                        nro_cfg = config.get("nro", {}) or {}
+                except ImportError:
+                    nro_cfg = {}
+                    with open(path, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line and not line.startswith("#") and ":" in line:
+                                k, v = line.split(":", 1)
+                                strat[k.strip()] = v.strip()
+                else:
+                    nro_cfg = config.get("nro", {}) or {}
+            else:
+                nro_cfg = {}
+
+            def _clean_int(val, default_val):
+                if val is None:
+                    return default_val
+                if isinstance(val, int):
+                    return val
+                s = str(val).split("#")[0].strip()
+                try:
+                    return int(s)
+                except Exception:
+                    return default_val
+
+            def _clean_float(val, default_val):
+                if val is None:
+                    return default_val
+                if isinstance(val, (int, float)):
+                    return float(val)
+                s = str(val).split("#")[0].strip()
+                try:
+                    return float(s)
+                except Exception:
+                    return default_val
+
+            self.t_min = _clean_int(strat.get("nro_t_min"), -2)
+            self.t_max = _clean_int(strat.get("nro_t_max"), 2)
+            self.m_min = _clean_int(strat.get("nro_m_min"), -1)
+            self.m_max = _clean_int(strat.get("nro_m_max"), 1)
+            # Tier-1 overrides from nro: block
+            if isinstance(nro_cfg, dict):
+                self.t_only_authority = bool(nro_cfg.get("t_only_authority", True))
+                self.max_lr_error_boost = float(nro_cfg.get("max_lr_error_boost", MAX_LR_ERROR_BOOST))
+                self.dampen_calendar_features = bool(nro_cfg.get("dampen_calendar_features", True))
+                self.diagnostics_path = str(nro_cfg.get("diagnostics_path", DIAGNOSTICS_PATH))
+                self.snapshot_path = str(nro_cfg.get("snapshot_path", SNAPSHOT_PATH))
+                self.tier3_soft_gate_enabled = bool(nro_cfg.get("tier3_soft_gate_enabled", True))
+                self.tier3_min_p_ge_2x = float(nro_cfg.get("tier3_min_p_ge_2x", 0.42))
+                self.tier3_train_heads = bool(nro_cfg.get("tier3_train_heads", True))
+                self.tier4_shadow_enabled = bool(nro_cfg.get("tier4_shadow_enabled", True))
+                self.tier4_heads_path = str(nro_cfg.get("tier4_heads_path", "logs/nro_threshold_heads.json"))
+                self.tier4_shadow_path = str(nro_cfg.get("tier4_shadow_path", "logs/nro_shadow_decisions.jsonl"))
+                self.tier4_min_head_samples = int(nro_cfg.get("tier4_min_head_samples", 50))
+            logger.info(
+                f"🧠 [NRO] Ranges T=[{self.t_min},{self.t_max}] M=[{self.m_min},{self.m_max}] "
+                f"t_only={self.t_only_authority} lr_boost_cap={self.max_lr_error_boost} "
+                f"dampen_calendar={self.dampen_calendar_features}"
+            )
+        except Exception as e:
+            logger.warning(f"⚠️ Could not load optimizer ranges: {e}. Using defaults.")
+
+    def set_range(self, t_min: int, t_max: int, m_min: int, m_max: int):
+        self.t_min = t_min
+        self.t_max = t_max
+        self.m_min = m_min
+        self.m_max = m_max
+        logger.info(
+            f"🧠 [NRO] Bounds updated T=[{self.t_min},{self.t_max}] M=[{self.m_min},{self.m_max}]"
+        )
+
+    def update_moving_averages(self, player_count, total_win, crash_val):
+        if player_count is not None and player_count != "":
+            try:
+                val = float(player_count)
+                self.player_count_history.append(val)
+                self.last_player_count = val
+            except ValueError:
+                pass
+        if total_win is not None and total_win != "":
+            try:
+                val = float(total_win)
+                self.total_win_history.append(val)
+                self.last_total_win = val
+            except ValueError:
+                pass
+        if crash_val is not None:
+            val = float(crash_val)
+            if len(self.crash_history) >= 1 and self.last_crash_val > 0:
+                log_ret = math.log(max(1.0, val) / max(1.0, self.last_crash_val))
+                self.garch.update(log_ret)
+            self.crash_history.append(val)
+            self.last_crash_val = val
+            for neuron in self.neurons.values():
+                neuron.record_outcome(val)
+            # Tier-3: train nested probability heads on settled crash
+            if getattr(self, "tier3_train_heads", True) and self._last_feature_for_heads:
+                try:
+                    self._train_threshold_heads(self._last_feature_for_heads, val)
+                except Exception as e:
+                    logger.debug(f"threshold heads train note: {e}")
+
+    def get_moving_averages(self):
+        pc_ma = sum(self.player_count_history) / len(self.player_count_history) if self.player_count_history else 500.0
+        win_ma = sum(self.total_win_history) / len(self.total_win_history) if self.total_win_history else 1000.0
+        crash_ma = sum(self.crash_history) / len(self.crash_history) if self.crash_history else 1.95
+        return pc_ma, win_ma, crash_ma
+
+    def build_features(self, engine):
+        """Build full multi-block feature vector (all original signals retained)."""
+        ol = engine.overload_score() if hasattr(engine, "overload_score") else 0.0
+        curr_streak = getattr(engine, "current_streak", 0)
+        curr_hot_streak = getattr(engine, "current_hot_streak", 0)
+
+        comp = getattr(engine, "last_composite", None) or {}
+        chi_result = comp.get("chisq") or {}
+        chi_p = chi_result.get("p_value", 1.0)
+        chi_stat = chi_result.get("chi2", 0.0)
+
+        eti_result = comp.get("eti") or {}
+        eti_val = eti_result.get("eti", 0.0)
+
+        quad_map = {
+            "Q1_NORMAL_COLD": 0.0,
+            "Q2_CONFIRMED_COLD_SHIFT": 1.0,
+            "Q3_NORMAL_HOT": 2.0,
+            "Q4_CONFIRMED_HOT_SHIFT": 3.0,
+        }
+        quad_idx = quad_map.get(comp.get("quadrant", ""), 0.0)
+
+        class_stats = []
+        for k in range(3):
+            gaps = list(getattr(engine, "class_gaps", {}).get(k, [])) if hasattr(engine, "class_gaps") else []
+            exp = engine.expected_gap(k) if hasattr(engine, "expected_gap") else 2.0
+            emp_avg = sum(gaps) / len(gaps) if gaps else exp
+            live = engine.live_cold_gap(k) if hasattr(engine, "live_cold_gap") else 0.0
+            class_stats.extend([emp_avg, exp, live])
+
+        pc_ma, win_ma, crash_ma = self.get_moving_averages()
+
+        features = [
+            float(curr_streak),
+            float(curr_hot_streak),
+            float(ol),
+            float(eti_val),
+            float(chi_p),
+            float(chi_stat),
+            float(quad_idx),
+            float(class_stats[0]),
+            float(class_stats[1]),
+            float(class_stats[2]),
+            float(class_stats[3]),
+            float(class_stats[4]),
+            float(class_stats[5]),
+            float(pc_ma),
+            float(win_ma),
+            float(crash_ma),
+        ]
+
+        z_1_5 = self.neurons[1.5].get_clt_zscore()
+        z_2_0 = self.neurons[2.0].get_clt_zscore()
+        z_3_0 = self.neurons[3.0].get_clt_zscore()
+
+        activations = []
+        for thresh, neuron in self.neurons.items():
+            expected_gap = 1.0 / max(1e-9, neuron.p_base)
+            act = neuron.current_streak / expected_gap
+            activations.append((thresh, act))
+
+        net_activation_sum = 0.0
+        for i, (thresh, act) in enumerate(activations):
+            w = 1.0 / thresh
+            if i > 0:
+                prev_act = activations[i - 1][1]
+                coupling_factor = min(2.0, 1.0 + prev_act)
+                w *= coupling_factor
+            net_activation_sum += act * w
+
+        import datetime
+        now = datetime.datetime.now()
+        hour = now.hour
+        is_dawn = 3 <= hour <= 7
+        is_night = (22 <= hour) or (hour <= 2)
+        dawn_night_factor = 1.0 if is_dawn else (0.8 if is_night else 0.2)
+        player_count_ratio = self.last_player_count / pc_ma if pc_ma > 0 else 1.0
+        total_entropy_divergence = sum(n.get_entropy_divergence() for n in self.neurons.values())
+
+        composite_weight = 1.0
+        if is_dawn:
+            composite_weight *= 1.25
+        if player_count_ratio > 1.15:
+            composite_weight *= 0.8
+        if self.last_crash_val >= 2.0 and is_dawn:
+            composite_weight *= 1.15
+
+        features.extend([
+            float(z_1_5),
+            float(z_2_0),
+            float(z_3_0),
+            float(net_activation_sum),
+            float(dawn_night_factor),
+            float(player_count_ratio),
+            float(total_entropy_divergence),
+            float(composite_weight),
+        ])
+
+        curr_quad_name = comp.get("quadrant", "Q1_NORMAL_COLD") if comp else "Q1_NORMAL_COLD"
+        try:
+            m_probs = self.markov_classifier.get_transition_probs_from_state(curr_quad_name)
+        except Exception:
+            m_probs = [0.25, 0.25, 0.25, 0.25]
+        features.extend([float(x) for x in m_probs])
+        features.append(float(self.garch.forecast()))
+
+        recent_crashes = list(getattr(engine, "recent_crashes", []))
+        if hasattr(engine, "compute_class_stats") and recent_crashes:
+            class_stats_map = engine.compute_class_stats(recent_crashes, windows=[20, 50, 100])
+        else:
+            class_stats_map = {}
+
+        if not hasattr(self, "_class_stats_prev"):
+            self._class_stats_prev = {}
+
+        all_classes = list("ZABCDEFGHIJKLMNOP")
+        for cls in all_classes:
+            for w in [20, 50, 100]:
+                c_info = class_stats_map.get(cls, {}).get(w, {})
+                freq_ratio = float(c_info.get("freq_ratio", 0.0) or 0.0)
+                c_mean = float(c_info.get("mean", 0.0) or 0.0)
+                c_std = float(c_info.get("std", 0.0) or 0.0)
+                prev_key = (cls, w)
+                prev_info = self._class_stats_prev.get(prev_key, {})
+                prev_mean = float(prev_info.get("mean", c_mean) or c_mean)
+                inc = 1.0 if c_mean > prev_mean else 0.0
+                dec = 1.0 if c_mean < prev_mean else 0.0
+                self._class_stats_prev[prev_key] = {"mean": c_mean, "freq_ratio": freq_ratio}
+                features.extend([freq_ratio, c_mean, c_std, inc, dec])
+
+        # Sanitize before lock / init
+        clean = []
+        for v in features:
+            try:
+                fv = float(v)
+                if not math.isfinite(fv):
+                    fv = 0.0
+            except Exception:
+                fv = 0.0
+            clean.append(fv)
+
+        # Tier-2: neutralize calendar / wall-clock influence (vector length unchanged)
+        if getattr(self, "dampen_calendar_features", True):
+            for idx, neutral in CALENDAR_FEATURE_INDICES.items():
+                if idx < len(clean):
+                    clean[idx] = float(neutral)
+
+        self._lock_schema(clean)
+        ok_init = self._ensure_network_initialized(len(clean))
+        if not ok_init and self.net is None:
+            # First-time failure fallback
+            self._ensure_network_initialized(len(clean))
+        return clean
+
+    def _update_running_stats(self, x):
+        if not self._ensure_network_initialized(len(x)):
+            return
+        self.n_samples_seen += 1
+        n = self.n_samples_seen
+        for i in range(len(x)):
+            val = x[i]
+            old_mean = self.feature_means[i]
+            self.feature_means[i] += (val - old_mean) / n
+            if n > 1:
+                diff = val - old_mean
+                diff2 = val - self.feature_means[i]
+                variance = (
+                    (self.feature_stds[i] ** 2) * (n - 2) / (n - 1) + (diff * diff2) / (n - 1)
+                    if n > 2
+                    else 1.0
+                )
+                self.feature_stds[i] = math.sqrt(max(0.01, variance))
+
+    def normalize(self, x):
+        if not self._ensure_network_initialized(len(x)):
+            return [0.0] * len(x)
+        norm_x = []
+        for i in range(len(x)):
+            mean = self.feature_means[i]
+            std = self.feature_stds[i]
+            norm_x.append((x[i] - mean) / std if std > 0.0 else 0.0)
+        return norm_x
+
+    def record_state(self, round_no, engine):
+        comp = getattr(engine, "last_composite", None)
+        if comp and "quadrant" in comp:
+            try:
+                self.markov_classifier.record_state(comp["quadrant"])
+            except Exception:
+                pass
+        features = self.build_features(engine)
+        ok, reason = self.validate_features(features)
+        if not ok:
+            logger.debug(f"🧠 [NRO] record_state skip train buffer: {reason}")
+            return
+        self.unsettled_rounds[round_no] = features
+        self._last_feature_for_heads = list(features)
+        self._ensure_threshold_heads(len(features))
+        self._update_running_stats(features)
+
+    def process_outcome(self, round_no, actual_streak, median_gap):
+        features = self.unsettled_rounds.pop(round_no, None)
+        if not features:
+            return
+
+        ok, reason = self.validate_features(features)
+        if not ok or self.net is None:
+            logger.debug(f"🧠 [NRO] process_outcome skipped: {reason}")
+            return
+        if not self._ensure_network_initialized(len(features)):
+            return
+
+        target_disparity = actual_streak - median_gap
+        target_disparity = max(-4.0, min(4.0, target_disparity))
+
+        norm_features = self.normalize(features)
+        self.training_buffer.append((norm_features, target_disparity))
+
+        activations, net_inputs = self.net.forward(norm_features)
+        y_pred = activations[-1][0]
+
+        abs_err = abs(y_pred - target_disparity)
+        self.mae_history.append(abs_err)
+        self.disparity_history.append({
+            "round_no": round_no,
+            "predicted": y_pred,
+            "actual": target_disparity,
+        })
+
+        # Tier-1: soft LR boost (cap 1.25 default)
+        base_lr = getattr(self, "base_lr", 0.008)
+        error_boost = min(float(self.max_lr_error_boost), 1.0 + abs_err)
+        self.net.lr = base_lr * error_boost
+
+        self.net.backward(activations, net_inputs, target_disparity)
+
+        if len(self.training_buffer) >= 10:
+            rehearsal_batch = random.sample(
+                list(self.training_buffer), min(5, len(self.training_buffer))
+            )
+            for rb_norm, rb_target in rehearsal_batch:
+                rb_act, rb_net_in = self.net.forward(rb_norm)
+                self.net.backward(rb_act, rb_net_in, rb_target)
+
+        finite = self.net.weights_finite() if self.net else False
+        diag = {
+            "ts": time.time(),
+            "round_no": round_no,
+            "abs_err": abs_err,
+            "target": target_disparity,
+            "y_pred": y_pred,
+            "lr": self.net.lr,
+            "finite_weights": finite,
+            "buffer": len(self.training_buffer),
+            "schema_hash": self.schema_hash,
+            "schema_dim": self.schema_dim,
+            "schema_version": self.schema_version,
+        }
+        self._train_diagnostics.append(diag)
+        self._append_jsonl(getattr(self, "diagnostics_path", DIAGNOSTICS_PATH), diag)
+        if not finite:
+            logger.warning("🧠 [NRO] Non-finite weights detected after update — consider warm restart")
+
+    def _zero_adjustment(self, reason: str, predicted_disparity: float = 0.0):
+        snap = {
+            "timestamp": time.time(),
+            "schema_version": self.schema_version,
+            "schema_hash": self.schema_hash,
+            "schema_dim": self.schema_dim,
+            "predicted_disparity": float(predicted_disparity),
+            "adjusted_disparity": 0.0,
+            "t_adj": 0,
+            "m_adj": 0,
+            "sensitivity": 1.0,
+            "composite_weight": 1.0,
+            "reason": reason,
+            "t_only": self.t_only_authority,
+            "authorized": False,
+        }
+        self.last_decision_snapshot = snap
+        self.decision_log.append(snap)
+        return (0, 0, float(predicted_disparity))
+
+    def get_optimal_adjustment(self, engine):
+        """
+        Infer regime disparity → discrete T adjustment.
+        Tier-1: m_adj always 0 (never reduce martingale depth via NRO).
+        Invalid features / schema → fail closed (0, 0, 0).
+        """
+        round_id = getattr(engine, "total_rounds", None)
+        if round_id is not None:
+            if not hasattr(self, "_inference_cache"):
+                self._inference_cache = {}
+            garch_vol = round(self.garch.forecast(), 4)
+            cache_key = (
+                round_id,
+                getattr(engine, "current_streak", 0),
+                getattr(engine, "current_T", 0),
+                garch_vol,
+            )
+            if cache_key in self._inference_cache:
+                return self._inference_cache[cache_key]
+
+        try:
+            features = self.build_features(engine)
+        except Exception as e:
+            logger.debug(f"🧠 [NRO] build_features error: {e}")
+            return self._zero_adjustment("build_features_error")
+
+        ok, reason = self.validate_features(features)
+        if not ok:
+            logger.info(f"🧠 [NRO] Inference blocked ({reason})")
+            return self._zero_adjustment(f"invalid_features:{reason}")
+
+        if self.net is None or not self._ensure_network_initialized(len(features)):
+            return self._zero_adjustment("network_not_ready")
+
+        if not self.net.weights_finite():
+            return self._zero_adjustment("non_finite_weights")
+
+        norm_features = self.normalize(features)
+        try:
+            predicted_disparity = float(self.net.predict(norm_features))
+            if not math.isfinite(predicted_disparity):
+                return self._zero_adjustment("non_finite_prediction")
+        except Exception as e:
+            return self._zero_adjustment(f"predict_error:{e}")
+
+        # composite_weight is feature index 23 in the fixed prefix (16 + 7 = 23 → 0-based index 23)
+        composite_weight = float(features[23]) if len(features) > 23 else 1.0
+        if not math.isfinite(composite_weight) or composite_weight <= 0:
+            composite_weight = 1.0
+
+        comp = getattr(engine, "last_composite", None) or {}
+        action = comp.get("action", "STANDARD")
+        sensitivity = 1.0
+        if action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE", "DEFEND"):
+            sensitivity = 1.5
+
+        adjusted_disparity = predicted_disparity * sensitivity * composite_weight
+
+        t_adj = 0
+        if adjusted_disparity > 1.2:
+            t_adj = 2
+        elif adjusted_disparity > 0.4:
+            t_adj = 1
+        elif adjusted_disparity < -1.2:
+            t_adj = -2
+        elif adjusted_disparity < -0.4:
+            t_adj = -1
+
+        t_adj = max(self.t_min, min(self.t_max, t_adj))
+
+        # Tier-1 capital doctrine: NRO must not cut M (ladder integrity)
+        if self.t_only_authority:
+            m_adj = 0
+        else:
+            m_adj = 0
+            if t_adj > 0:
+                m_adj = -1
+            elif t_adj < 0:
+                m_adj = 1
+            m_adj = max(self.m_min, min(self.m_max, m_adj))
+            # Still never allow negative m_adj if precision policy says so
+            if m_adj < 0:
+                m_adj = 0
+
+        # Optional nested probs for audit (does not drive t_adj)
+        thr_audit = None
+        try:
+            tp = self.predict_threshold_probabilities(engine)
+            if tp is not None and tp.is_usable():
+                thr_audit = {
+                    "p_ge_2x": tp.p_ge_2x,
+                    "p_ge_3x": tp.p_ge_3x,
+                    "p_ge_5x": tp.p_ge_5x,
+                    "p_ge_10x": tp.p_ge_10x,
+                }
+        except Exception:
+            thr_audit = None
+
+        snap = {
+            "timestamp": time.time(),
+            "schema_version": self.schema_version,
+            "schema_hash": self.schema_hash,
+            "schema_dim": self.schema_dim,
+            "predicted_disparity": round(predicted_disparity, 6),
+            "adjusted_disparity": round(adjusted_disparity, 6),
+            "t_adj": int(t_adj),
+            "m_adj": int(m_adj),
+            "sensitivity": sensitivity,
+            "composite_weight": composite_weight,
+            "action_regime": str(action),
+            "reason": "ok",
+            "t_only": self.t_only_authority,
+            "authorized": True,
+            "threshold_probs": thr_audit,
+        }
+        self.last_decision_snapshot = snap
+        self.decision_log.append(snap)
+        self._append_jsonl(getattr(self, "snapshot_path", SNAPSHOT_PATH), snap)
+
+        if not getattr(engine, "_is_warming_up", False) and not getattr(engine, "_is_backtesting", False):
+            logger.info(
+                f"🧠 [NRO] Disparity={predicted_disparity:+.3f} adj={adjusted_disparity:+.3f} "
+                f"→ T={t_adj:+d} M={m_adj:+d} (t_only={self.t_only_authority}) "
+                f"schema={self.schema_hash}"
+            )
+
+        result = (int(t_adj), int(m_adj), float(predicted_disparity))
+        if round_id is not None:
+            self._inference_cache[cache_key] = result
+            if len(self._inference_cache) > 200:
+                for k in sorted(self._inference_cache.keys())[:-50]:
+                    self._inference_cache.pop(k, None)
+        return result
+
+    def _ensure_threshold_heads(self, dim: int) -> None:
+        if self.threshold_heads is None:
+            self.threshold_heads = NestedThresholdHeads(dim=dim, lr=0.01)
+        else:
+            self.threshold_heads.ensure_dim(dim)
+
+    def _train_threshold_heads(self, features: List[float], crash: float) -> None:
+        ok, _ = self.validate_features(features)
+        if not ok:
+            return
+        self._ensure_threshold_heads(len(features))
+        norm = self.normalize(features)
+        self.threshold_heads.update(norm, crash)
+        self._calib_buffer.append((list(norm), float(crash)))
+        # Periodic temperature refit + persistence
+        if self.threshold_heads.seen > 0 and self.threshold_heads.seen % 100 == 0:
+            try:
+                if len(self._calib_buffer) >= 40:
+                    self.threshold_heads.fit_temperature(list(self._calib_buffer))
+                    logger.info(
+                        f"🧠 [NRO Tier-4] Temperature refit @seen={self.threshold_heads.seen} "
+                        f"T={self.threshold_heads.temperature}"
+                    )
+            except Exception as e:
+                logger.debug(f"temp fit note: {e}")
+            try:
+                self.save_threshold_heads()
+            except Exception as e:
+                logger.debug(f"heads save note: {e}")
+
+    def predict_threshold_probabilities(self, engine=None) -> Optional[ModelPrediction]:
+        """
+        Nested P(>=2/3/5/10). Uses last features or builds from engine.
+        Does not affect T/M disparity path.
+        """
+        features = None
+        if engine is not None:
+            try:
+                features = self.build_features(engine)
+            except Exception:
+                features = self._last_feature_for_heads
+        else:
+            features = self._last_feature_for_heads
+        if not features:
+            return None
+        ok, _ = self.validate_features(features)
+        if not ok:
+            return None
+        self._ensure_threshold_heads(len(features))
+        norm = self.normalize(features)
+        p2, p3, p5, p10 = self.threshold_heads.predict_nested(norm)
+        # Simple uncertainty: distance from 0.5 averaged
+        unc = (
+            abs(p2 - 0.5) + abs(p3 - 0.5) + abs(p5 - 0.5) + abs(p10 - 0.5)
+        ) / 4.0
+        cal = bool(getattr(self.threshold_heads, "calibrated", False))
+        pred = ModelPrediction(
+            p_ge_2x=p2,
+            p_ge_3x=p3,
+            p_ge_5x=p5,
+            p_ge_10x=p10,
+            model_version=self.schema_version,
+            schema_hash=str(self.schema_hash or ""),
+            calibrated=cal,
+            uncertainty=round(1.0 - unc, 4),
+            source="threshold_heads_online" + ("_temp" if cal else ""),
+        )
+        self.last_threshold_prediction = pred
+        return pred
+
+    def panel2_soft_eligibility(self, engine=None, higher_target: float = 2.0) -> Dict[str, Any]:
+        """Soft gate for Panel 2 — never changes stake size."""
+        # Health: insufficient samples → fail-open
+        heads = self.threshold_heads
+        if heads is None or int(getattr(heads, "seen", 0) or 0) < int(getattr(self, "tier4_min_head_samples", 50)):
+            return {
+                "eligible": True,
+                "reason": "tier4_heads_warmup_fail_open",
+                "prediction": None,
+                "heads_seen": int(getattr(heads, "seen", 0) or 0) if heads else 0,
+            }
+        pred = self.predict_threshold_probabilities(engine)
+        result = soft_panel2_eligibility(
+            pred,
+            enabled=bool(getattr(self, "tier3_soft_gate_enabled", True)),
+            min_p_ge_2x=float(getattr(self, "tier3_min_p_ge_2x", 0.42)),
+            higher_target=higher_target,
+        )
+        if getattr(self, "tier4_shadow_enabled", True):
+            self.log_shadow_decision(engine, result, higher_target=higher_target)
+        return result
+
+    def log_shadow_decision(self, engine, gate_result: Dict[str, Any], higher_target: float = 2.0) -> None:
+        """Parallel audit trail — does not change live bets."""
+        try:
+            rec = {
+                "ts": time.time(),
+                "round": getattr(engine, "total_rounds", None) if engine else None,
+                "higher_target": higher_target,
+                "eligible": gate_result.get("eligible"),
+                "reason": gate_result.get("reason"),
+                "prediction": gate_result.get("prediction"),
+                "schema_hash": self.schema_hash,
+                "heads_seen": int(getattr(self.threshold_heads, "seen", 0) or 0) if self.threshold_heads else 0,
+                "calibrated": bool(getattr(self.threshold_heads, "calibrated", False)) if self.threshold_heads else False,
+            }
+            self._shadow_log.append(rec)
+            self._append_jsonl(getattr(self, "tier4_shadow_path", "logs/nro_shadow_decisions.jsonl"), rec)
+        except Exception as e:
+            logger.debug(f"shadow log note: {e}")
+
+    def advise_secondary_target_cap(
+        self, engine=None, regime_cap: float = 2.0, min_target: float = 1.5
+    ) -> Dict[str, Any]:
+        """
+        Tier-4: tighten secondary target ceiling using probs — never raises above regime_cap.
+        """
+        cap = float(regime_cap)
+        min_t = float(min_target)
+        pred = self.predict_threshold_probabilities(engine)
+        reason = "regime_cap"
+        if pred is None or not pred.is_usable():
+            return {"target_cap": max(min_t, cap), "reason": "no_pred", "prediction": None}
+        p2, p3, p5, p10 = pred.p_ge_2x, pred.p_ge_3x, pred.p_ge_5x, pred.p_ge_10x
+        # Only tighten
+        if p10 is not None and p10 < 0.10:
+            cap = min(cap, 5.0)  # still allow up to 5 if regime said higher, but not 10
+            reason = "low_p10"
+        if p5 is not None and p5 < 0.18:
+            cap = min(cap, 3.0)
+            reason = "low_p5"
+        if p3 is not None and p3 < 0.28:
+            cap = min(cap, 2.5)
+            reason = "low_p3"
+        if p2 is not None and p2 < 0.45:
+            cap = min(cap, 2.0)
+            reason = "low_p2"
+        cap = max(min_t, min(float(regime_cap), cap))
+        return {
+            "target_cap": cap,
+            "reason": reason,
+            "prediction": pred.to_dict(),
+        }
+
+    def save_threshold_heads(self, path: Optional[str] = None) -> bool:
+        path = path or getattr(self, "tier4_heads_path", "logs/nro_threshold_heads.json")
+        if not self.threshold_heads:
+            return False
+        try:
+            directory = os.path.dirname(path) or "."
+            if directory and not os.path.exists(directory):
+                os.makedirs(directory, exist_ok=True)
+            payload = {
+                "schema_version": self.schema_version,
+                "schema_hash": self.schema_hash,
+                "saved_at": time.time(),
+                "heads": self.threshold_heads.to_state(),
+            }
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            return True
+        except Exception as e:
+            logger.debug(f"save_threshold_heads: {e}")
+            return False
+
+    def load_threshold_heads(self, path: Optional[str] = None) -> bool:
+        path = path or getattr(self, "tier4_heads_path", "logs/nro_threshold_heads.json")
+        if not path or not os.path.exists(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            state = payload.get("heads") or {}
+            dim = int(state.get("dim") or self.schema_dim or 284)
+            self._ensure_threshold_heads(dim)
+            self.threshold_heads.load_state(state)
+            logger.info(
+                f"🧠 [NRO Tier-4] Loaded threshold heads seen={self.threshold_heads.seen} "
+                f"calibrated={self.threshold_heads.calibrated}"
+            )
+            return True
+        except Exception as e:
+            logger.debug(f"load_threshold_heads: {e}")
+            return False
+
+    def get_last_snapshot(self) -> Dict[str, Any]:
+        return dict(self.last_decision_snapshot or {})
+
+    def get_training_diagnostics(self, n: int = 20) -> List[Dict[str, Any]]:
+        return list(self._train_diagnostics)[-n:]
+
+    def _append_jsonl(self, path: str, record: Dict[str, Any]) -> None:
+        """Best-effort durable append for diagnostics / snapshots."""
+        if not path:
+            return
+        try:
+            directory = os.path.dirname(path) or "."
+            if directory and not os.path.exists(directory):
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, default=str) + "\n")
+        except Exception as e:
+            logger.debug(f"NRO jsonl append note ({path}): {e}")
+
+    def get_feature_contract(self) -> Dict[str, Any]:
+        """Named schema contract for training / live parity checks."""
+        return {
+            "schema_version": self.schema_version,
+            "schema_hash": self.schema_hash,
+            "schema_dim": self.schema_dim,
+            "prefix_feature_names": list(self.prefix_feature_names),
+            "calendar_indices_dampened": list(CALENDAR_FEATURE_INDICES.keys())
+            if getattr(self, "dampen_calendar_features", True)
+            else [],
+            "dampen_calendar_features": bool(getattr(self, "dampen_calendar_features", True)),
+            "t_only_authority": bool(self.t_only_authority),
+        }
+
+    def rolling_mae(self, n: int = 50) -> Optional[float]:
+        if not self.mae_history:
+            return None
+        window = list(self.mae_history)[-n:]
+        return sum(window) / len(window)
+
+    def evaluate_promotion_gate(
+        self,
+        candidate_mae: float,
+        baseline_mae: Optional[float] = None,
+        min_improvement: float = 0.02,
+        min_samples: int = 100,
+    ) -> Dict[str, Any]:
+        """
+        Offline promotion helper — does NOT auto-swap live weights.
+        Promote only if candidate MAE beats baseline by min_improvement and sample count OK.
+        """
+        base = baseline_mae if baseline_mae is not None else self._promo_baseline_mae
+        live_mae = self.rolling_mae(min_samples) if len(self.mae_history) >= min_samples else None
+        samples = len(self.mae_history)
+        decision = "HOLD"
+        reason = "insufficient_evidence"
+        if base is None:
+            reason = "no_baseline"
+        elif samples < min_samples:
+            reason = f"samples={samples}<{min_samples}"
+        elif candidate_mae is None or not math.isfinite(candidate_mae):
+            reason = "invalid_candidate_mae"
+        elif candidate_mae <= base * (1.0 - min_improvement):
+            decision = "PROMOTE_CANDIDATE"
+            reason = f"candidate_mae={candidate_mae:.4f} beats baseline={base:.4f} by >={min_improvement:.0%}"
+        else:
+            decision = "REJECT_CANDIDATE"
+            reason = f"candidate_mae={candidate_mae:.4f} not better than baseline={base:.4f}"
+        return {
+            "decision": decision,
+            "reason": reason,
+            "baseline_mae": base,
+            "candidate_mae": candidate_mae,
+            "live_rolling_mae": live_mae,
+            "samples": samples,
+            "schema_hash": self.schema_hash,
+            "auto_applied": False,
+        }
+
+    def set_promotion_baseline(self, mae: float) -> None:
+        self._promo_baseline_mae = float(mae)
+
+    def track_hot_regime_metrics(self, engine, crash_val, ended_cold_streak=None, ended_hot_streak=None):
+        comp = getattr(engine, "last_composite", None) or {}
+        action = comp.get("action", "STANDARD")
+        is_hot_regime = action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE")
+        if is_hot_regime:
+            is_suppressed = getattr(engine, "_is_warming_up", False) or getattr(engine, "_is_backtesting", False)
+            if ended_cold_streak is not None and ended_cold_streak > 0:
+                self.hot_regime_pre_hits.append(ended_cold_streak)
+                if not is_suppressed:
+                    logger.info(f"📊 [Hot Variance Metrics] Tracked pre-hit sequence length: {ended_cold_streak}")
+            if ended_hot_streak is not None and ended_hot_streak > 0:
+                self.hot_regime_post_hits.append(ended_hot_streak)
+                if not is_suppressed:
+                    logger.info(f"📊 [Hot Variance Metrics] Tracked post-hit sequence length: {ended_hot_streak}")
+
+    def advise_on_t_target_limits(self, engine):
+        if getattr(engine, "adjuster_locked", False):
+            return {
+                "suggested_t_override": None,
+                "t_min_limit": engine.base_T,
+                "t_max_limit": engine.base_T,
+                "reason": "Adjuster is LOCKED by user command.",
+            }
+
+        comp = getattr(engine, "last_composite", None) or {}
+        action = comp.get("action", "STANDARD")
+        is_hot_regime = action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE")
+        if not is_hot_regime:
+            return None
+        if not self.hot_regime_pre_hits:
+            return None
+
+        recent_streaks = list(getattr(engine, "streak_history", []))[-40:]
+        long_streaks_count = sum(1 for s in recent_streaks if s >= 7)
+        if long_streaks_count >= 1:
+            if not getattr(engine, "_is_warming_up", False) and not getattr(engine, "_is_backtesting", False):
+                logger.info(
+                    f"🛡️ [Hot Variance Optimizer] Class 7+ cold streaks detected "
+                    f"({long_streaks_count} streaks >= 7). Suppressing T reduction advice."
+                )
+            return {
+                "suggested_t_override": max(engine.base_T + 1, 5),
+                "t_min_limit": max(engine.base_T, 4),
+                "t_max_limit": max(engine.base_T + 3, 7),
+                "reason": (
+                    f"Class 7+ cold streaks active ({long_streaks_count} streaks >= 7). "
+                    f"Defensive T limits maintained."
+                ),
+            }
+
+        ma_pre_hit = sum(self.hot_regime_pre_hits) / len(self.hot_regime_pre_hits)
+        advice = {}
+        if ma_pre_hit < 4.5:
+            suggested_t = max(3, min(engine.base_T, int(math.ceil(ma_pre_hit))))
+            advice["suggested_t_override"] = suggested_t
+            advice["t_min_limit"] = suggested_t
+            advice["t_max_limit"] = max(suggested_t + 1, 5)
+            advice["reason"] = (
+                f"Shrinking pre-hit sequences detected (avg: {ma_pre_hit:.2f}). "
+                f"Suggested T set to {suggested_t} with Class 7+ risk verification."
+            )
+        else:
+            advice["suggested_t_override"] = None
+            advice["t_min_limit"] = max(3, engine.base_T)
+            advice["t_max_limit"] = max(5, engine.base_T + 2)
+            advice["reason"] = (
+                f"Pre-hit sequences are normal (avg: {ma_pre_hit:.2f}). Maintaining standard limits."
+            )
+        return advice

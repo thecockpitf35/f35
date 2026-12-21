@@ -1,0 +1,27 @@
+# TheCockpit_f35 Python Dependencies
+# Install inside an activated virtual environment:
+#   pip install -r requirements.txt
+#   playwright install chromium
+
+# Core Configuration & Telemetry Server
+PyYAML>=6.0.1
+Flask>=3.0.0
+
+# Live Dash / Plotly Analytics Terminals
+dash>=2.14.0
+plotly>=5.18.0
+pandas>=2.1.0
+numpy>=1.26.0
+
+# Browser Scraper & Stealth Automation
+playwright>=1.41.0
+playwright-stealth>=1.0.6
+
+# Statistical Research, PDF & Excel Reporting
+scipy>=1.11.0
+matplotlib>=3.8.0
+reportlab>=4.0.0
+openpyxl>=3.1.0
+
+# Windows/System TLS Trust Store for Telegram HTTPS Requests
+truststore>=0.9.0

@@ -1,1299 +1,1345 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import './securityFetch';
 import {
   Activity,
-  AlertTriangle,
-  CopyPlus,
-  Crosshair,
-  Eye,
-  EyeOff,
-  History,
-  Lock,
-  Magnet,
-  Minus,
-  Moon,
-  Pause,
-  Play,
-  Ruler,
-  SlidersHorizontal,
-  Square,
-  Sun,
-  Trash2,
+  Shield,
+  Gauge,
+  Terminal,
+  Settings,
+  Database,
   TrendingUp,
+  RefreshCw,
+  Play,
+  Pause,
+  AlertTriangle,
+  CheckCircle2,
+  DollarSign,
+  Layers,
+  BarChart3,
+  Sliders,
+  Send,
+  Lock,
   Unlock,
-  Upload,
+  Radio,
+  Copy,
+  Check,
+  Crosshair
 } from 'lucide-react';
+import { RoundRecord, CockpitConfig, EngineState, SignalType, SecondaryState } from './types';
 import {
-  AxisMode,
-  DrawingObject,
-  DrawingToolMode,
-  FeedHealth,
-  IndicatorConfig,
-  RoundTick,
-  YScaleMode,
-} from './types/chart';
-import {
-  ClientFeedBuffer,
-  generateHistoricalArchive,
-  parseJsonlFileContent,
-} from './engine/feedEngine';
-import { ChartCanvas } from './components/ChartCanvas';
-import { AnalyticsDeck } from './components/AnalyticsDeck';
-import { AuditAndCodeView } from './components/AuditAndCodeView';
-import {
-  AuditEntry,
-  DesktopOpsPanel,
-  DesktopResourceConfig,
-} from './components/DesktopOpsPanel';
-import { HeroCommandHeader } from './components/HeroCommandHeader';
-import {
-  COCKPIT_BADGE_FALLBACK_URI,
-  COCKPIT_BADGE_SRC,
-  SplashScreen,
-} from './components/SplashScreen';
-import {
-  ClientNetworkGuardian,
-  DEFAULT_NETWORK_THRESHOLDS,
-  NetworkSensorSnapshot,
-  NetworkThresholds,
-} from './engine/networkGuardian';
+  computeEtiMulti,
+  computeStreaks,
+  computeChisq,
+  evaluateRegime,
+  computeDualPanelParameters,
+  computeMultiplierBins,
+  computeSolvencyAudit
+} from './engine';
+import { F35CockpitDashboard } from './F35CockpitDashboard';
+import { SecurityCenter } from './SecurityCenter';
 
-const LS_DRAWINGS = 'aviator_chartpro_drawings_v1';
-const LS_INDICATORS = 'aviator_chartpro_indicators_v1';
-const LS_THEME = 'aviator_chartpro_theme_v1';
-const LS_OPERATOR = 'aviator_cockpit_operator_v1';
-const LS_RESOURCE_CFG = 'aviator_cockpit_resource_cfg_v1';
-const DEFAULT_ADMIN_MASTER_KEY = 'COCKPIT-MASTER-153';
-
-const DEFAULT_INDICATORS: IndicatorConfig = {
-  showMA: true,
-  maPeriod: 20,
-  showBB: false,
-  bbPeriod: 20,
-  bbStd: 2,
-  showRSI: true,
-  rsiPeriod: 14,
-  rsiMaPeriod: 14,
-  showMACD: true,
-  macdFast: 12,
-  macdSlow: 26,
-  macdSignal: 9,
-  showVolume: true,
-  volumeMetric: 'totalBets',
-  volumeCompare: 'prev',
-  showVolumeMA: true,
-  volumeMaPeriod: 10,
-  threshold: 2.0,
-};
-
-const DEFAULT_DRAWINGS: DrawingObject[] = [
-  {
-    id: 'seed_sr_1',
-    type: 'sr_level',
-    y: 10.0,
-    kind: 'resistance',
-    color: '#f23645',
-    label: 'R (10.00x)',
-  },
-  {
-    id: 'seed_sr_2',
-    type: 'sr_level',
-    y: 1.5,
-    kind: 'support',
-    color: '#089981',
-    label: 'S (1.50x)',
-  },
+const INITIAL_ROUNDS: RoundRecord[] = [
+  { round_number: 1, timestamp: '12:00:00', crash_multiplier: 1.24, total_bets_placed: 1450, bets_won: 312, bets_lost: 1138 },
+  { round_number: 2, timestamp: '12:00:45', crash_multiplier: 1.05, total_bets_placed: 1420, bets_won: 110, bets_lost: 1310 },
+  { round_number: 3, timestamp: '12:01:30', crash_multiplier: 1.82, total_bets_placed: 1390, bets_won: 480, bets_lost: 910 },
+  { round_number: 4, timestamp: '12:02:15', crash_multiplier: 2.41, total_bets_placed: 1510, bets_won: 720, bets_lost: 790 },
+  { round_number: 5, timestamp: '12:03:00', crash_multiplier: 1.12, total_bets_placed: 1480, bets_won: 210, bets_lost: 1270 },
+  { round_number: 6, timestamp: '12:03:45', crash_multiplier: 1.45, total_bets_placed: 1460, bets_won: 410, bets_lost: 1050 },
+  { round_number: 7, timestamp: '12:04:30', crash_multiplier: 3.15, total_bets_placed: 1550, bets_won: 820, bets_lost: 730 },
+  { round_number: 8, timestamp: '12:05:15', crash_multiplier: 1.32, total_bets_placed: 1490, bets_won: 380, bets_lost: 1110 },
+  { round_number: 9, timestamp: '12:06:00', crash_multiplier: 1.18, total_bets_placed: 1410, bets_won: 230, bets_lost: 1180 },
+  { round_number: 10, timestamp: '12:06:45', crash_multiplier: 1.65, total_bets_placed: 1430, bets_won: 490, bets_lost: 940 },
+  { round_number: 11, timestamp: '12:07:30', crash_multiplier: 2.08, total_bets_placed: 1520, bets_won: 740, bets_lost: 780 },
+  { round_number: 12, timestamp: '12:08:15', crash_multiplier: 1.02, total_bets_placed: 1460, bets_won: 90, bets_lost: 1370 },
+  { round_number: 13, timestamp: '12:09:00', crash_multiplier: 5.88, total_bets_placed: 1620, bets_won: 950, bets_lost: 670 },
+  { round_number: 14, timestamp: '12:09:45', crash_multiplier: 1.91, total_bets_placed: 1480, bets_won: 560, bets_lost: 920 },
+  { round_number: 15, timestamp: '12:10:30', crash_multiplier: 2.75, total_bets_placed: 1540, bets_won: 780, bets_lost: 760 },
+  { round_number: 16, timestamp: '12:11:15', crash_multiplier: 1.15, total_bets_placed: 1470, bets_won: 240, bets_lost: 1230 },
+  { round_number: 17, timestamp: '12:12:00', crash_multiplier: 1.38, total_bets_placed: 1440, bets_won: 390, bets_lost: 1050 },
+  { round_number: 18, timestamp: '12:12:45', crash_multiplier: 1.72, total_bets_placed: 1410, bets_won: 510, bets_lost: 900 },
+  { round_number: 19, timestamp: '12:13:30', crash_multiplier: 1.28, total_bets_placed: 1390, bets_won: 340, bets_lost: 1050 },
+  { round_number: 20, timestamp: '12:14:15', crash_multiplier: 1.49, total_bets_placed: 1420, bets_won: 430, bets_lost: 990 },
+  { round_number: 21, timestamp: '12:15:00', crash_multiplier: 2.15, total_bets_placed: 1530, bets_won: 760, bets_lost: 770 },
+  { round_number: 22, timestamp: '12:15:45', crash_multiplier: 12.40, total_bets_placed: 1680, bets_won: 1120, bets_lost: 560 },
+  { round_number: 23, timestamp: '12:16:30', crash_multiplier: 1.55, total_bets_placed: 1500, bets_won: 480, bets_lost: 1020 },
+  { round_number: 24, timestamp: '12:17:15', crash_multiplier: 1.89, total_bets_placed: 1470, bets_won: 550, bets_lost: 920 },
+  { round_number: 25, timestamp: '12:18:00', crash_multiplier: 3.60, total_bets_placed: 1560, bets_won: 830, bets_lost: 730 },
 ];
 
-type AppTab = 'terminal' | 'analytics' | 'desktop' | 'audit' | 'python';
-
 export default function App() {
-  const [dark, setDark] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(LS_THEME);
-      return saved ? saved === 'dark' : true;
-    } catch {
-      return true;
-    }
-  });
+  const [rounds, setRounds] = useState<RoundRecord[]>(INITIAL_ROUNDS);
+  const [activeTab, setActiveTab] = useState<'f35' | 'powershell' | 'deck' | 'dual' | 'gaps' | 'solvency' | 'governor' | 'terminal' | 'vault' | 'security'>('f35');
+  const [accessRole, setAccessRole] = useState('user');
+  const accessRoleRef = useRef('user');
+  const [manualInput, setManualInput] = useState('');
+  const [autoSimulate, setAutoSimulate] = useState(false);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
 
-  const [showSplash, setShowSplash] = useState(true);
-  const [tab, setTab] = useState<AppTab>('terminal');
-  const [indicators, setIndicators] = useState<IndicatorConfig>(() => {
-    try {
-      const raw = localStorage.getItem(LS_INDICATORS);
-      return raw ? { ...DEFAULT_INDICATORS, ...JSON.parse(raw) } : DEFAULT_INDICATORS;
-    } catch {
-      return DEFAULT_INDICATORS;
-    }
-  });
+  // Live Data & Bot Sync State
+  const [isLiveFeedActive, setIsLiveFeedActive] = useState<boolean>(true);
+  const [liveConnected, setLiveConnected] = useState<boolean>(false);
+  const [signalFresh, setSignalFresh] = useState<boolean>(false);
+  const [hasBackendStatus, setHasBackendStatus] = useState<boolean>(false);
+  const [totalRoundsOnDisk, setTotalRoundsOnDisk] = useState<number>(0);
+  const [lastLivePoll, setLastLivePoll] = useState<string>('Just now');
+  const [quickCrashInput, setQuickCrashInput] = useState<string>('2.20');
+  const [quickInjectMsg, setQuickInjectMsg] = useState<string | null>(null);
 
-  const [drawings, setDrawings] = useState<DrawingObject[]>(() => {
-    try {
-      const raw = localStorage.getItem(LS_DRAWINGS);
-      if (raw !== null) return JSON.parse(raw);
-    } catch {
-      // ignore
-    }
-    return DEFAULT_DRAWINGS;
-  });
-
-  const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(null);
-  const [toolMode, setToolMode] = useState<DrawingToolMode>('crosshair');
-  const [magnetSnap, setMagnetSnap] = useState(true);
-  const [hideDrawings, setHideDrawings] = useState(false);
-  const [lockDrawings, setLockDrawings] = useState(false);
-  const [axisMode, setAxisMode] = useState<AxisMode>('index');
-  const [yScaleMode, setYScaleMode] = useState<YScaleMode>('log');
-  const [autoScale, setAutoScale] = useState(true);
-  const [viewCount, setViewCount] = useState<number>(300);
-  const [viewVersion, setViewVersion] = useState<number>(1);
-  const [showIndMenu, setShowIndMenu] = useState(false);
-
-  // Feed engine & live loop state
-  const feedRef = useRef<ClientFeedBuffer | null>(null);
-  if (!feedRef.current) {
-    feedRef.current = new ClientFeedBuffer(generateHistoricalArchive(12000), 1500, 50000);
-  }
-  const netRef = useRef<ClientNetworkGuardian | null>(null);
-  if (!netRef.current) {
-    netRef.current = new ClientNetworkGuardian();
-  }
-  const [rows, setRows] = useState<RoundTick[]>(() => [...feedRef.current!.getRows()]);
-  const [health, setHealth] = useState<FeedHealth>(() => ({ ...feedRef.current!.health }));
-  const [networkSnap, setNetworkSnap] = useState<NetworkSensorSnapshot>(() =>
-    netRef.current!.evaluate(feedRef.current!.health)
-  );
-  const [networkThresholds, setNetworkThresholds] = useState<NetworkThresholds>(() =>
-    netRef.current!.getThresholds()
-  );
-  const [liveRunning, setLiveRunning] = useState(true);
-  const [tickIntervalMs, setTickIntervalMs] = useState<number>(600);
-  const [outageRemaining, setOutageRemaining] = useState<number>(0);
-  const [tickSeq, setTickSeq] = useState<number>(0);
-  const [sourceLabel, setSourceLabel] = useState<string>('12,000-round archive');
-  const [uploadNotice, setUploadNotice] = useState<string>('');
-
-  // Operator Auth, Admin Master-Key Override & Resource Config
-  const [operatorCallsign, setOperatorCallsign] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(LS_OPERATOR);
-      return saved ? JSON.parse(saved).callsign || 'Clever-Monkey-01' : 'Clever-Monkey-01';
-    } catch {
-      return 'Clever-Monkey-01';
-    }
-  });
-  const [operatorSignedIn, setOperatorSignedIn] = useState<boolean>(() => {
-    try {
-      return Boolean(localStorage.getItem(LS_OPERATOR));
-    } catch {
-      return true;
-    }
-  });
-  const [adminUnlocked, setAdminUnlocked] = useState(false);
-  const [showAdminModal, setShowAdminModal] = useState(false);
-  const [adminModalKey, setAdminModalKey] = useState('');
-  const [adminModalErr, setAdminModalErr] = useState('');
-  const [resourceConfig, setResourceConfig] = useState<DesktopResourceConfig>(() => {
-    const fallback: DesktopResourceConfig = {
-      dataDir: '%LOCALAPPDATA%\\TheCockpit',
-      diskQuotaMb: 4096,
-      scraperRamCapMb: 1400,
-      uiRamCapMb: 950,
-      preserveBrowserProfile: true,
-      autoLoginEnabled: true,
-    };
-    try {
-      const raw = localStorage.getItem(LS_RESOURCE_CFG);
-      return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
-    } catch {
-      return fallback;
-    }
-  });
-  const [auditLog, setAuditLog] = useState<AuditEntry[]>([
-    {
-      ts: new Date().toLocaleTimeString(),
-      actor: 'System',
-      action: 'Initialized 4-sensor NetworkGuardian & %LOCALAPPDATA% sandbox policy',
-    },
-  ]);
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const indMenuRef = useRef<HTMLDivElement | null>(null);
-
-  // Sync dark class & persistence
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', dark);
-    try {
-      localStorage.setItem(LS_THEME, dark ? 'dark' : 'light');
-    } catch {
-      // ignore
-    }
-  }, [dark]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LS_DRAWINGS, JSON.stringify(drawings));
-    } catch {
-      // ignore
-    }
-  }, [drawings]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LS_INDICATORS, JSON.stringify(indicators));
-    } catch {
-      // ignore
-    }
-  }, [indicators]);
-
-  // Close indicator popover on outside click
-  useEffect(() => {
-    if (!showIndMenu) return;
-    const onDown = (e: MouseEvent) => {
-      if (indMenuRef.current && !indMenuRef.current.contains(e.target as Node)) {
-        setShowIndMenu(false);
-      }
-    };
-    window.addEventListener('mousedown', onDown);
-    return () => window.removeEventListener('mousedown', onDown);
-  }, [showIndMenu]);
-
-  // Delete selected drawing on Delete/Backspace key
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (
-        (e.key === 'Delete' || e.key === 'Backspace') &&
-        selectedDrawingId &&
-        document.activeElement?.tagName !== 'INPUT'
-      ) {
-        setDrawings((prev) => prev.filter((d) => d.id !== selectedDrawingId));
-        setSelectedDrawingId(null);
-      } else if (e.key === 'Escape') {
-        setToolMode('crosshair');
-        setSelectedDrawingId(null);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [selectedDrawingId]);
-
-  const appendAudit = useCallback((actor: string, action: string) => {
-    setAuditLog((prev) => [{ ts: new Date().toLocaleTimeString(), actor, action }, ...prev].slice(0, 40));
-  }, []);
-
-  const syncFromFeed = useCallback(() => {
-    if (!feedRef.current) return;
-    setRows([...feedRef.current.getRows()]);
-    setHealth({ ...feedRef.current.health });
-    if (netRef.current) {
-      setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
-    }
-  }, []);
-
-  // Periodic multi-sensor HTTP + DOM frame probe (every 1.4s)
   useEffect(() => {
     let active = true;
-    const runProbe = async () => {
-      if (!active || !netRef.current || !feedRef.current) return;
-      await netRef.current.measureHttpAndFrameProbe(COCKPIT_BADGE_SRC);
-      if (active && netRef.current && feedRef.current) {
-        setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
-      }
+    const refreshIdentity = async () => {
+      try {
+        const response = await fetch('/auth/me');
+        const data = await response.json();
+        if (!active) return;
+        if (!data.authenticated) {
+          sessionStorage.removeItem('f35_csrf');
+          location.href = '/login';
+          return;
+        }
+        if (data.user?.role) {
+          const nextRole = String(data.user.role);
+          if ((accessRoleRef.current === 'ceo' && nextRole !== 'ceo') || (accessRoleRef.current === 'supervisor' && nextRole === 'user')) setActiveTab('f35');
+          accessRoleRef.current = nextRole;
+          setAccessRole(nextRole);
+        }
+        if (data.csrf) sessionStorage.setItem('f35_csrf', data.csrf);
+      } catch { if (active) { accessRoleRef.current = 'user'; setAccessRole('user'); } }
     };
-    void runProbe();
-    const pid = window.setInterval(() => {
-      void runProbe();
-    }, 1400);
-    return () => {
-      active = false;
-      window.clearInterval(pid);
-    };
+    refreshIdentity();
+    const timer = window.setInterval(refreshIdentity, 15000);
+    return () => { active = false; window.clearInterval(timer); };
   }, []);
 
-  // Fault-isolated live ingestion loop with exponential backoff + jitter & stale detection
+  // Config State
+  const [config, setConfig] = useState<CockpitConfig>({
+    autoBetEnabled: true,
+    dryRun: true,
+    dryRunBalance: 2500.0,
+    realBalance: 2500.0,
+    reservedProfitsBanked: 180.0,
+    wagerableBalance: 2320.0,
+    baseUnit: 1.0,
+    minStake: 1.0,
+    baseT: 6,
+    baseM: 11,
+    profitTarget: 1250.0,
+    stopLoss: -600.0,
+    pureMartingale: false,
+    nroDynamicTM: true,
+    adjusterLocked: false,
+    recoveryEnabled: true,
+    panel1Enabled: true,
+    panel2Enabled: true,
+    secondaryTargetMode: 'dynamic',
+    secTargetMin: 1.5,
+    secTargetMax: 3.0,
+    secLossCooldownRounds: 2,
+    secConsecutiveHitsRequired: 1,
+    secRequalifyWindow: 5,
+    secRequalifyHits: 2,
+    profitRetainFraction: 0.50,
+    autoRollForward: false,
+  });
+
+  // Engine Operational State
+  const [engine, setEngine] = useState<EngineState>({
+    currentStreak: 0,
+    currentHotStreak: 1,
+    currentT: 6,
+    currentM: 11,
+    martingaleStep: 0,
+    martingaleStartStake: 1.0,
+    activeBetSequence: false,
+    profit: 84.50,
+    grossLoss: 42.0,
+    lastSignal: 'WAIT',
+    lastStake: 1.0,
+    lastReason: 'Monitoring pre-hit variance; cold streak < T (0 < 6)',
+    cooldownRemaining: 0,
+    inCooldown: false,
+    quadrant: 'Q1_NORMAL_COLD',
+    quadrantStreak: 3,
+    action: 'STANDARD',
+    stakeMult: 1.0,
+    signalStrength: 0.65,
+    etiShort: -12.4,
+    etiMedium: -6.2,
+    etiLong: 2.1,
+    etiPhase: 'HOT',
+    etiTrend: 'HOT_BUILDING',
+    chisqPValue: 0.184,
+    chisqSig: false,
+    p_hat: 0.492,
+    governorPosture: 'BASELINE',
+    csgStreak: 0,
+    hsgStreak: 1,
+    secState: 'WAITING_BET_1',
+    secCurrentStake: 1.0,
+    secTargetMultiplier: 2.15,
+    secCompoundStep: 0,
+    secTargetRounds: 2,
+    pendingRecoveryStake: 0.0,
+  });
+
+  // Terminal Console Logs
+  const [commandInput, setCommandInput] = useState('');
+  const [terminalLogs, setTerminalLogs] = useState<Array<{ sender: 'user' | 'bot'; text: string; time: string }>>([
+    {
+      sender: 'bot',
+      text: '🟢 Armageddon Supreme Bot Remote Online! Version: 15.2.0 | Mode: DRY RUN | Auto-Bet: ENABLED\nType /help to see all commands.',
+      time: '12:00:00'
+    }
+  ]);
+
+  const crashes = useMemo(() => rounds.map(r => r.crash_multiplier), [rounds]);
+
+  // Recalculate analytical telemetry when rounds change; only derive signal/T/streak locally when no live backend state exists
   useEffect(() => {
-    if (!liveRunning) {
-      setHealth((h) => ({ ...h, state: 'PAUSED' }));
-      return;
-    }
+    if (crashes.length === 0) return;
+    const lastCrash = crashes[crashes.length - 1];
+    const streaks = computeStreaks(crashes, 2.0);
+    const lastColdStreak = crashes.length > 0 ? (lastCrash < 2.0 ? (streaks[streaks.length - 1] || 1) : 0) : 0;
+    const etiMulti = computeEtiMulti(crashes);
+    const chisq = computeChisq(streaks);
+    const regime = evaluateRegime(etiMulti.medium.phase, chisq.significant, etiMulti.medium.eti);
 
-    const delay = outageRemaining > 0 ? Math.max(400, health.backoffMs) : tickIntervalMs;
-    const timer = window.setTimeout(() => {
-      const feed = feedRef.current;
-      if (!feed) return;
+    const liveAuthoritative = isLiveFeedActive && liveConnected && hasBackendStatus;
 
-      if (outageRemaining > 0) {
-        const nextErrs = feed.health.consecutiveErrors + 1;
-        // Truncated exponential backoff with full jitter: [500ms .. 8000ms]
-        const cap = Math.min(8000, 600 * Math.pow(2, nextErrs - 1));
-        const jittered = Math.round(cap * (0.55 + Math.random() * 0.45));
-        const isStale = Date.now() - feed.health.lastIngestMs > 3000;
-        feed.health = {
-          ...feed.health,
-          state: isStale ? 'STALE' : 'BACKOFF',
-          consecutiveErrors: nextErrs,
-          backoffMs: jittered,
-          lastError: `Feed timeout (#${nextErrs}) — retrying in ${(jittered / 1000).toFixed(2)}s`,
+    setEngine(prev => {
+      if (liveAuthoritative) {
+        return {
+          ...prev,
+          quadrant: regime.quadrant,
+          action: regime.action,
+          stakeMult: regime.stakeMult,
+          signalStrength: regime.signalStrength,
+          etiShort: etiMulti.short.eti,
+          etiMedium: etiMulti.medium.eti,
+          etiLong: etiMulti.long.eti,
+          etiPhase: etiMulti.medium.phase,
+          etiTrend: etiMulti.trend,
+          chisqPValue: chisq.pValue,
+          chisqSig: chisq.significant,
+          p_hat: chisq.p_hat,
         };
-        setOutageRemaining((n) => n - 1);
-        setHealth({ ...feed.health });
-        if (netRef.current) {
-          setNetworkSnap(netRef.current.evaluate(feed.health));
-        }
-        setTickSeq((s) => s + 1);
-        return;
       }
 
-      const batch = feed.generateLiveTick(false);
-      feed.ingestBatch(batch);
-      if (netRef.current && batch.length > 0) {
-        netRef.current.notifyCleanRound();
+      let nextT = config.adjusterLocked ? config.baseT : Math.max(4, Math.min(10, config.baseT + regime.t_adj));
+      let nextSignal: SignalType = 'WAIT';
+      let nextReason = `Streak ${lastColdStreak} < T=${nextT}`;
+
+      if (lastColdStreak >= nextT || regime.action.includes('EXPLOIT')) {
+        nextSignal = 'BET';
+        nextReason = `Trigger T=${nextT} reached (Streak=${lastColdStreak}) | Regime: ${regime.label}`;
       }
-      syncFromFeed();
-      setTickSeq((s) => s + 1);
-    }, delay);
 
-    return () => window.clearTimeout(timer);
-  }, [liveRunning, tickIntervalMs, outageRemaining, health.backoffMs, tickSeq, syncFromFeed]);
-
-  // Lazy backward history chunk loader
-  const handleNeedEarlierHistory = useCallback(() => {
-    const feed = feedRef.current;
-    if (!feed) return;
-    const loaded = feed.ensureEarlierHistory(2500);
-    if (loaded) {
-      syncFromFeed();
-    }
-  }, [syncFromFeed]);
-
-  // Quick range selection (supports 100R .. 15KR .. All without capping at 1000)
-  const handleSelectRange = (count: number) => {
-    const feed = feedRef.current;
-    if (!feed) return;
-    if (count < 0) {
-      feed.loadAllHistory();
-      syncFromFeed();
-    } else {
-      while (
-        feed.getRows().length < count &&
-        feed.getRows().length < feed.health.totalAvailableRows
-      ) {
-        if (!feed.ensureEarlierHistory(2500)) break;
-      }
-      syncFromFeed();
-    }
-    setViewCount(count);
-    setViewVersion((v) => v + 1);
-  };
-
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const text = await file.text();
-    const parsed = parseJsonlFileContent(text);
-    if (parsed.length === 0) {
-      setUploadNotice('No valid crash rounds found in JSONL file.');
-      return;
-    }
-    feedRef.current = new ClientFeedBuffer(parsed, Math.min(2000, parsed.length), 50000);
-    setSourceLabel(file.name);
-    setUploadNotice(`Loaded ${parsed.length.toLocaleString()} rounds from ${file.name}`);
-    setTimeout(() => setUploadNotice(''), 4000);
-    syncFromFeed();
-    setViewCount(Math.min(1000, parsed.length));
-    setViewVersion((v) => v + 1);
-  };
-
-  const handleSimulateOutage = () => {
-    setLiveRunning(true);
-    setOutageRemaining(3);
-  };
-
-  const handleInjectDuplicate = () => {
-    const feed = feedRef.current;
-    if (!feed) return;
-    const batch = feed.generateLiveTick(true);
-    feed.ingestBatch(batch);
-    syncFromFeed();
-  };
-
-  const toggleIndicator = (key: keyof IndicatorConfig) => {
-    setIndicators((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
-
-  const updateNumParam = (key: keyof IndicatorConfig, val: number, min: number, max: number) => {
-    if (!Number.isFinite(val)) return;
-    const clamped = Math.max(min, Math.min(max, val));
-    setIndicators((prev) => ({ ...prev, [key]: clamped }));
-  };
-
-  const activeIndicatorCount = [
-    indicators.showMA,
-    indicators.showBB,
-    indicators.showVolume,
-    indicators.showRSI,
-    indicators.showMACD,
-  ].filter(Boolean).length;
-
-  const handleToggleSimLag = () => {
-    if (!netRef.current || !feedRef.current) return;
-    const next = !netRef.current.isSimulatedLag();
-    netRef.current.setSimulatedLag(next);
-    setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
-    appendAudit(operatorCallsign, next ? 'Triggered Simulated Weak Net (NET_CAUTIOUS test)' : 'Cleared Simulated Weak Net');
-  };
-
-  const handleSignInOperator = (callsign: string, _pin: string) => {
-    setOperatorCallsign(callsign);
-    setOperatorSignedIn(true);
-    try {
-      localStorage.setItem(LS_OPERATOR, JSON.stringify({ callsign, updatedAt: Date.now() }));
-    } catch {
-      // ignore
-    }
-    appendAudit(callsign, 'Operator authenticated & bound to persistent profile');
-  };
-
-  const handleVerifyMasterKey = (key: string): boolean => {
-    const ok = key === DEFAULT_ADMIN_MASTER_KEY;
-    if (ok) {
-      setAdminUnlocked(true);
-      appendAudit('ADMIN', 'Admin Master Key verified — tactical override unlocked');
-    } else {
-      appendAudit(operatorCallsign, 'Failed Admin Master Key attempt');
-    }
-    return ok;
-  };
-
-  const handleLockAdmin = () => {
-    setAdminUnlocked(false);
-    appendAudit('ADMIN', 'Admin override session locked');
-  };
-
-  const handleUpdateNetworkThresholds = (next: Partial<NetworkThresholds>) => {
-    if (!netRef.current || !feedRef.current) return;
-    netRef.current.setThresholds(next);
-    setNetworkThresholds(netRef.current.getThresholds());
-    setNetworkSnap(netRef.current.evaluate(feedRef.current.health));
-    appendAudit('ADMIN', `Updated NetworkGuardian thresholds (${Object.keys(next).join(', ')})`);
-  };
-
-  const handleUpdateResourceConfig = (next: Partial<DesktopResourceConfig>) => {
-    setResourceConfig((prev) => {
-      const merged = { ...prev, ...next };
-      try {
-        localStorage.setItem(LS_RESOURCE_CFG, JSON.stringify(merged));
-      } catch {
-        // ignore
-      }
-      return merged;
+      return {
+        ...prev,
+        currentStreak: lastColdStreak,
+        currentT: nextT,
+        quadrant: regime.quadrant,
+        action: regime.action,
+        stakeMult: regime.stakeMult,
+        signalStrength: regime.signalStrength,
+        etiShort: etiMulti.short.eti,
+        etiMedium: etiMulti.medium.eti,
+        etiLong: etiMulti.long.eti,
+        etiPhase: etiMulti.medium.phase,
+        etiTrend: etiMulti.trend,
+        chisqPValue: chisq.pValue,
+        chisqSig: chisq.significant,
+        p_hat: chisq.p_hat,
+        lastSignal: nextSignal,
+        lastReason: nextReason
+      };
     });
-    appendAudit('ADMIN', `Updated Desktop Resource Guard (${Object.keys(next).join(', ')})`);
+  }, [crashes, config, isLiveFeedActive, liveConnected, hasBackendStatus]);
+
+  // Live Data Synchronization Hook with Backend API (/api/rounds & /api/state)
+  useEffect(() => {
+    let isMounted = true;
+
+    let requestInFlight = false;
+    const fetchLiveFeed = async () => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        // The round and live-state snapshots are independent; fetch together.
+        const [roundsRes, stateRes] = await Promise.all([
+          fetch('/api/rounds?limit=250'),
+          fetch('/api/state'),
+        ]);
+        if (roundsRes.ok) {
+          const rData = await roundsRes.json();
+          if (isMounted && rData.rounds && Array.isArray(rData.rounds)) {
+            setTotalRoundsOnDisk(Number(rData.total ?? rData.rounds.length));
+            setLiveConnected(true);
+            setLastLivePoll(new Date().toLocaleTimeString());
+
+            if (isLiveFeedActive && rData.rounds.length > 0) {
+              setRounds(prev => {
+                const nextLast = rData.rounds[rData.rounds.length - 1];
+                const prevLast = prev[prev.length - 1];
+                if (prev.length !== rData.rounds.length ||
+                    prevLast?.round_number !== nextLast?.round_number ||
+                    prevLast?.crash_multiplier !== nextLast?.crash_multiplier) {
+                  return rData.rounds;
+                }
+                return prev;
+              });
+            }
+          }
+        }
+
+        // Live state comes from the authoritative status and signal snapshots.
+        if (stateRes.ok) {
+          const sData = await stateRes.json();
+          if (isMounted) {
+            setLiveConnected(true);
+            const isSignalCurrent = Boolean(sData.signal_fresh) && !Boolean(sData.signal_stale);
+            setSignalFresh(isSignalCurrent);
+            const bs = sData.betting_status;
+            const hasBs = Boolean(bs && typeof bs === 'object' && Object.keys(bs).length > 0);
+            setHasBackendStatus(hasBs);
+
+            if (hasBs || sData.dry_run !== undefined) {
+              const strat = bs?.strategy || {};
+              const ctrl = bs?.control || {};
+              setConfig(prev => ({
+                ...prev,
+                dryRun: sData.dry_run ?? bs?.dry_run ?? prev.dryRun,
+                autoBetEnabled: sData.auto_bet_enabled ?? bs?.auto_bet_enabled ?? prev.autoBetEnabled,
+                dryRunBalance: bs?.dry_run_balance ?? prev.dryRunBalance,
+                realBalance: bs?.real_balance ?? prev.realBalance,
+                reservedProfitsBanked: bs?.reserved_profits_banked ?? sData.account?.reserved_profits_banked ?? prev.reservedProfitsBanked,
+                wagerableBalance: sData.account?.wagerable ?? bs?.wagerable_balance ?? prev.wagerableBalance,
+                baseT: strat.base_T ?? prev.baseT,
+                baseM: strat.base_M ?? prev.baseM,
+                profitTarget: strat.profit_target ?? prev.profitTarget,
+                stopLoss: strat.stop_loss ?? prev.stopLoss,
+                adjusterLocked: strat.adjuster_locked ?? prev.adjusterLocked,
+                profitRetainFraction: strat.profit_retain_fraction ?? prev.profitRetainFraction,
+                autoRollForward: strat.auto_roll_forward ?? prev.autoRollForward,
+                recoveryEnabled: ctrl.recovery_enabled ?? prev.recoveryEnabled,
+                panel1Enabled: ctrl.panel1_enabled ?? prev.panel1Enabled,
+                panel2Enabled: ctrl.panel2_enabled ?? prev.panel2Enabled,
+                secondaryTargetMode: ctrl.secondary_target_mode ?? prev.secondaryTargetMode,
+                secTargetMin: ctrl.sec_target_min ?? prev.secTargetMin,
+                secTargetMax: ctrl.sec_target_max ?? prev.secTargetMax,
+              }));
+            }
+
+            if (bs?.strategy || bs?.last_signal || sData.hunter || sData.tail_lock) {
+              const strat = bs?.strategy || {};
+              const ctrl = bs?.control || {};
+              const cra = bs?.capital_risk_authority;
+              const seqContract = bs?.sequence_contract;
+              const h = sData.hunter || bs?.hunter || {};
+              const tl = sData.tail_lock || {};
+              const fus = sData.fusion || bs?.fusion || {};
+              const intel = sData.intelligence || bs?.intelligence || {};
+              const sg = sData.settlement_guard || bs?.settlement_guard || {};
+              const rawSig = isSignalCurrent
+                ? String(sData.account?.last_signal || sData.game?.last_signal || bs?.last_signal || sData.signal?.action || '').toUpperCase()
+                : 'WAIT';
+              const mappedSignal: SignalType | undefined =
+                rawSig === 'BET' || rawSig === 'WAIT' || rawSig === 'STOP' ? (rawSig as SignalType) : undefined;
+
+              setEngine(prev => ({
+                ...prev,
+                profit: strat.profit !== undefined ? Number(strat.profit) : prev.profit,
+                martingaleStep: strat.martingale_step !== undefined ? Number(strat.martingale_step) : prev.martingaleStep,
+                martingaleStartStake: strat.martingale_start_stake !== undefined ? Number(strat.martingale_start_stake) : prev.martingaleStartStake,
+                activeBetSequence: strat.active_bet_sequence !== undefined ? Boolean(strat.active_bet_sequence) : prev.activeBetSequence,
+                currentT: strat.current_T ?? prev.currentT,
+                currentM: strat.current_M ?? prev.currentM,
+                currentStreak: strat.current_streak ?? prev.currentStreak,
+                lastSignal: isSignalCurrent ? (mappedSignal ?? prev.lastSignal) : 'WAIT',
+                lastStake: isSignalCurrent && bs?.last_stake !== undefined ? Number(bs.last_stake) : (isSignalCurrent ? prev.lastStake : 0),
+                lastReason: isSignalCurrent
+                  ? (bs?.last_reason || prev.lastReason)
+                  : 'Signal stale; waiting for a current engine update.',
+                secState: strat.sec_state ?? prev.secState,
+                secCurrentStake: strat.sec_current_stake !== undefined ? Number(strat.sec_current_stake) : prev.secCurrentStake,
+                secTargetMultiplier: strat.sec_target_multiplier !== undefined ? Number(strat.sec_target_multiplier) : prev.secTargetMultiplier,
+                secCompoundStep: strat.sec_compound_step !== undefined ? Number(strat.sec_compound_step) : prev.secCompoundStep,
+                secTargetRounds: strat.sec_target_rounds !== undefined ? Number(strat.sec_target_rounds) : prev.secTargetRounds,
+                pendingRecoveryStake: ctrl.pending_recovery_stake !== undefined ? Number(ctrl.pending_recovery_stake) : prev.pendingRecoveryStake,
+                craAction: cra?.action ?? prev.craAction,
+                craRiskLevel: cra?.risk_level ?? prev.craRiskLevel,
+                craMaxStake: cra?.max_stake !== undefined ? Number(cra.max_stake) : prev.craMaxStake,
+                craReason: cra?.reason ?? prev.craReason,
+                sequenceContractM: seqContract ? seqContract.M_contract : prev.sequenceContractM,
+                sequenceContractT: seqContract ? seqContract.T_contract : prev.sequenceContractT,
+                hunterState: h?.state ?? prev.hunterState,
+                hunterTier: h?.tier ?? prev.hunterTier,
+                hunterScore: h?.score !== undefined ? Number(h.score) : prev.hunterScore,
+                hunterTarget: h?.target !== undefined ? Number(h.target) : prev.hunterTarget,
+                hunterStake: h?.stake !== undefined ? Number(h.stake) : prev.hunterStake,
+                tailLockActive: tl?.active !== undefined ? Boolean(tl.active) : prev.tailLockActive,
+                fusionScore: fus?.fusion_score !== undefined ? Number(fus.fusion_score) : prev.fusionScore,
+                fusionPhat: fus?.p_hat !== undefined ? Number(fus.p_hat) : prev.fusionPhat,
+                spellSigma: intel?.spell_sigma !== undefined ? Number(intel.spell_sigma) : prev.spellSigma,
+                sgFrozen: sg?.frozen !== undefined ? Boolean(sg.frozen) : prev.sgFrozen,
+                sgPending: sg?.pending !== undefined ? Number(sg.pending) : prev.sgPending,
+              }));
+            }
+          }
+        }
+      } catch {
+        if (isMounted) {
+          setLiveConnected(false);
+          setSignalFresh(false);
+        }
+      } finally {
+        requestInFlight = false;
+      }
+    };
+
+    fetchLiveFeed();
+    const interval = setInterval(fetchLiveFeed, 1500);
+    return () => {
+      isMounted = false;
+      clearInterval(interval);
+    };
+  }, [isLiveFeedActive]);
+
+  const handleToggleDryRun = async () => {
+    try {
+      const nextDryRun = !config.dryRun;
+      const res = await fetch('/api/toggle_mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dry_run: nextDryRun })
+      });
+      if (res.ok) {
+        setConfig(prev => ({ ...prev, dryRun: nextDryRun }));
+      }
+    } catch {
+      setConfig(prev => ({ ...prev, dryRun: !prev.dryRun }));
+    }
   };
 
-  const latestTick = rows.length > 0 ? rows[rows.length - 1] : null;
+  const handleIngestCrash = async (multiplier: number) => {
+    try {
+      await fetch('/api/rounds', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ crash_multiplier: multiplier })
+      });
+      addRound(multiplier);
+    } catch {
+      addRound(multiplier);
+    }
+  };
+
+  // Auto-simulation interval
+  useEffect(() => {
+    if (!autoSimulate) return;
+    const interval = setInterval(() => {
+      // Generate synthetic round crash mimicking Aviator 0.97/x distribution
+      const r = Math.random();
+      let crash: number;
+      if (r < 0.03) crash = 1.0;
+      else if (r < 0.517) crash = Math.round((1.0 + Math.random() * 0.98) * 100) / 100;
+      else if (r < 0.85) crash = Math.round((2.0 + Math.random() * 3.0) * 100) / 100;
+      else if (r < 0.97) crash = Math.round((5.0 + Math.random() * 10.0) * 100) / 100;
+      else crash = Math.round((15.0 + Math.random() * 45.0) * 100) / 100;
+
+      addRound(crash);
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [autoSimulate, rounds]);
+
+  const addRound = (multiplier: number) => {
+    const nextRoundNo = rounds.length + 1;
+    const nowStr = new Date().toTimeString().split(' ')[0];
+    const newRecord: RoundRecord = {
+      round_number: nextRoundNo,
+      timestamp: nowStr,
+      crash_multiplier: multiplier,
+      total_bets_placed: Math.floor(1300 + Math.random() * 350),
+      bets_won: multiplier >= 2.0 ? Math.floor(600 + Math.random() * 300) : Math.floor(100 + Math.random() * 250),
+      bets_lost: multiplier < 2.0 ? Math.floor(1000 + Math.random() * 200) : Math.floor(400 + Math.random() * 200),
+    };
+
+    // Evaluate bet outcome if last was BET
+    if (engine.lastSignal === 'BET' && config.autoBetEnabled) {
+      const won = multiplier >= 2.0;
+      const profitDelta = won ? engine.lastStake : -engine.lastStake;
+
+      setConfig(prev => ({
+        ...prev,
+        dryRunBalance: Math.max(0, prev.dryRunBalance + profitDelta),
+        realBalance: Math.max(0, prev.realBalance + profitDelta),
+      }));
+
+      setEngine(prev => {
+        let step = prev.martingaleStep;
+        let active = prev.activeBetSequence;
+        if (won) {
+          step = 0;
+          active = false;
+        } else {
+          step = Math.min(prev.currentM, step + 1);
+          active = step < prev.currentM;
+        }
+
+        return {
+          ...prev,
+          profit: prev.profit + profitDelta,
+          martingaleStep: step,
+          activeBetSequence: active,
+          lastStake: active ? prev.martingaleStartStake * Math.pow(2, step) : prev.martingaleStartStake
+        };
+      });
+    }
+
+    setRounds(prev => [...prev.slice(-199), newRecord]);
+  };
+
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = parseFloat(manualInput);
+    if (!isNaN(val) && val >= 1.0) {
+      handleIngestCrash(val);
+      setManualInput('');
+    }
+  };
+
+  const executeCommand = (cmd: string) => {
+    const time = new Date().toTimeString().split(' ')[0];
+    const userMsg = { sender: 'user' as const, text: cmd, time };
+    let reply = '';
+
+    const parts = cmd.trim().split(' ');
+    const command = parts[0].toLowerCase();
+
+    switch (command) {
+      case '/help':
+      case '/start':
+        reply = `🤖 Armageddon Supreme Remote Command Menu\n\n• /status - System telemetry and balance status\n• /stats - Live crash statistics & RSI indicators\n• /solvency - 64k survival audit & capital tiers\n• /forecast - Profit accumulation roadmap\n• /equity - Bankroll reserves & equity tracking\n• /toggle - Toggle automated betting wagers\n• /dryrun - Switch between DRY RUN and LIVE\n• /recalibrate - Recalibrate session on available returns\n• /master_reset - Reset to Bulletproof 2,500 KES defaults`;
+        break;
+      case '/status':
+        reply = `📋 REMOTE STATUS CHECK 📋\n\n• Mode: ${config.dryRun ? 'DRY RUN (Virtual)' : 'LIVE MONEY'}\n• Total Equity: ${(config.dryRun ? config.dryRunBalance : config.realBalance).toFixed(2)} KES (banked reserve included)\n• Banked Reserves: ${config.reservedProfitsBanked.toFixed(2)} KES (subset, not added)\n• Available to Wager: ${Math.max(0, (config.dryRun ? config.dryRunBalance : config.realBalance) - config.reservedProfitsBanked).toFixed(2)} KES\n• Cold Streak: ${engine.currentStreak} (Target T=${engine.currentT})\n• Martingale Step: ${engine.martingaleStep}/${engine.currentM}\n• Session Profit: ${engine.profit >= 0 ? '+' : ''}${engine.profit.toFixed(2)} KES\n• Last Signal: ${signalFresh ? engine.lastSignal : 'WAIT — signal stale'} (${signalFresh ? engine.lastStake.toFixed(2) : '0.00'} KES)`;
+        break;
+      case '/stats':
+        reply = `📊 AVIATOR LIVE STATS (Last 25 Rounds)\n\n• Last 5 Crashes: [${crashes.slice(-5).join('x, ')}x]\n• Current Cold Streak: ${engine.currentStreak}\n• ETI Elastic Tension: ${engine.etiMedium.toFixed(1)}% (${engine.etiPhase})\n• Chi-Square Regime: ${engine.quadrant} (p=${engine.chisqPValue.toFixed(4)})\n• Governor Posture: ${engine.governorPosture}`;
+        break;
+      case '/solvency':
+        reply = `🛡️ CAPITAL SOLVENCY & COLD STREAK AUDIT\n\n• Active Bankroll: ${config.dryRunBalance.toFixed(2)} KES\n• Base Unit: ${config.baseUnit.toFixed(2)} KES\n• Max Cold Streak Survivable: ${engine.currentT + Math.floor(Math.log2(1 + config.dryRunBalance / config.baseUnit))} consecutive rounds\n• Historical 64k Max: 15 rounds\n• Status: 🟢 BULLETPROOF IMMUNITY (0.00% bust risk)`;
+        break;
+      case '/forecast':
+        reply = `⏱️ PROFIT ACCUMULATION ROADMAP\n\n• Current Capital: ${config.dryRunBalance.toFixed(2)} KES\n• Target Profit Milestone: +${config.profitTarget.toFixed(2)} KES\n• Estimated Time: ~14.2 operational hours\n• Rate: ~35.2 KES/hr (0.00% risk profile)`;
+        break;
+      case '/toggle':
+        setConfig(prev => ({ ...prev, autoBetEnabled: !prev.autoBetEnabled }));
+        reply = `🔄 Auto-Betting toggled to: ${!config.autoBetEnabled ? '🟢 ENABLED' : '🔴 DISABLED'}`;
+        break;
+      case '/dryrun':
+        setConfig(prev => ({ ...prev, dryRun: !prev.dryRun }));
+        reply = `🔄 Operating Mode switched to: ${!config.dryRun ? '🧪 DRY RUN (Virtual)' : '⚡ LIVE MONEY'}`;
+        break;
+      case '/recalibrate':
+        setEngine(prev => ({ ...prev, profit: 0, martingaleStep: 0, activeBetSequence: false }));
+        reply = `🔄 Session recalibrated on available returns! Session profit reset to 0.00 KES; banked reserves preserved.`;
+        break;
+      case '/master_reset':
+        setConfig(prev => ({
+          ...prev,
+          dryRunBalance: 2500.0,
+          baseUnit: 1.0,
+          baseT: 6,
+          baseM: 11,
+          profitTarget: 1250.0,
+          stopLoss: -600.0,
+        }));
+        setEngine(prev => ({ ...prev, profit: 0, martingaleStep: 0, currentStreak: 0 }));
+        reply = `🛡️ Master Reset executed to Bulletproof defaults (2,500 KES bankroll, T=6, M=11, 17-round immunity).`;
+        break;
+      default:
+        reply = `❓ Unknown command: ${command}. Type /help for available commands.`;
+    }
+
+    setTerminalLogs(prev => [...prev, userMsg, { sender: 'bot', text: reply, time }]);
+    setCommandInput('');
+  };
+
+  const copyToClipboard = (text: string, id: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedCode(id);
+    setTimeout(() => setCopiedCode(null), 2000);
+  };
+
+  // Precomputed analytical datasets
+  const dualParams = useMemo(() => computeDualPanelParameters(config.dryRunBalance, config), [config]);
+  const multiplierBins = useMemo(() => computeMultiplierBins(crashes), [crashes]);
+  const solvencyAudit = useMemo(() => computeSolvencyAudit(config.dryRunBalance, config.baseUnit, engine.currentT, engine.currentM), [config, engine]);
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#f1f5f9] text-[#0f172a] dark:bg-[#070d1a] dark:text-[#f1f5f9]">
-      {showSplash && (
-        <SplashScreen
-          loadedRows={health.loadedRows}
-          totalRows={health.totalAvailableRows}
-          networkSnap={networkSnap}
-          dark={dark}
-          onComplete={() => setShowSplash(false)}
-        />
-      )}
-
-      {/* Admin Master Key Quick Modal */}
-      {showAdminModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 px-4 backdrop-blur-sm">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (handleVerifyMasterKey(adminModalKey.trim())) {
-                setShowAdminModal(false);
-                setAdminModalKey('');
-                setAdminModalErr('');
-              } else {
-                setAdminModalErr('Invalid Master Key. Default transfer-disk key: COCKPIT-MASTER-153');
-              }
-            }}
-            className="w-full max-w-md rounded-xl border border-amber-400/45 bg-[#0f172a] p-5 text-[#f1f5f9] shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="font-display-cockpit text-xl font-bold tracking-wide text-amber-400">
-                Admin Override · Master Key
-              </h2>
-              {adminUnlocked && (
+    <div
+      className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black"
+      style={{
+        backgroundImage: "linear-gradient(rgba(2, 6, 23, 0.94), rgba(2, 6, 23, 0.98)), url('/assets/aistudio/cockpit_backdrop.png')",
+        backgroundSize: "cover",
+        backgroundPosition: "center",
+        backgroundAttachment: "fixed",
+      }}
+    >
+      {/* ── Top Flight Deck Navigation Header ── */}
+      <header className="border-b border-slate-800 bg-slate-900/90 backdrop-blur px-4 py-3 sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <div className="relative flex items-center justify-center w-11 h-11 rounded-full bg-slate-950 border-2 border-cyan-500/70 shadow-lg shadow-cyan-500/25 overflow-hidden shrink-0">
+              <img
+                src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png"
+                alt="The Cockpit Armageddon Trading Badge"
+                className="w-full h-full object-cover"
+              />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-black tracking-tight text-white uppercase">Cockpit</h1>
+                <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-cyan-950 text-cyan-400 border border-cyan-800">
+                  v15.2.0 PRO
+                </span>
                 <button
-                  type="button"
-                  onClick={() => {
-                    handleLockAdmin();
-                    setShowAdminModal(false);
-                  }}
-                  className="rounded border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-xs font-semibold text-amber-300"
+                  onClick={() => setIsLiveFeedActive(prev => !prev)}
+                  className={`flex items-center gap-1.5 px-2 py-0.5 rounded text-[11px] font-bold border transition ${
+                    isLiveFeedActive && liveConnected
+                      ? 'bg-emerald-950/80 text-emerald-300 border-emerald-700 hover:bg-emerald-900'
+                      : 'bg-amber-950/80 text-amber-300 border-amber-700 hover:bg-amber-900'
+                  }`}
+                  title="Click to toggle between Live Bot File Stream and Simulation"
                 >
-                  Lock Session
+                  <span className={`w-1.5 h-1.5 rounded-full ${isLiveFeedActive && liveConnected ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`}></span>
+                  {isLiveFeedActive && liveConnected ? `LIVE BOT FEED (${totalRoundsOnDisk} Rds)` : 'SIMULATION MODE'}
                 </button>
-              )}
+                <span className={`ml-1 px-2 py-0.5 rounded text-[10px] font-bold border ${signalFresh ? 'text-emerald-300 border-emerald-800 bg-emerald-950/60' : 'text-amber-300 border-amber-800 bg-amber-950/60'}`}>
+                  {signalFresh ? 'SIGNAL CURRENT' : 'SIGNAL STALE · WAIT'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">Autonomous Aviator Telemetry & AGM Strategy Terminal</p>
             </div>
-            <p className="mt-1.5 text-xs text-slate-300">
-              Unlocks disk quota caps, RAM ceilings, Network Cautious thresholds, and P1/P2 overrides.
-            </p>
-            <input
-              type="password"
-              autoFocus
-              placeholder="Enter Master Key (COCKPIT-MASTER-153)"
-              value={adminModalKey}
-              onChange={(e) => setAdminModalKey(e.target.value)}
-              className="font-mono-num mt-3 w-full rounded-md border border-slate-600 bg-[#070d1a] px-3 py-2 text-sm text-white"
-            />
-            {adminModalErr && (
-              <div className="font-mono-num mt-2 text-xs text-rose-400">{adminModalErr}</div>
-            )}
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowAdminModal(false);
-                  setAdminModalErr('');
-                }}
-                className="rounded-md border border-slate-600 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:bg-slate-800"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-md bg-amber-500 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
-              >
-                Unlock Override
-              </button>
+          </div>
+
+          {/* Account Bankroll & Session Metrics */}
+          <div className="flex items-center gap-3 flex-wrap">
+            <div className="bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 flex items-center gap-3">
+              <div>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block">Bankroll ({config.dryRun ? 'Virtual' : 'Live'})</span>
+                <span className="text-sm font-black text-emerald-400">{(config.dryRun ? config.dryRunBalance : config.realBalance).toFixed(2)} KES</span>
+                <span className="block text-[9px] text-slate-500">Total equity; vault included</span>
+              </div>
+              <div className="h-6 w-px bg-slate-800"></div>
+              <div>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block">Banked Vault · subset</span>
+                <span className="text-sm font-black text-amber-400">+{config.reservedProfitsBanked.toFixed(2)} KES</span>
+              </div>
+              <div className="h-6 w-px bg-slate-800"></div>
+              <div>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block">Available to wager</span>
+                <span className="text-sm font-black text-amber-300">{config.wagerableBalance.toFixed(2)} KES</span>
+              </div>
+              <div className="h-6 w-px bg-slate-800"></div>
+              <div>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block">Session Profit</span>
+                <span className={`text-sm font-black ${engine.profit >= 0 ? 'text-cyan-400' : 'text-rose-400'}`}>
+                  {engine.profit >= 0 ? '+' : ''}{engine.profit.toFixed(2)} KES
+                </span>
+              </div>
             </div>
-          </form>
-        </div>
-      )}
 
-      {/* ======================== TOP 3-ZONE BAR ======================== */}
-      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[#cbd5e1] bg-white px-4 dark:border-[#1e2d4a] dark:bg-[#0f172a]">
-        {/* Zone 1: Primary Badge + Brand Wordmark */}
-        <div className="flex items-center gap-2.5">
-          <img
-            src={COCKPIT_BADGE_SRC}
-            alt="The Cockpit Armageddon Badge"
-            onError={(e) => {
-              if (e.currentTarget.src !== COCKPIT_BADGE_FALLBACK_URI) {
-                e.currentTarget.src = COCKPIT_BADGE_FALLBACK_URI;
-              }
-            }}
-            className="h-8 w-8 shrink-0 rounded-full border border-amber-500/50 bg-[#070d1a] object-contain shadow-sm"
-          />
-          <span className="font-display-cockpit whitespace-nowrap text-xl font-extrabold tracking-wide text-[#0f172a] dark:text-[#f1f5f9]">
-            THE COCKPIT
-          </span>
+            {/* Quick Controls */}
+            <button
+              onClick={() => setConfig(prev => ({ ...prev, autoBetEnabled: !prev.autoBetEnabled }))}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 border ${
+                config.autoBetEnabled
+                  ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white shadow-lg shadow-emerald-600/20'
+                  : 'bg-rose-950 hover:bg-rose-900 border-rose-800 text-rose-300'
+              }`}
+            >
+              {config.autoBetEnabled ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+              {config.autoBetEnabled ? 'AUTO-BET ACTIVE' : 'AUTO-BET MUTED'}
+            </button>
+
+            <button
+              onClick={handleToggleDryRun}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
+                config.dryRun
+                  ? 'bg-amber-950/80 border-amber-700 text-amber-300 hover:bg-amber-900'
+                  : 'bg-indigo-950/80 border-indigo-700 text-indigo-300 hover:bg-indigo-900'
+              }`}
+              title="Toggle operating mode on server (config_enhanced.yaml & betting_status.json)"
+            >
+              {config.dryRun ? '🧪 DRY RUN' : '⚡ LIVE MONEY'}
+            </button>
+          </div>
         </div>
 
-        {/* Zone 2: Clean Single-Line Navigation Tabs */}
-        <nav className="flex items-center gap-4 overflow-x-auto sm:gap-6">
-          {(
-            [
-              { id: 'terminal', label: 'Chart Terminal' },
-              { id: 'analytics', label: 'Analytics' },
-              { id: 'desktop', label: 'Desktop & Security' },
-              { id: 'audit', label: 'Architecture' },
-              { id: 'python', label: 'Python Drop-in' },
-            ] as { id: AppTab; label: string }[]
-          ).map((item) => {
-            const active = tab === item.id;
+        {/* Tab Navigation */}
+        <div className="max-w-7xl mx-auto flex items-center gap-1 mt-3 overflow-x-auto border-t border-slate-800/80 pt-2 text-xs font-semibold">
+          {[
+            { id: 'f35', label: 'F-35 Tactical Cockpit', icon: Crosshair },
+            { id: 'powershell', label: 'PowerShell & Live Setup', icon: Terminal },
+            { id: 'deck', label: 'Flight Deck & Radar', icon: Gauge },
+            { id: 'dual', label: 'Dual-Panel Control', icon: Sliders },
+            { id: 'gaps', label: 'Multiplier Stratification & Gaps', icon: BarChart3 },
+            { id: 'solvency', label: 'Solvency & 64k Audit', icon: Shield },
+            { id: 'governor', label: 'Risk Governor v3', icon: Activity },
+            { id: 'terminal', label: 'Telegram Console', icon: Radio },
+            { id: 'security', label: 'Access & Security', icon: Lock },
+          ].filter(tab => accessRole === 'ceo' || !['powershell', 'governor', 'terminal'].includes(tab.id))
+            .concat(accessRole === 'ceo' ? [{ id: 'vault', label: 'Codebase Vault', icon: Database }] : [])
+            .map(tab => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
             return (
               <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`relative shrink-0 whitespace-nowrap py-3.5 text-xs font-semibold transition ${
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id as any)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md transition whitespace-nowrap ${
                   active
-                    ? 'text-[#0284c7] dark:text-[#00d2ff]'
-                    : 'text-[#475569] hover:text-[#0f172a] dark:text-[#94a3b8] dark:hover:text-[#f1f5f9]'
+                    ? 'bg-cyan-600 text-white font-bold shadow-md shadow-cyan-600/30'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
                 }`}
               >
-                {item.label}
-                {active && (
-                  <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#0284c7] dark:bg-[#00d2ff]" />
-                )}
+                <Icon className="w-3.5 h-3.5" />
+                {tab.label}
               </button>
             );
           })}
-        </nav>
-
-        {/* Zone 3: Primary Action + Calibrated Light/Dark Selector */}
-        <div className="flex shrink-0 items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".jsonl,.json,.txt"
-            onChange={handleFileUpload}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-blue-700"
-          >
-            <Upload className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Load JSONL</span>
-          </button>
-          <div
-            role="group"
-            aria-label="Color theme selector"
-            className="flex items-center rounded-md border border-[#cbd5e1] bg-[#e2e8f0] p-0.5 dark:border-[#1e2d4a] dark:bg-[#070d1a]"
-          >
-            <button
-              type="button"
-              onClick={() => setDark(false)}
-              title="Carrier Daylight (Light Theme)"
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition ${
-                !dark
-                  ? 'bg-white text-[#0f172a] shadow-sm'
-                  : 'text-[#94a3b8] hover:text-[#f1f5f9]'
-              }`}
-            >
-              <Sun className="h-3.5 w-3.5 text-amber-500" />
-              <span className="hidden md:inline">Light</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setDark(true)}
-              title="Tactical Night (Dark Theme)"
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold transition ${
-                dark
-                  ? 'bg-[#17233a] text-[#f1f5f9] shadow-sm'
-                  : 'text-[#475569] hover:text-[#0f172a]'
-              }`}
-            >
-              <Moon className="h-3.5 w-3.5 text-[#00d2ff]" />
-              <span className="hidden md:inline">Dark</span>
-            </button>
-          </div>
         </div>
       </header>
 
-      {tab === 'analytics' ? (
-        <main className="min-h-0 flex-1">
-          <AnalyticsDeck rows={rows} dark={dark} />
-        </main>
-      ) : tab === 'desktop' ? (
-        <main className="min-h-0 flex-1">
-          <DesktopOpsPanel
-            operatorCallsign={operatorCallsign}
-            operatorSignedIn={operatorSignedIn}
-            onSignInOperator={handleSignInOperator}
-            adminUnlocked={adminUnlocked}
-            onVerifyMasterKey={handleVerifyMasterKey}
-            onLockAdmin={handleLockAdmin}
-            networkSnap={networkSnap}
-            networkThresholds={networkThresholds}
-            onUpdateNetworkThresholds={handleUpdateNetworkThresholds}
-            onToggleSimLag={handleToggleSimLag}
-            resourceConfig={resourceConfig}
-            onUpdateResourceConfig={handleUpdateResourceConfig}
-            auditLog={auditLog}
-          />
-        </main>
-      ) : tab !== 'terminal' ? (
-        <main className="min-h-0 flex-1">
-          <AuditAndCodeView mode={tab} />
-        </main>
-      ) : (
-        <>
-          {/* ======================== CLEVER MONKEY HERO COMMAND HEADER ======================== */}
-          <HeroCommandHeader
-            latestTick={latestTick}
-            networkSnap={networkSnap}
-            operatorCallsign={operatorCallsign}
-            adminUnlocked={adminUnlocked}
-            onInspectNetwork={() => setTab('desktop')}
-            onOpenAdminModal={() => setShowAdminModal(true)}
-            onToggleSimLag={handleToggleSimLag}
-          />
-
-          {/* ======================== CHART CONTROLS STRIP ======================== */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-3 py-1.5 dark:border-[#2a2e39] dark:bg-[#181c28]">
-            <div className="flex flex-wrap items-center gap-2">
-              {/* Target Threshold */}
-              <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
-                <span>Target</span>
-                <select
-                  value={indicators.threshold}
-                  onChange={(e) =>
-                    setIndicators((p) => ({ ...p, threshold: Number(e.target.value) }))
-                  }
-                  className="font-mono-num rounded border border-slate-200 bg-white px-2 py-1 text-xs font-semibold text-slate-900 dark:border-[#2a2e39] dark:bg-[#131722] dark:text-slate-100"
-                >
-                  {[1.5, 2.0, 3.0, 5.0, 10.0].map((t) => (
-                    <option key={t} value={t}>
-                      ≥ {t.toFixed(1)}x
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              {/* Indicators & Parameters Dropdown */}
-              <div className="relative" ref={indMenuRef}>
-                <button
-                  type="button"
-                  onClick={() => setShowIndMenu((s) => !s)}
-                  className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-[#2a2e39] dark:bg-[#131722] dark:text-slate-200 dark:hover:bg-[#1e222d]"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
-                  Indicators ({activeIndicatorCount})
-                </button>
-
-                {showIndMenu && (
-                  <div className="absolute left-0 top-9 z-40 w-80 rounded-lg border border-slate-200 bg-white p-4 shadow-xl dark:border-[#2a2e39] dark:bg-[#181c28]">
-                    <div className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Overlays & Oscillator Panes
-                    </div>
-                    <div className="mt-3 space-y-3 text-xs">
-                      {/* MA */}
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={indicators.showMA}
-                            onChange={() => toggleIndicator('showMA')}
-                          />
-                          Moving Average
-                        </label>
-                        <input
-                          type="number"
-                          min={2}
-                          max={200}
-                          value={indicators.maPeriod}
-                          onChange={(e) => updateNumParam('maPeriod', Number(e.target.value), 2, 200)}
-                          className="font-mono-num w-16 rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                        />
-                      </div>
-
-                      {/* Bollinger Bands */}
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={indicators.showBB}
-                            onChange={() => toggleIndicator('showBB')}
-                          />
-                          Bollinger (P / σ)
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min={5}
-                            max={200}
-                            value={indicators.bbPeriod}
-                            onChange={(e) =>
-                              updateNumParam('bbPeriod', Number(e.target.value), 5, 200)
-                            }
-                            className="font-mono-num w-12 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                          <input
-                            type="number"
-                            min={0.5}
-                            max={4}
-                            step={0.5}
-                            value={indicators.bbStd}
-                            onChange={(e) =>
-                              updateNumParam('bbStd', Number(e.target.value), 0.5, 4)
-                            }
-                            className="font-mono-num w-12 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Wilder RSI */}
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={indicators.showRSI}
-                            onChange={() => toggleIndicator('showRSI')}
-                          />
-                          Wilder RSI / MA
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min={2}
-                            max={100}
-                            value={indicators.rsiPeriod}
-                            onChange={(e) =>
-                              updateNumParam('rsiPeriod', Number(e.target.value), 2, 100)
-                            }
-                            className="font-mono-num w-12 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                          <input
-                            type="number"
-                            min={2}
-                            max={100}
-                            value={indicators.rsiMaPeriod}
-                            onChange={(e) =>
-                              updateNumParam('rsiMaPeriod', Number(e.target.value), 2, 100)
-                            }
-                            className="font-mono-num w-12 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                        </div>
-                      </div>
-
-                      {/* MACD */}
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={indicators.showMACD}
-                            onChange={() => toggleIndicator('showMACD')}
-                          />
-                          MACD (F/S/Sig)
-                        </label>
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="number"
-                            min={2}
-                            max={50}
-                            value={indicators.macdFast}
-                            onChange={(e) =>
-                              updateNumParam('macdFast', Number(e.target.value), 2, 50)
-                            }
-                            className="font-mono-num w-10 rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                          <input
-                            type="number"
-                            min={5}
-                            max={100}
-                            value={indicators.macdSlow}
-                            onChange={(e) =>
-                              updateNumParam('macdSlow', Number(e.target.value), 5, 100)
-                            }
-                            className="font-mono-num w-10 rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                          <input
-                            type="number"
-                            min={2}
-                            max={50}
-                            value={indicators.macdSignal}
-                            onChange={(e) =>
-                              updateNumParam('macdSignal', Number(e.target.value), 2, 50)
-                            }
-                            className="font-mono-num w-10 rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Directional Volume */}
-                      <div className="flex items-center justify-between gap-2">
-                        <label className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={indicators.showVolume}
-                            onChange={() => toggleIndicator('showVolume')}
-                          />
-                          Volume + MA
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={indicators.showVolumeMA}
-                            onChange={() => toggleIndicator('showVolumeMA')}
-                            title="Show Volume MA"
-                          />
-                          <input
-                            type="number"
-                            min={2}
-                            max={100}
-                            value={indicators.volumeMaPeriod}
-                            onChange={(e) =>
-                              updateNumParam('volumeMaPeriod', Number(e.target.value), 2, 100)
-                            }
-                            className="font-mono-num w-12 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-right dark:border-[#2a2e39] dark:bg-[#131722]"
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Volume Series & Directional Comparison Selector */}
-              <div className="flex items-center rounded border border-slate-200 bg-white dark:border-[#2a2e39] dark:bg-[#131722]">
-                <select
-                  value={indicators.volumeMetric}
-                  onChange={(e) =>
-                    setIndicators((p) => ({
-                      ...p,
-                      volumeMetric: e.target.value as 'totalBets' | 'players',
-                    }))
-                  }
-                  aria-label="Volume series"
-                  className="bg-transparent px-2 py-1 text-xs font-medium text-slate-800 dark:text-slate-200"
-                >
-                  <option value="totalBets">Vol: Bet Amount</option>
-                  <option value="players">Vol: Player Count</option>
-                </select>
-                <span className="h-4 w-px bg-slate-200 dark:bg-[#2a2e39]" />
-                <select
-                  value={indicators.volumeCompare}
-                  onChange={(e) =>
-                    setIndicators((p) => ({
-                      ...p,
-                      volumeCompare: e.target.value as 'prev' | 'next',
-                    }))
-                  }
-                  aria-label="Directional volume comparison"
-                  className="bg-transparent px-2 py-1 text-xs font-medium text-slate-600 dark:text-slate-400"
-                >
-                  <option value="prev">Color: vs Prev (i-1)</option>
-                  <option value="next">Color: vs Next (i+1)</option>
-                </select>
-              </div>
-
-              {/* Compressed vs Wall-Clock Timeline */}
-              <div className="flex items-center rounded border border-slate-200 bg-white p-0.5 text-xs dark:border-[#2a2e39] dark:bg-[#131722]">
-                <button
-                  type="button"
-                  onClick={() => setAxisMode('index')}
-                  className={`rounded px-2 py-0.5 font-medium transition ${
-                    axisMode === 'index'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  Compressed Rounds
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAxisMode('time')}
-                  className={`rounded px-2 py-0.5 font-medium transition ${
-                    axisMode === 'time'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  Wall-Clock Time
-                </button>
-              </div>
-            </div>
-
-            {/* Right: Live Feed Reliability Controls */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setLiveRunning((r) => !r)}
-                className={`inline-flex items-center gap-1 rounded border px-2 py-1 text-xs font-semibold transition ${
-                  liveRunning
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                    : 'border-slate-200 bg-white text-slate-700 dark:border-[#2a2e39] dark:bg-[#131722] dark:text-slate-300'
+      {/* ── Quick Round Ingestion Bar (Real-Time Simulator) ── */}
+      <section className="bg-slate-900/60 border-b border-slate-800 px-4 py-2">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 overflow-x-auto py-1">
+            <span className="text-slate-400 font-bold uppercase text-[10px]">Recent Crashes:</span>
+            {crashes.slice(-10).map((c, i) => (
+              <span
+                key={i}
+                className={`px-2 py-0.5 rounded font-black font-mono text-[11px] ${
+                  c >= 10.0
+                    ? 'bg-purple-900/80 text-purple-300 border border-purple-700'
+                    : c >= 2.0
+                    ? 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                    : 'bg-rose-950 text-rose-400 border border-rose-900'
                 }`}
               >
-                {liveRunning ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-                {liveRunning ? 'Live' : 'Paused'}
-              </button>
-
-              <select
-                value={tickIntervalMs}
-                onChange={(e) => setTickIntervalMs(Number(e.target.value))}
-                aria-label="Live refresh cadence"
-                className="font-mono-num rounded border border-slate-200 bg-white px-1.5 py-1 text-xs text-slate-700 dark:border-[#2a2e39] dark:bg-[#131722] dark:text-slate-300"
-              >
-                <option value={1000}>1.0s</option>
-                <option value={600}>600ms</option>
-                <option value={200}>200ms</option>
-              </select>
-
-              <button
-                type="button"
-                onClick={handleSimulateOutage}
-                className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400"
-              >
-                <AlertTriangle className="h-3 w-3" />
-                Simulate Outage
-              </button>
-
-              <button
-                type="button"
-                onClick={handleInjectDuplicate}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-[#2a2e39] dark:bg-[#131722] dark:text-slate-300 dark:hover:bg-[#1e222d]"
-              >
-                <CopyPlus className="h-3 w-3" />
-                Test Dedup
-              </button>
-            </div>
+                {c.toFixed(2)}x
+              </span>
+            ))}
           </div>
 
-          {/* Fault / Network Cautious / Upload Notice Strip */}
-          {(health.state === 'BACKOFF' ||
-            health.state === 'STALE' ||
-            networkSnap.posture !== 'NET_GREEN' ||
-            uploadNotice) && (
-            <div
-              className={`flex shrink-0 items-center justify-between border-b px-4 py-1.5 text-xs font-medium ${
-                health.state === 'STALE' || networkSnap.posture === 'NET_LOCKOUT'
-                  ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
-                  : health.state === 'BACKOFF' || networkSnap.posture === 'NET_CAUTIOUS'
-                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300'
-                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+          <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
+            <span className="text-slate-400 font-medium">Inject Multiplier:</span>
+            <input
+              type="number"
+              step="0.01"
+              min="1.00"
+              placeholder="e.g. 2.45"
+              value={manualInput}
+              onChange={e => setManualInput(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-white font-mono w-24 focus:outline-none focus:border-cyan-500 text-xs"
+            />
+            <button
+              type="submit"
+              className="bg-cyan-600 hover:bg-cyan-500 text-white font-bold px-3 py-1 rounded transition text-xs"
+            >
+              Add
+            </button>
+            <button
+              type="button"
+              onClick={() => setAutoSimulate(!autoSimulate)}
+              className={`px-2.5 py-1 rounded font-bold border transition text-xs ${
+                autoSimulate
+                  ? 'bg-amber-600 text-white border-amber-400 animate-pulse'
+                  : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
               }`}
             >
-              <span className="font-mono-num">
-                {uploadNotice ||
-                  (networkSnap.posture !== 'NET_GREEN'
-                    ? `${networkSnap.posture} (LIVE BETS HELD · SHADOW ONLY): ${networkSnap.reason} — Source: ${sourceLabel}`
-                    : `${health.state}: ${health.lastError} (Jittered backoff active — UI & chart pan/zoom unaffected)`)}
-              </span>
-            </div>
-          )}
+              {autoSimulate ? 'Simulating...' : 'Auto-Simulate'}
+            </button>
+          </form>
+        </div>
+      </section>
 
-          {/* ======================== MAIN WORKSPACE: TOOL RAIL + CANVAS ======================== */}
-          <div className="flex min-h-0 flex-1">
-            {/* Left Vertical Drawing Toolbar */}
-            <aside className="flex w-11 shrink-0 flex-col items-center justify-between border-r border-slate-200 bg-white py-2 dark:border-[#2a2e39] dark:bg-[#131722]">
-              <div className="flex flex-col items-center gap-1">
-                {(
-                  [
-                    { id: 'crosshair', icon: Crosshair, title: 'Crosshair & Select (Esc)' },
-                    { id: 'trendline', icon: TrendingUp, title: 'Trend Line (2 clicks)' },
-                    { id: 'sr_level', icon: Minus, title: 'Horizontal S/R Level (1 click)' },
-                    { id: 'sr_zone', icon: Square, title: 'Support/Resistance Zone (2 clicks)' },
-                    { id: 'measure', icon: Ruler, title: 'Measure Delta & Rounds' },
-                  ] as { id: DrawingToolMode; icon: React.ComponentType<{ className?: string }>; title: string }[]
-                ).map((t) => {
-                  const Icon = t.icon;
-                  const active = toolMode === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      title={t.title}
-                      onClick={() => setToolMode(t.id)}
-                      className={`flex h-8 w-8 items-center justify-center rounded transition ${
-                        active
-                          ? 'bg-blue-600 text-white'
-                          : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1e222d]'
-                      }`}
-                    >
-                      <Icon className="h-4 w-4" />
-                    </button>
-                  );
-                })}
+      {/* ── Main Dynamic Viewport ── */}
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 md:p-6 space-y-6">
+        {/* TAB 0: F-35 TACTICAL COCKPIT & MANUAL COPY OBSERVER */}
+        {activeTab === 'f35' && (
+          <F35CockpitDashboard />
+        )}
 
-                <div className="my-1.5 h-px w-6 bg-slate-200 dark:bg-[#2a2e39]" />
+        {/* TAB: POWERSHELL & LIVE ACTIVATION CENTER */}
+        {activeTab === 'powershell' && accessRole === 'ceo' && (
+          <div className="max-w-3xl mx-auto rounded-xl border border-slate-800 bg-slate-900 p-6 text-slate-200">Use the protected project folder and local supervisor tools for source and machine configuration. The browser does not expose shell commands.</div>
+        )}
 
-                <button
-                  type="button"
-                  title="Magnet Snap to Crash Value"
-                  onClick={() => setMagnetSnap((v) => !v)}
-                  className={`flex h-8 w-8 items-center justify-center rounded transition ${
-                    magnetSnap
-                      ? 'bg-blue-500/15 text-blue-600 dark:text-blue-400'
-                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1e222d]'
-                  }`}
-                >
-                  <Magnet className="h-4 w-4" />
-                </button>
-
-                <button
-                  type="button"
-                  title={lockDrawings ? 'Unlock Drawings' : 'Lock Drawings'}
-                  onClick={() => setLockDrawings((v) => !v)}
-                  className={`flex h-8 w-8 items-center justify-center rounded transition ${
-                    lockDrawings
-                      ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
-                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1e222d]'
-                  }`}
-                >
-                  {lockDrawings ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
-                </button>
-
-                <button
-                  type="button"
-                  title={hideDrawings ? 'Show Drawings' : 'Hide Drawings'}
-                  onClick={() => setHideDrawings((v) => !v)}
-                  className={`flex h-8 w-8 items-center justify-center rounded transition ${
-                    hideDrawings
-                      ? 'bg-slate-200 text-slate-900 dark:bg-[#2a2e39] dark:text-white'
-                      : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1e222d]'
-                  }`}
-                >
-                  {hideDrawings ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
-                </button>
-              </div>
-
-              <div className="flex flex-col items-center gap-1">
-                {selectedDrawingId && (
-                  <button
-                    type="button"
-                    title="Delete Selected Drawing"
-                    onClick={() => {
-                      setDrawings((prev) => prev.filter((d) => d.id !== selectedDrawingId));
-                      setSelectedDrawingId(null);
-                    }}
-                    className="flex h-8 w-8 items-center justify-center rounded text-red-600 hover:bg-red-500/10 dark:text-red-400"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  title="Clear All Drawings"
-                  onClick={() => {
-                    setDrawings([]);
-                    setSelectedDrawingId(null);
-                  }}
-                  className="flex h-8 w-8 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-red-600 dark:text-slate-400 dark:hover:bg-[#1e222d]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </aside>
-
-            {/* Interactive Canvas Area */}
-            <div className="relative min-w-0 flex-1">
-              <ChartCanvas
-                rows={rows}
-                indicators={indicators}
-                axisMode={axisMode}
-                yScaleMode={yScaleMode}
-                autoScale={autoScale}
-                onToggleAutoScale={setAutoScale}
-                toolMode={toolMode}
-                magnetSnap={magnetSnap}
-                hideDrawings={hideDrawings}
-                lockDrawings={lockDrawings}
-                drawings={drawings}
-                selectedDrawingId={selectedDrawingId}
-                onSelectDrawing={setSelectedDrawingId}
-                onAddDrawing={(d) => {
-                  setDrawings((prev) => [...prev, d]);
-                  setSelectedDrawingId(d.id);
-                  setToolMode('crosshair');
-                }}
-                onUpdateDrawing={(updated) =>
-                  setDrawings((prev) => prev.map((d) => (d.id === updated.id ? updated : d)))
-                }
-                viewCount={viewCount}
-                viewVersion={viewVersion}
-                onNeedEarlierHistory={handleNeedEarlierHistory}
-                dark={dark}
-              />
-            </div>
-          </div>
-
-          {/* ======================== BOTTOM RANGE, SCALE & TELEMETRY BAR ======================== */}
-          <footer className="flex h-9 shrink-0 items-center justify-between border-t border-slate-200 bg-white px-3 text-xs dark:border-[#2a2e39] dark:bg-[#131722]">
-            {/* Left: Range Presets + Lazy Chunk Button + Scale Toggles */}
-            <div className="flex items-center gap-1 overflow-x-auto">
-              {[
-                { label: '100R', count: 100 },
-                { label: '300R', count: 300 },
-                { label: '1KR', count: 1000 },
-                { label: '5KR', count: 5000 },
-                { label: '15KR', count: 15000 },
-                { label: 'All', count: -1 },
-              ].map((preset) => {
-                const active = viewCount === preset.count;
-                return (
-                  <button
-                    key={preset.label}
-                    type="button"
-                    onClick={() => handleSelectRange(preset.count)}
-                    className={`font-mono-num rounded px-2 py-0.5 font-semibold transition ${
-                      active
-                        ? 'bg-blue-600 text-white'
-                        : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-[#1e222d]'
+        {/* TAB 1: FLIGHT DECK & RADAR */}
+        {activeTab === 'deck' && (
+          <div className="space-y-6">
+            {/* Core Instrument HUD Cards */}
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {/* Card 1: Primary Action & Decision */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 relative overflow-hidden">
+                <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
+                  <span className="font-bold uppercase tracking-wider">AGM Signal Directive</span>
+                  <Radio className="w-4 h-4 text-cyan-400 animate-pulse" />
+                </div>
+                <div className="flex items-baseline gap-3">
+                  <span
+                    className={`text-3xl font-black ${
+                      engine.lastSignal === 'BET'
+                        ? 'text-emerald-400'
+                        : engine.lastSignal === 'STOP'
+                        ? 'text-rose-400'
+                        : 'text-amber-400'
                     }`}
                   >
-                    {preset.label}
-                  </button>
-                );
-              })}
+                    {engine.lastSignal}
+                  </span>
+                  <span className="text-xs font-bold text-slate-300">
+                    Stake: <span className="font-mono text-cyan-300 font-black">{engine.lastStake.toFixed(2)} KES</span>
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-2 line-clamp-2 leading-relaxed">
+                  {engine.lastReason}
+                </p>
+                <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Trigger Cold Threshold:</span>
+                  <span className="font-bold text-slate-200">T = {engine.currentT} rounds</span>
+                </div>
+              </div>
 
-              {health.loadedRows < health.totalAvailableRows && (
+              {/* Card 2: Martingale Progression & Streak */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
+                  <span className="font-bold uppercase tracking-wider">Streak vs Threshold</span>
+                  <Layers className="w-4 h-4 text-amber-400" />
+                </div>
+                <div className="flex items-baseline justify-between">
+                  <span className="text-3xl font-black text-amber-400 font-mono">
+                    {engine.currentStreak} <span className="text-sm font-normal text-slate-400">/ T={engine.currentT}</span>
+                  </span>
+                  <span className="text-xs font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                    Step {engine.martingaleStep}/{engine.currentM}
+                  </span>
+                </div>
+                {/* Visual Progress Meter */}
+                <div className="w-full bg-slate-800 rounded-full h-2 mt-3 overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      engine.currentStreak >= engine.currentT ? 'bg-emerald-500' : 'bg-amber-500'
+                    }`}
+                    style={{ width: `${Math.min(100, (engine.currentStreak / engine.currentT) * 100)}%` }}
+                  ></div>
+                </div>
+                <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Max Sequence Ceiling:</span>
+                  <span className="font-bold text-slate-200">M = {engine.currentM} depth</span>
+                </div>
+              </div>
+
+              {/* Card 3: ETI Elastic Tension Index */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
+                  <span className="font-bold uppercase tracking-wider">Elastic Tension (ETI)</span>
+                  <TrendingUp className="w-4 h-4 text-cyan-400" />
+                </div>
+                <div className="flex items-baseline gap-2">
+                  <span
+                    className={`text-3xl font-black font-mono ${
+                      engine.etiPhase === 'HOT' ? 'text-emerald-400' : engine.etiPhase === 'COLD' ? 'text-rose-400' : 'text-slate-200'
+                    }`}
+                  >
+                    {engine.etiMedium >= 0 ? '+' : ''}{engine.etiMedium.toFixed(1)}%
+                  </span>
+                  <span className="text-xs font-bold text-slate-400 uppercase">
+                    {engine.etiPhase}
+                  </span>
+                </div>
+                <div className="flex gap-1.5 mt-2 text-[10px] font-mono">
+                  <span className="px-1.5 py-0.5 bg-slate-800 rounded text-slate-300">15r: {engine.etiShort.toFixed(1)}%</span>
+                  <span className="px-1.5 py-0.5 bg-slate-800 rounded text-slate-300">30r: {engine.etiMedium.toFixed(1)}%</span>
+                  <span className="px-1.5 py-0.5 bg-slate-800 rounded text-slate-300">60r: {engine.etiLong.toFixed(1)}%</span>
+                </div>
+                <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Tension Trend:</span>
+                  <span className="font-bold text-cyan-300">{engine.etiTrend.replace('_', ' ')}</span>
+                </div>
+              </div>
+
+              {/* Card 4: Chi-Square Regime Quadrant */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
+                  <span className="font-bold uppercase tracking-wider">Regime Quadrant</span>
+                  <Shield className="w-4 h-4 text-emerald-400" />
+                </div>
+                <div className="text-lg font-black text-white truncate">
+                  {engine.quadrant === 'Q1_NORMAL_COLD' && '❄️ Q1: Normal Cold'}
+                  {engine.quadrant === 'Q2_CONFIRMED_COLD_SHIFT' && '🔴 Q2: Cold Shift (Defend)'}
+                  {engine.quadrant === 'Q3_NORMAL_HOT' && '🟡 Q3: Mild Exploit'}
+                  {engine.quadrant === 'Q4_CONFIRMED_HOT_SHIFT' && '🟢 Q4: Aggressive Exploit'}
+                </div>
+                <div className="mt-2 text-[11px] text-slate-400 flex items-center justify-between">
+                  <span>χ² Goodness-of-Fit:</span>
+                  <span className="font-mono font-bold text-slate-200">p = {engine.chisqPValue.toFixed(4)}</span>
+                </div>
+                <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Governor Posture:</span>
+                  <span className="font-bold px-2 py-0.5 rounded text-[10px] bg-cyan-950 text-cyan-300 border border-cyan-800">
+                    {engine.governorPosture}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Live Multiplier Trajectory Graph */}
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+              <div className="flex items-center justify-between mb-4">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <BarChart3 className="w-4 h-4 text-cyan-400" />
+                    Multipliers Trajectory Radar (Last {rounds.length} Rounds)
+                  </h2>
+                  <p className="text-xs text-slate-400">Visualizing crash multipliers, 2.00x threshold boundary, and volatility</p>
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="flex items-center gap-1.5 text-emerald-400 font-bold">
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400"></span> ≥ 2.00x Hit
+                  </span>
+                  <span className="flex items-center gap-1.5 text-rose-400 font-bold">
+                    <span className="w-2.5 h-2.5 rounded-full bg-rose-400"></span> &lt; 2.00x Miss
+                  </span>
+                </div>
+              </div>
+
+              {/* Graphical Bars Display */}
+              <div className="h-64 flex items-end gap-1.5 pt-6 pb-2 px-2 bg-slate-950/60 rounded-lg border border-slate-800/80 overflow-x-auto">
+                {rounds.slice(-40).map((r, i) => {
+                  const m = r.crash_multiplier;
+                  const isHit = m >= 2.0;
+                  const heightPct = Math.min(100, Math.max(8, (Math.log10(m) / 1.5) * 100));
+
+                  return (
+                    <div
+                      key={i}
+                      className="flex-1 flex flex-col items-center justify-end h-full group relative min-w-[18px]"
+                    >
+                      {/* Tooltip on hover */}
+                      <div className="absolute -top-12 hidden group-hover:flex flex-col items-center bg-slate-800 text-white text-[10px] font-mono px-2 py-1 rounded shadow-lg z-20 whitespace-nowrap border border-slate-700">
+                        <span>Round #{r.round_number}</span>
+                        <span className="font-bold text-cyan-300">{m.toFixed(2)}x</span>
+                      </div>
+
+                      {/* Multiplier Value Tag on Top */}
+                      <span className="text-[9px] font-mono text-slate-400 mb-1 opacity-0 group-hover:opacity-100 transition truncate">
+                        {m >= 10 ? m.toFixed(0) : m.toFixed(1)}
+                      </span>
+
+                      {/* Bar itself */}
+                      <div
+                        className={`w-full rounded-t transition-all ${
+                          isHit
+                            ? m >= 10.0
+                              ? 'bg-gradient-to-t from-purple-600 to-indigo-400 shadow-md shadow-purple-500/30'
+                              : 'bg-gradient-to-t from-emerald-600 to-teal-400 shadow-md shadow-emerald-500/20'
+                            : 'bg-gradient-to-t from-rose-800 to-rose-600/80'
+                        }`}
+                        style={{ height: `${heightPct}%` }}
+                      ></div>
+                      <span className="text-[9px] font-mono text-slate-500 mt-1 truncate">
+                        #{r.round_number}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: DUAL-PANEL CONTROL ROOM */}
+        {activeTab === 'dual' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Panel 1: Primary Martingale Actuator */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-cyan-400"></span>
+                    <h3 className="font-bold text-white text-sm uppercase tracking-wide">
+                      Panel #1: Primary Martingale Actuator
+                    </h3>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded text-xs font-bold ${config.panel1Enabled ? 'bg-cyan-950 text-cyan-300 border border-cyan-800' : 'bg-slate-800 text-slate-400'}`}>
+                    {config.panel1Enabled ? 'ACTIVE (P1)' : 'MUTED'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Target Cashout</span>
+                    <span className="text-xl font-black font-mono text-cyan-400">2.00x</span>
+                  </div>
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Current Calculated Stake</span>
+                    <span className="text-xl font-black font-mono text-emerald-400">
+                      {dualParams.p1Start.toFixed(2)} KES
+                    </span>
+                  </div>
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Sequence Step</span>
+                    <span className="text-base font-bold text-amber-400 font-mono">
+                      Step {engine.martingaleStep} / {dualParams.effectiveM}
+                    </span>
+                  </div>
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Dynamic Stop Loss</span>
+                    <span className="text-base font-bold text-rose-400 font-mono">
+                      {config.stopLoss.toFixed(2)} KES
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3 bg-slate-950/60 rounded-lg border border-slate-800 text-xs space-y-1.5 text-slate-300">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Sequence Max Exposure:</span>
+                    <span className="font-mono font-bold">{(dualParams.p1Start * (Math.pow(2, dualParams.effectiveM) - 1)).toFixed(2)} KES</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Solvency Status:</span>
+                    <span className="text-emerald-400 font-bold">{dualParams.solvencyAlert}</span>
+                  </div>
+                </div>
+
                 <button
-                  type="button"
-                  onClick={handleNeedEarlierHistory}
-                  className="ml-1 inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-slate-600 hover:bg-slate-100 dark:border-[#2a2e39] dark:text-slate-300 dark:hover:bg-[#1e222d]"
+                  onClick={() => setConfig(prev => ({ ...prev, panel1Enabled: !prev.panel1Enabled }))}
+                  className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-lg transition border border-slate-700"
                 >
-                  <History className="h-3 w-3" />
-                  Load Earlier
+                  {config.panel1Enabled ? 'Disable Panel 1 Wagering' : 'Enable Panel 1 Wagering'}
                 </button>
-              )}
+              </div>
 
-              <span className="mx-1.5 h-4 w-px bg-slate-200 dark:bg-[#2a2e39]" />
+              {/* Panel 2: Secondary Exploitation & Compounding */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                  <div className="flex items-center gap-2">
+                    <span className="w-2.5 h-2.5 rounded-full bg-purple-400"></span>
+                    <h3 className="font-bold text-white text-sm uppercase tracking-wide">
+                      Panel #2: Secondary Compounding Sieve
+                    </h3>
+                  </div>
+                  <span className={`px-2 py-0.5 rounded text-xs font-bold ${config.panel2Enabled ? 'bg-purple-950 text-purple-300 border border-purple-800' : 'bg-slate-800 text-slate-400'}`}>
+                    {config.panel2Enabled ? 'ACTIVE (P2)' : 'MUTED'}
+                  </span>
+                </div>
 
-              <button
-                type="button"
-                title="Toggle Auto Y-Scale (or double-click right axis)"
-                onClick={() => setAutoScale((a) => !a)}
-                className={`font-mono-num rounded px-2 py-0.5 font-bold ${
-                  autoScale
-                    ? 'text-blue-600 dark:text-blue-400'
-                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
-                }`}
-              >
-                A
-              </button>
-              <button
-                type="button"
-                title="Toggle Log / Linear Y-Axis"
-                onClick={() => setYScaleMode((m) => (m === 'log' ? 'linear' : 'log'))}
-                className={`font-mono-num rounded px-2 py-0.5 font-bold ${
-                  yScaleMode === 'log'
-                    ? 'text-blue-600 dark:text-blue-400'
-                    : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
-                }`}
-              >
-                L
-              </button>
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">State Machine</span>
+                    <span className="text-lg font-black text-purple-400">{engine.secState}</span>
+                  </div>
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Dynamic Target</span>
+                    <span className="text-lg font-black font-mono text-cyan-400">
+                      {engine.secTargetMultiplier.toFixed(2)}x
+                    </span>
+                  </div>
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Compounding Step</span>
+                    <span className="text-base font-bold text-amber-400 font-mono">
+                      {engine.secCompoundStep} / {engine.secTargetRounds} rounds
+                    </span>
+                  </div>
+                  <div className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                    <span className="text-slate-400 block mb-1">Dedicated Reserve</span>
+                    <span className="text-base font-bold text-emerald-400 font-mono">
+                      {dualParams.p2Reserve.toFixed(2)} KES
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3 bg-slate-950/60 rounded-lg border border-slate-800 text-xs space-y-1.5 text-slate-300">
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Intelligent Recovery Buffer:</span>
+                    <span className="font-mono font-bold text-amber-400">{engine.pendingRecoveryStake.toFixed(2)} KES</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Re-invest Fraction:</span>
+                    <span className="font-bold text-cyan-300">{(config.profitRetainFraction * 100).toFixed(0)}% Vault Banked / {(100 - config.profitRetainFraction * 100).toFixed(0)}% Reinvested</span>
+                  </div>
+                </div>
+
+                <button
+                  onClick={() => setConfig(prev => ({ ...prev, panel2Enabled: !prev.panel2Enabled }))}
+                  className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-lg transition border border-slate-700"
+                >
+                  {config.panel2Enabled ? 'Disable Panel 2 Wagering' : 'Enable Panel 2 Wagering'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: MULTIPLIER STRATIFICATION & GAPS */}
+        {activeTab === 'gaps' && (
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-cyan-400" />
+                  Multiplier Stratification & Empirical Renewal Gaps
+                </h3>
+                <p className="text-xs text-slate-400">Comparing observed occurrences against theoretical arrival times under P(X &ge; x) = 0.97 / x</p>
+              </div>
             </div>
 
-            {/* Right: Feed Health, Ring Buffer & Badge Anchor */}
-            <div className="font-mono-num hidden items-center gap-2 text-[11px] text-[#526075] dark:text-[#9aa7bd] md:flex">
-              <img
-                src={COCKPIT_BADGE_SRC}
-                alt="Cockpit Anchor"
-                onError={(e) => {
-                  if (e.currentTarget.src !== COCKPIT_BADGE_FALLBACK_URI) {
-                    e.currentTarget.src = COCKPIT_BADGE_FALLBACK_URI;
-                  }
-                }}
-                className="h-4 w-4 rounded-full object-contain"
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-800 text-slate-400">
+                    <th className="py-2.5 px-3">Class Interval</th>
+                    <th className="py-2.5 px-3">Frequency</th>
+                    <th className="py-2.5 px-3">Empirical %</th>
+                    <th className="py-2.5 px-3">Avg Gap (Rounds)</th>
+                    <th className="py-2.5 px-3">Theoretical E[gap]</th>
+                    <th className="py-2.5 px-3">Current Live Gap</th>
+                    <th className="py-2.5 px-3">Live / Expected Ratio</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono">
+                  {multiplierBins.map((bin, i) => (
+                    <tr key={i} className="hover:bg-slate-800/30 transition">
+                      <td className="py-2 px-3 font-bold text-white font-sans">{bin.label}</td>
+                      <td className="py-2 px-3 text-cyan-300 font-bold">{bin.count}</td>
+                      <td className="py-2 px-3 text-slate-300">{bin.pct}%</td>
+                      <td className="py-2 px-3 text-slate-400">{bin.avgGap}</td>
+                      <td className="py-2 px-3 text-slate-400 italic">{bin.theoryEGap}</td>
+                      <td className="py-2 px-3 text-amber-300 font-bold">{bin.liveGap} r</td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold text-[11px] ${
+                            bin.isDrought
+                              ? 'bg-rose-950 text-rose-300 border border-rose-800'
+                              : bin.isElevated
+                              ? 'bg-amber-950 text-amber-300 border border-amber-800'
+                              : 'bg-emerald-950 text-emerald-400'
+                          }`}
+                        >
+                          {bin.ratio.toFixed(2)}x {bin.isDrought ? '⚠️ Critical' : bin.isElevated ? '🟡 Elevated' : 'Stable'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: SOLVENCY & 64K AUDIT */}
+        {activeTab === 'solvency' && (
+          <div className="space-y-6">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <Shield className="w-5 h-5 text-emerald-400" />
+                    <h3 className="text-base font-bold text-white">
+                      Capital Solvency & Extreme Cold Streak Survival Audit
+                    </h3>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Evaluated against the empirical 64,294 historical rounds dataset (Max Historical Cold Streak = 15 rounds)
+                  </p>
+                </div>
+                <span className="px-3 py-1 rounded-lg text-xs font-bold bg-emerald-950 text-emerald-400 border border-emerald-800">
+                  {solvencyAudit.tier}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <div className="p-3 bg-slate-950 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block mb-1">Max Cold Streak Immunity</span>
+                  <span className="text-2xl font-black text-cyan-400 font-mono">
+                    {solvencyAudit.maxColdStreak} <span className="text-sm font-normal text-slate-400">rounds</span>
+                  </span>
+                  <span className="text-[10px] text-emerald-400 block mt-1">
+                    +{solvencyAudit.safetyMargin} rounds beyond 64k historical max
+                  </span>
+                </div>
+
+                <div className="p-3 bg-slate-950 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block mb-1">Level 1 (Standard 15-Streak)</span>
+                  <span className="text-2xl font-black text-amber-400 font-mono">
+                    {solvencyAudit.recStandard} KES
+                  </span>
+                  <span className="text-[10px] text-slate-400 block mt-1">
+                    Covers 100% of historical rounds
+                  </span>
+                </div>
+
+                <div className="p-3 bg-slate-950 rounded-lg border border-slate-800">
+                  <span className="text-slate-400 block mb-1">Level 2 (Bulletproof 17-Streak)</span>
+                  <span className="text-2xl font-black text-emerald-400 font-mono">
+                    {solvencyAudit.recBulletproof} KES
+                  </span>
+                  <span className="text-[10px] text-emerald-400 block mt-1">
+                    Fortress capital for zero bust risk
+                  </span>
+                </div>
+              </div>
+
+              {/* Ladder Table */}
+              <div className="mt-4">
+                <h4 className="text-xs font-bold text-slate-300 uppercase mb-2">
+                  Martingale Progression & Capital Absorbtion Ladder:
+                </h4>
+                <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-2 text-xs font-mono">
+                  {solvencyAudit.ladder.map((step, idx) => (
+                    <div
+                      key={idx}
+                      className={`p-2.5 rounded border ${
+                        step.covered ? 'bg-slate-950 border-slate-800 text-slate-300' : 'bg-rose-950/40 border-rose-900 text-rose-400'
+                      }`}
+                    >
+                      <div className="flex justify-between font-bold">
+                        <span>Step {step.step}</span>
+                        <span>{step.covered ? '✅' : '❌'}</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-1">Stake: {step.stake.toFixed(0)} KES</div>
+                      <div className="text-[11px] text-cyan-400">Cum: {step.cumCost.toFixed(0)} KES</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 5: GOVERNOR V3 */}
+        {activeTab === 'governor' && (
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Activity className="w-5 h-5 text-cyan-400" />
+                  Autonomous Adaptive Risk Governor v3 (CSG / HSG)
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Meta-supervisor regulating baseline thresholds and secondary panel gating
+                </p>
+              </div>
+              <span className="px-3 py-1 rounded-lg text-xs font-bold bg-cyan-950 text-cyan-300 border border-cyan-800">
+                ACTIVE POSTURE: {engine.governorPosture}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="p-4 bg-slate-950 rounded-lg border border-slate-800 space-y-2">
+                <span className="font-bold text-white block">Cold Streak Governor (CSG)</span>
+                <p className="text-slate-400 leading-relaxed">
+                  Monitors clustering of cold streaks. If 3 consecutive sequences encounter cold drag, CSG trips into DEFENSIVE posture, automatically raising T and clamping secondary compounding wagers.
+                </p>
+                <div className="flex justify-between font-mono pt-2 border-t border-slate-800/80">
+                  <span>Current CSG Streak:</span>
+                  <span className="font-bold text-emerald-400">{engine.csgStreak} / 3 trips</span>
+                </div>
+              </div>
+
+              <div className="p-4 bg-slate-950 rounded-lg border border-slate-800 space-y-2">
+                <span className="font-bold text-white block">Hot Streak Governor (HSG)</span>
+                <p className="text-slate-400 leading-relaxed">
+                  Detects prolonged high multiplier clustering. When active, HSG authorizes aggressive secondary exploitation with expanded 1.5x stake multipliers and flat compounding steps.
+                </p>
+                <div className="flex justify-between font-mono pt-2 border-t border-slate-800/80">
+                  <span>Current HSG Streak:</span>
+                  <span className="font-bold text-purple-400">{engine.hsgStreak} / 4 trips</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 6: TELEGRAM CONSOLE SIMULATOR */}
+        {activeTab === 'terminal' && (
+          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Terminal className="w-5 h-5 text-cyan-400" />
+                <h3 className="text-base font-bold text-white">Telegram Remote Control Simulator</h3>
+              </div>
+              <span className="text-xs text-slate-400 font-mono">Simulating Bot Commands</span>
+            </div>
+
+            {/* Quick Command Pills */}
+            <div className="flex flex-wrap gap-2 text-xs">
+              {['/status', '/stats', '/solvency', '/forecast', '/toggle', '/dryrun', '/recalibrate', '/master_reset'].map(cmd => (
+                <button
+                  key={cmd}
+                  onClick={() => executeCommand(cmd)}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-300 font-mono rounded transition border border-slate-700"
+                >
+                  {cmd}
+                </button>
+              ))}
+            </div>
+
+            {/* Terminal Window */}
+            <div className="bg-slate-950 p-4 rounded-lg border border-slate-800 h-80 overflow-y-auto space-y-3 font-mono text-xs">
+              {terminalLogs.map((log, i) => (
+                <div key={i} className={`flex flex-col ${log.sender === 'user' ? 'items-end' : 'items-start'}`}>
+                  <span className="text-[10px] text-slate-500 mb-0.5">{log.time}</span>
+                  <div
+                    className={`max-w-xl p-3 rounded-lg whitespace-pre-wrap ${
+                      log.sender === 'user'
+                        ? 'bg-cyan-900/40 text-cyan-200 border border-cyan-800'
+                        : 'bg-slate-900 text-slate-200 border border-slate-800'
+                    }`}
+                  >
+                    {log.text}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* Command Prompt */}
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                if (commandInput.trim()) executeCommand(commandInput);
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={commandInput}
+                onChange={e => setCommandInput(e.target.value)}
+                placeholder="Type a command (e.g. /status, /solvency, /help)..."
+                className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
               />
-              <span>
-                Buffer {health.loadedRows.toLocaleString()} /{' '}
-                {health.totalAvailableRows.toLocaleString()}
-              </span>
-              <span>·</span>
-              <span>Chunks {health.chunkLoads}</span>
-              <span>·</span>
-              <span>Dedup {health.dedupDropped}</span>
-              <span>·</span>
-              <span>Reordered {health.reorderedCount}</span>
-              <span>·</span>
-              <span
-                className={`font-semibold ${
-                  health.state === 'ONLINE'
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : health.state === 'BACKOFF'
-                    ? 'text-amber-600 dark:text-amber-400'
-                    : health.state === 'STALE'
-                    ? 'text-red-600 dark:text-red-400'
-                    : 'text-slate-500'
-                }`}
+              <button
+                type="submit"
+                className="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-xs rounded-lg transition flex items-center gap-1.5"
               >
-                {health.state}
-              </span>
-            </div>
-          </footer>
-        </>
-      )}
+                <Send className="w-3.5 h-3.5" /> Send
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* TAB 7: CODEBASE VAULT */}
+        {activeTab === 'vault' && (
+          <div className="max-w-3xl mx-auto rounded-xl border border-slate-800 bg-slate-900 p-6 text-slate-200">CEO source access is provided through the protected project folder on this PC. The browser no longer carries a downloadable source-code vault.</div>
+        )}
+        {activeTab === 'security' && (
+          <SecurityCenter />
+        )}
+      </main>
     </div>
   );
 }

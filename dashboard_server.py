@@ -1,0 +1,1167 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+F-35 TACTICAL COCKPIT DASHBOARD SERVER (UNIFIED PRODUCTION-GRADE)
+=================================================================
+Read-only signal publication and manual-copy observer server merging:
+- Multi-root auto-discovery + signal/status/tail-lock/hunter/fusion telemetry
+- Isolated SimulatedAccount observer ledger + Midnight reset
+- Local role-based login, signed sessions, and per-request authorization
+- Observer endpoints: /api/state, /api/events (SSE), /api/rounds,
+  /api/toggle_mode, /api/ack, /api/blackbox, /api/sessions, /api/debug, /api/info
+- Serves built React cockpit SPA from dist/ when available
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import json
+import time
+import threading
+from pathlib import Path
+from datetime import datetime, timezone
+from collections import OrderedDict, deque
+from typing import Dict, Any, Generator, List, Optional, Tuple
+
+from round_data_store import ROUND_DATA_STORE
+from runtime_paths import PROJECT_ROOT, config_path, rounds_path, status_path
+from security_manager import (
+    ROLE_PERMISSIONS,
+    allowed_roles,
+    audit_event,
+    audit_records,
+    current_user,
+    deactivate_user,
+    install_auth,
+    list_users,
+    provision_user,
+    user_count,
+)
+
+try:
+    from flask import Flask, Response, request, jsonify, send_from_directory, stream_with_context
+except ImportError:
+    Flask = None
+
+_SCRIPT_DIR = str(PROJECT_ROOT)
+
+
+def _load_local_dotenv() -> None:
+    for candidate in (".env", os.path.join(_SCRIPT_DIR, ".env")):
+        if os.path.isfile(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    for raw in f:
+                        line = raw.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        if k:
+                            os.environ.setdefault(k, v)
+            except Exception:
+                pass
+
+
+# runtime_paths loads the project-local .env before resolving runtime files.
+
+SIM_DEFAULT_BALANCE = 12500.0
+STATE_BASENAME = "betting_status.json"
+SIGNAL_BASENAME = "signal_state.json"
+ROUNDS_REL = os.path.join("round_data", "all_rounds.jsonl")
+SESSIONS_LEDGER_PATH = str(status_path("dashboard_sessions.jsonl"))
+ACKS_LEDGER_PATH = str(status_path("dashboard_acks.jsonl"))
+BLACKBOX_BUFFER_SIZE = 200
+SIGNAL_STALE_SECONDS = 20.0
+SIGNAL_FRESH_SECONDS = 120.0
+PORT = int(os.getenv("F35_DASH_PORT", "5000"))
+
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _utc_now_iso(timespec: str = "auto") -> str:
+    return datetime.now(timezone.utc).isoformat(timespec=timespec)
+
+
+def _expand_search_roots() -> List[str]:
+    return [str(PROJECT_ROOT)]
+
+
+def resolve_path(basename: str) -> Optional[str]:
+    """Resolve runtime files deterministically from explicit overrides or the project root."""
+    if basename == ROUNDS_REL:
+        return str(rounds_path())
+    env_names = {
+        STATE_BASENAME: ("F35_STATUS_FILE", "F35_STATUS_PATH"),
+        SIGNAL_BASENAME: ("F35_SIGNAL_FILE", "F35_SIGNAL_PATH"),
+        "tail_lock_alert.json": ("F35_TAIL_LOCK_FILE",),
+    }.get(basename, ())
+    return str(status_path(basename, env_names=env_names))
+
+class SimulatedAccount:
+    """
+    Isolated accounting layer for external human observer simulation.
+    Never modifies real bot balances.
+    """
+    def __init__(self, max_events: int = 5000):
+        self.lock = threading.Lock()
+        self.balance = SIM_DEFAULT_BALANCE
+        self.peak = SIM_DEFAULT_BALANCE
+        self.daily_profit = 0.0
+        self.daily_wins = 0
+        self.daily_losses = 0
+        self.last_reset_date = datetime.now(timezone.utc).date()
+        self.processed_events: OrderedDict = OrderedDict()
+        self.max_events = max_events
+
+    def _mark_processed(self, event_id: str) -> bool:
+        if event_id in self.processed_events:
+            return False
+        self.processed_events[event_id] = True
+        while len(self.processed_events) > self.max_events:
+            self.processed_events.popitem(last=False)
+        return True
+
+    def check_midnight_reset(self) -> bool:
+        today = datetime.now(timezone.utc).date()
+        if today > self.last_reset_date:
+            with self.lock:
+                self.balance = SIM_DEFAULT_BALANCE
+                self.peak = SIM_DEFAULT_BALANCE
+                self.daily_profit = 0.0
+                self.daily_wins = 0
+                self.daily_losses = 0
+                self.last_reset_date = today
+                self.processed_events.clear()
+            self._log_session_event({"event": "MIDNIGHT_RESET", "balance": self.balance})
+            return True
+        return False
+
+    def _log_session_event(self, event_data: dict):
+        try:
+            event_data["logged_at"] = _utc_now_iso()
+            with open(SESSIONS_LEDGER_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event_data) + "\n")
+        except Exception:
+            pass
+
+    def process_win(self, event_id: str, profit: float, panel: int = 1):
+        with self.lock:
+            if not self._mark_processed(event_id):
+                return
+            self.balance += profit
+            self.daily_profit += profit
+            self.daily_wins += 1
+            if self.balance > self.peak:
+                self.peak = self.balance
+        self._log_session_event({
+            "event": "WIN",
+            "event_id": event_id,
+            "panel": panel,
+            "profit": profit,
+            "balance": self.balance,
+        })
+
+    def process_loss(self, event_id: str, stake: float, panel: int = 1):
+        with self.lock:
+            if not self._mark_processed(event_id):
+                return
+            self.balance = max(0.0, self.balance - stake)
+            self.daily_profit -= stake
+            self.daily_losses += 1
+        self._log_session_event({
+            "event": "LOSS",
+            "event_id": event_id,
+            "panel": panel,
+            "stake": stake,
+            "balance": self.balance,
+        })
+
+    def to_dict(self) -> Dict[str, Any]:
+        with self.lock:
+            drawdown = 0.0
+            if self.peak > 0:
+                drawdown = max(0.0, ((self.peak - self.balance) / self.peak) * 100.0)
+            total = self.daily_wins + self.daily_losses
+            win_rate = (self.daily_wins / total * 100.0) if total > 0 else 0.0
+            return {
+                "balance": round(self.balance, 2),
+                "peak": round(self.peak, 2),
+                "daily_profit": round(self.daily_profit, 2),
+                "daily_wins": self.daily_wins,
+                "daily_losses": self.daily_losses,
+                "win_rate": round(win_rate, 1),
+                "drawdown": round(drawdown, 2),
+                "date": self.last_reset_date.isoformat(),
+            }
+
+
+sim_account = SimulatedAccount()
+blackbox_buffer: deque = deque(maxlen=BLACKBOX_BUFFER_SIZE)
+blackbox_lock = threading.Lock()
+
+
+def record_blackbox_signal(sig: dict):
+    with blackbox_lock:
+        blackbox_buffer.append(sig)
+
+
+def read_json_safe(filepath: Optional[str]) -> Dict[str, Any]:
+    if not filepath or not os.path.isfile(filepath):
+        return {}
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception as e:
+        return {"_read_error": str(e)}
+
+
+def read_rounds_with_total(limit: int = 100) -> Tuple[List[dict], int, Optional[str]]:
+    path = resolve_path(ROUNDS_REL)
+    if not path or not os.path.isfile(path):
+        return [], 0, path
+    snapshot = ROUND_DATA_STORE.snapshot(path, limit if limit > 0 else 2500)
+    total = int(snapshot["total"]) if snapshot["total_known"] else 0
+    return snapshot["rounds"], total, path
+
+
+def round_data_status(path: Optional[str]) -> dict:
+    if not path:
+        return {"total": 0, "total_known": True, "counting": False, "malformed": 0, "error": None}
+    return ROUND_DATA_STORE.snapshot(path, 1)
+
+
+def read_rounds(limit: int = 100) -> List[dict]:
+    records, _, _ = read_rounds_with_total(limit=limit)
+    return records
+
+
+def _f(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        if isinstance(val, str):
+            val = val.replace(",", "").replace("_", "").strip()
+        return float(val)
+    except Exception:
+        return default
+
+
+_PRIVATE_FIELD_PARTS = ("password", "token", "secret", "api_key", "cookie", "credential", "telegram", "chat_id", "user_id", "player_id", "account_id", "file_path", "config_path", "status_path", "signal_path", "db_path", "log_path", "cwd", "search_roots", "api_url", "remote_addr")
+
+
+def _public_telemetry(value: Any) -> Any:
+    """Remove credentials and workstation paths from operator telemetry payloads."""
+    if isinstance(value, dict):
+        return {key: _public_telemetry(item) for key, item in value.items()
+                if not any(part in str(key).lower() for part in _PRIVATE_FIELD_PARTS)
+                and str(key).lower() not in {"path", "status_file", "signal_file", "env_file", "config_file", "host", "hostname", "server_ip", "origin"}}
+    if isinstance(value, list):
+        return [_public_telemetry(item) for item in value]
+    if isinstance(value, tuple):
+        return [_public_telemetry(item) for item in value]
+    return value
+
+
+def _i(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except Exception:
+        return default
+
+
+def _parse_ts(ts: Any) -> Optional[float]:
+    if not ts:
+        return None
+    if isinstance(ts, (int, float)):
+        try:
+            return float(ts)
+        except Exception:
+            return None
+    s = str(ts).strip()
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            # Treat naive timestamps written locally in system timezone consistently
+            return dt.timestamp()
+        return dt.timestamp()
+    except Exception:
+        pass
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y%m%d_%H%M%S"):
+        try:
+            return datetime.strptime(s[:26], fmt).timestamp()
+        except Exception:
+            continue
+    return None
+
+
+def _normalize_action(raw: Any) -> str:
+    s = str(raw or "WAIT").strip().upper()
+    if s in ("BET", "WIN", "LOSS", "STOP", "WAIT", "FAILED_CLICK"):
+        return s
+    if s == "STANDBY":
+        return "WAIT"
+    if s in ("ALLOW", "ALLOW_REDUCED"):
+        return "BET"
+    return "WAIT"
+
+
+def read_tail_lock(signal: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    sig_tl = dict(signal["tail_lock"]) if (isinstance(signal, dict) and isinstance(signal.get("tail_lock"), dict)) else None
+    stale_fallback: Optional[Dict[str, Any]] = None
+    for name in ("tail_lock_alert.json", os.path.join("analysis_report", "tail_lock_alert.json")):
+        try:
+            p = resolve_path(name)
+            if not p:
+                p = name if os.path.isfile(name) else None
+            if not p or not os.path.isfile(p):
+                continue
+            age = time.time() - os.path.getmtime(p)
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+            data = dict(data)
+            data["file_age_s"] = round(age, 2)
+            if age > 45.0:
+                data["active"] = False
+                data["stale"] = True
+                if stale_fallback is None:
+                    stale_fallback = data
+                continue
+            return data
+        except Exception:
+            continue
+
+    if sig_tl is not None:
+        return sig_tl
+    if stale_fallback is not None:
+        return stale_fallback
+    return {"active": False}
+
+
+def check_staleness(sig: dict) -> Tuple[bool, Optional[float]]:
+    ts_epoch = _parse_ts((sig or {}).get("timestamp"))
+    if ts_epoch is None:
+        return True, None
+    age = max(0.0, time.time() - ts_epoch)
+    return age > SIGNAL_STALE_SECONDS, round(age, 2)
+
+
+def build_state() -> Dict[str, Any]:
+    sim_account.check_midnight_reset()
+    state_path = resolve_path(STATE_BASENAME)
+    signal_path = resolve_path(SIGNAL_BASENAME)
+    status = read_json_safe(state_path)
+    signal = read_json_safe(signal_path)
+    read_err = status.pop("_read_error", None) if isinstance(status, dict) else None
+    sig_err = signal.pop("_read_error", None) if isinstance(signal, dict) else None
+
+    strategy = status.get("strategy") if isinstance(status.get("strategy"), dict) else {}
+    cra_raw = status.get("capital_risk_authority")
+    cra = cra_raw if isinstance(cra_raw, dict) else {}
+    balance_block = status.get("balance") if isinstance(status.get("balance"), dict) else {}
+
+    has_live = bool(status) and not read_err and any(
+        k in status
+        for k in (
+            "dry_run_balance", "real_balance", "last_signal", "strategy",
+            "auto_bet_enabled", "last_updated", "dry_run", "total_equity",
+            "current_balance",
+        )
+    )
+
+    dry_run = bool(status.get("dry_run", True)) if has_live else True
+    sim_dict = sim_account.to_dict()
+
+    if has_live:
+        if dry_run:
+            bal = _f(
+                status.get("dry_run_balance"),
+                _f(balance_block.get("current"), _f(status.get("total_equity"), _f(status.get("current_balance"), 0.0))),
+            )
+            peak = _f(status.get("dry_run_peak_balance"), _f(status.get("peak_balance"), bal))
+            opening = _f(status.get("dry_run_opening_balance"), bal)
+        else:
+            bal = _f(
+                status.get("real_balance"),
+                _f(balance_block.get("current"), _f(status.get("total_equity"), _f(status.get("current_balance"), 0.0))),
+            )
+            peak = _f(status.get("peak_balance"), bal)
+            opening = _f(status.get("real_opening_balance"), bal)
+        data_source = "live"
+    else:
+        bal = sim_dict["balance"]
+        peak = sim_dict["peak"]
+        opening = SIM_DEFAULT_BALANCE
+        data_source = "no_status_file" if not state_path else "status_unreadable"
+
+    reserved_raw = _f(status.get("reserved_profits_banked"), _f(balance_block.get("reserved_profits_banked"), 0.0))
+    reserved = min(max(0.0, reserved_raw), max(0.0, bal))
+    accounting_warning = None
+    if reserved_raw < 0 or reserved_raw > max(0.0, bal) + 0.01:
+        accounting_warning = (
+            f"Stored banked reserve {reserved_raw:.2f} KES is outside the current "
+            f"equity range 0–{max(0.0, bal):.2f} KES; display is clamped pending ledger reconciliation."
+        )
+    # The reserve is a ring-fenced subset of equity. Derive available funds from
+    # the same canonical balance so consumers cannot add a duplicate reserve.
+    wagerable = round(max(0.0, bal - reserved), 2)
+    p2_budget = _f(status.get("p2_generation_budget"), _f(strategy.get("p2_generation_budget"), 0.0))
+    daily_profit = _f(strategy.get("profit"), _f(status.get("session_profit"), bal - opening if has_live and opening else sim_dict["daily_profit"]))
+    drawdown = 0.0
+    if peak > 0:
+        drawdown = max(0.0, ((peak - bal) / peak) * 100.0)
+
+    current_streak = _i(strategy.get("current_streak"), _i(status.get("current_streak"), 0))
+    current_T = _i(strategy.get("current_T"), _i(strategy.get("base_T"), _i(status.get("current_T"), 0)))
+    current_M = _i(strategy.get("current_M"), _i(strategy.get("base_M"), _i(status.get("current_M"), 0)))
+    martingale_step = _i(strategy.get("martingale_step"), _i(status.get("martingale_step"), 0))
+
+    status_sig = _normalize_action(status.get("last_signal"))
+    status_stake = _f(status.get("last_stake"), 0.0)
+    status_reason = str(status.get("last_reason") or "")
+    status_ts = _parse_ts(status.get("last_updated") or status.get("timestamp"))
+
+    sig_action_raw = signal.get("action") if signal else None
+    panel1 = signal.get("panel1") if isinstance(signal.get("panel1"), dict) else {}
+    panel2 = signal.get("panel2") if isinstance(signal.get("panel2"), dict) else {}
+    sig_ts = _parse_ts(signal.get("timestamp")) if signal else None
+    sig_mtime = None
+    if signal_path and os.path.isfile(signal_path):
+        try:
+            sig_mtime = os.path.getmtime(signal_path)
+        except Exception:
+            pass
+    effective_sig_ts = sig_ts or sig_mtime
+
+    signal_fresh = False
+    if effective_sig_ts:
+        signal_fresh = (time.time() - effective_sig_ts) <= SIGNAL_FRESH_SECONDS
+    elif signal and sig_action_raw:
+        signal_fresh = True
+
+    last_signal = status_sig
+    last_stake = status_stake
+    last_reason = status_reason
+    signal_source = "status"
+
+    if signal and not sig_err:
+        file_action = _normalize_action(sig_action_raw or panel1.get("action"))
+        file_stake = _f(signal.get("stake"), _f(panel1.get("stake"), 0.0))
+        should_prefer = (
+            file_action in ("BET", "WIN", "LOSS", "STOP")
+            or (signal_fresh and bool(file_action))
+            or bool(effective_sig_ts and status_ts and effective_sig_ts >= status_ts)
+            or bool(effective_sig_ts and not status_ts)
+        )
+        if should_prefer and file_action:
+            last_signal = file_action
+            if file_stake > 0 or file_action == "BET":
+                last_stake = file_stake if file_stake > 0 else last_stake
+            signal_source = "signal_state"
+            if not last_reason:
+                last_reason = f"signal_state: {file_action} panel={signal.get('panel', 1)}"
+
+    if not last_reason:
+        last_reason = (
+            "Status file not found — run dashboard from the bot folder or set F35_STATUS_FILE"
+            if data_source != "live"
+            else "Waiting for engine signal"
+        )
+
+    p1_action = _normalize_action(panel1.get("action") or (last_signal if signal.get("panel", 1) == 1 else "WAIT"))
+    p1_stake = _f(panel1.get("stake"), last_stake if signal.get("panel", 1) == 1 else 0.0)
+    p1_step = _i(panel1.get("step"), martingale_step)
+    p1_target = _f(panel1.get("target"), 2.0)
+    p2_action = _normalize_action(panel2.get("action") or "WAIT")
+    p2_stake = _f(panel2.get("stake"), _f(strategy.get("sec_current_stake"), 0.0))
+    p2_step = _i(panel2.get("step"), _i(strategy.get("sec_compound_step"), 0))
+    p2_target = _f(panel2.get("target"), _f(strategy.get("sec_target_multiplier"), 2.0))
+
+    hunter_raw = signal.get("hunter") if isinstance(signal.get("hunter"), dict) else {}
+    if not hunter_raw and isinstance(status.get("hunter"), dict):
+        hunter_raw = status.get("hunter") or {}
+    h_action = _normalize_action(hunter_raw.get("action") or hunter_raw.get("state") or "WAIT")
+    hunter_panel = {
+        "action": h_action,
+        "stake": _f(hunter_raw.get("stake"), 0.0),
+        "target": _f(hunter_raw.get("target"), 10.0),
+        "step": _i(hunter_raw.get("step"), 0),
+        "tier": str(hunter_raw.get("tier") or "A"),
+        "score": _f(hunter_raw.get("score"), 0.0),
+        "state": str(hunter_raw.get("state") or h_action or "IDLE"),
+        "transition": str(hunter_raw.get("transition") or ""),
+        "clock": str(hunter_raw.get("clock") or ""),
+        "shadow": bool(hunter_raw.get("shadow", True)),
+        "reason": str(hunter_raw.get("arm_reason") or hunter_raw.get("reason") or ""),
+        "budget_a": _f(hunter_raw.get("budget_a"), 0.0),
+        "budget_b": _f(hunter_raw.get("budget_b"), 0.0),
+    }
+
+    cra_action = cra.get("action") or status.get("cra_action") or "—"
+    cra_risk = cra.get("risk_level") or "—"
+    cra_max = _f(cra.get("max_stake"), 0.0)
+
+    rounds, total_rounds_count, _ = read_rounds_with_total(50)
+    recent_mults: List[float] = []
+    for r in rounds[-25:]:
+        m = r.get("crash_multiplier") or r.get("multiplier") or r.get("crash")
+        try:
+            recent_mults.append(round(float(m), 2))
+        except Exception:
+            pass
+
+    wins_count = _i(status.get("wins"), sim_dict["daily_wins"] if not has_live else 0)
+    losses_count = _i(status.get("losses"), sim_dict["daily_losses"] if not has_live else 0)
+    total_wl = wins_count + losses_count
+    win_rate = round((wins_count / total_wl) * 100.0, 1) if total_wl > 0 else sim_dict["win_rate"]
+
+    account = {
+        "balance": round(bal, 2),
+        "peak": round(peak, 2),
+        "opening": round(opening, 2),
+        "daily_profit": round(daily_profit, 2),
+        "daily_wins": wins_count,
+        "daily_losses": losses_count,
+        "win_rate": win_rate,
+        "drawdown": round(drawdown, 2),
+        "reserved_profits_banked": round(reserved, 2),
+        "wagerable": round(wagerable, 2),
+        "p2_generation_budget": round(p2_budget, 2),
+        "total_equity": round(bal, 2),
+        "equity_includes_banked_reserve": True,
+        "accounting_warning": accounting_warning,
+        "dry_run": dry_run,
+        "auto_bet_enabled": bool(status.get("auto_bet_enabled", False)) if has_live else False,
+        "last_signal": last_signal,
+        "last_stake": round(last_stake, 2),
+        "last_reason": last_reason,
+        "current_streak": current_streak,
+        "current_T": current_T,
+        "current_M": current_M,
+        "martingale_step": martingale_step if martingale_step else p1_step,
+        "active_bet_sequence": bool(strategy.get("active_bet_sequence", False)) or last_signal == "BET",
+        "sec_state": strategy.get("sec_state") or p2_action or "IDLE",
+        "sec_compound_step": p2_step,
+        "sec_target_rounds": _i(strategy.get("sec_target_rounds"), 0),
+        "sec_target_multiplier": p2_target,
+        "sec_current_stake": p2_stake,
+        "cra_action": cra_action,
+        "cra_risk_level": cra_risk,
+        "cra_max_stake": round(cra_max, 2),
+        "panels_count": _i(status.get("panels_count"), 0),
+        "last_updated": status.get("last_updated") or status.get("timestamp"),
+        "source": data_source,
+        "signal_source": signal_source,
+        "signal_fresh": signal_fresh,
+        "p1_action": p1_action,
+        "p1_stake": round(p1_stake, 2),
+        "p1_step": p1_step,
+        "p1_target": p1_target,
+        "p2_action": p2_action,
+        "p2_stake": round(p2_stake, 2),
+        "p2_step": p2_step,
+        "p2_target": p2_target,
+    }
+
+    game = {
+        "last_signal": last_signal,
+        "last_stake": round(last_stake, 2),
+        "last_reason": last_reason,
+        "current_streak": current_streak,
+        "current_T": current_T,
+        "current_M": current_M,
+        "martingale_step": account["martingale_step"],
+        "sec_state": account["sec_state"],
+        "sec_target_multiplier": p2_target,
+        "sec_current_stake": p2_stake,
+        "sec_compound_step": p2_step,
+        "sec_target_rounds": account["sec_target_rounds"],
+        "dry_run": dry_run,
+        "auto_bet_enabled": account["auto_bet_enabled"],
+        "cra_action": cra_action,
+        "panels_count": account["panels_count"],
+        "recent_multipliers": recent_mults,
+        "reserved_profits_banked": account["reserved_profits_banked"],
+        "wagerable": account["wagerable"],
+        "total_equity": account["total_equity"],
+        "equity_includes_banked_reserve": True,
+        "accounting_warning": account["accounting_warning"],
+        "p2_generation_budget": account["p2_generation_budget"],
+        "p1_action": p1_action,
+        "p1_stake": round(p1_stake, 2),
+        "p2_action": p2_action,
+        "p2_stake": round(p2_stake, 2),
+        "signal_source": signal_source,
+        "signal_fresh": signal_fresh,
+        "round_number": _i(signal.get("round_number"), 0),
+    }
+
+    tail_lock = read_tail_lock(signal)
+    fusion_block = status.get("fusion") if isinstance(status.get("fusion"), dict) else (signal.get("fusion") if isinstance(signal.get("fusion"), dict) else {})
+    intelligence_block = status.get("intelligence") if isinstance(status.get("intelligence"), dict) else (signal.get("intelligence") if isinstance(signal.get("intelligence"), dict) else {})
+    settlement_guard_block = status.get("settlement_guard") if isinstance(status.get("settlement_guard"), dict) else {}
+
+    status_age = None
+    signal_age = None
+    status_mtime_iso = None
+    try:
+        if state_path and os.path.isfile(state_path):
+            mt = os.path.getmtime(state_path)
+            status_age = round(max(0.0, time.time() - mt), 2)
+            status_mtime_iso = datetime.fromtimestamp(mt, tz=timezone.utc).isoformat(timespec="seconds")
+    except Exception:
+        pass
+    try:
+        if signal_path and os.path.isfile(signal_path):
+            mt = os.path.getmtime(signal_path)
+            signal_age = round(max(0.0, time.time() - mt), 2)
+    except Exception:
+        pass
+
+    sig_stale, sig_parsed_age = check_staleness(signal)
+    if signal_age is None:
+        signal_age = sig_parsed_age
+
+    status_stale = bool(status_age is not None and status_age > 45.0)
+    if status_stale and data_source == "live":
+        data_source = "live_stale"
+        account["source"] = data_source
+
+    live_status = status if has_live else {}
+    return {
+        "ok": True,
+        "account": account,
+        "sim_account": sim_dict,
+        "game": game,
+        "data_source": data_source,
+        "signal_source": signal_source,
+        "signal_fresh": signal_fresh,
+        "signal_stale": sig_stale,
+        "status_age_seconds": status_age,
+        "signal_age_seconds": signal_age,
+        "status_mtime": status_mtime_iso,
+        "status_stale": status_stale,
+        "betting_status": live_status,
+        "status": live_status,
+        "signal": signal,
+        "hunter": hunter_panel,
+        "tail_lock": tail_lock,
+        "fusion": fusion_block,
+        "intelligence": intelligence_block,
+        "settlement_guard": settlement_guard_block,
+        "last_round": rounds[-1] if rounds else None,
+        "total_rounds": total_rounds_count,
+        "total_rounds_recorded": total_rounds_count,
+        "dry_run": dry_run,
+        "auto_bet_enabled": account["auto_bet_enabled"],
+        "timestamp": _utc_now_iso(timespec="seconds"),
+    }
+
+
+def create_app():
+    if Flask is None:
+        return None
+    dist_dir = os.path.join(_SCRIPT_DIR, "dist")
+    has_dist = os.path.exists(dist_dir) and os.path.exists(os.path.join(dist_dir, "index.html"))
+
+    app = Flask(
+        __name__,
+        static_folder=os.path.join(dist_dir, "assets") if has_dist else None,
+        static_url_path="/assets" if has_dist else None,
+    )
+    install_auth(app, service_name="cockpit", dashboard_port=PORT)
+
+    @app.get("/login")
+    def login_page():
+        next_url = request.args.get("next", "")
+        next_json = json.dumps(next_url).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        return Response(f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>The Cockpit sign in</title>
+<style>body{{margin:0;background:#07111f;color:#e2e8f0;font:15px Segoe UI,Arial;display:grid;min-height:100vh;place-items:center}}main{{width:min(390px,90vw);padding:30px;background:#111c2d;border:1px solid #334155;border-radius:16px}}h1{{margin:0 0 8px;color:#67e8f9}}label{{display:block;margin-top:16px;color:#cbd5e1}}input{{box-sizing:border-box;width:100%;padding:12px;margin-top:6px;border-radius:8px;border:1px solid #475569;background:#020617;color:white}}button{{margin-top:20px;width:100%;padding:12px;background:#0891b2;border:0;border-radius:8px;color:white;font-weight:700;cursor:pointer}}#message{{margin-top:14px;color:#fbbf24;line-height:1.5}}</style></head><body><main><h1>THE COCKPIT</h1><div>Local account sign in</div><form id="login"><label>Username<input name="username" autocomplete="username" required></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label><button>Sign in</button></form><div id="message" role="status"></div></main>
+<script>const next={next_json};fetch('/auth/me').then(r=>r.json()).then(x=>{{if(x.setup_required)document.getElementById('message').textContent='No accounts exist yet. In the project terminal run: python security_manager.py create-user --username YOUR_NAME --role ceo';}});document.getElementById('login').addEventListener('submit',async e=>{{e.preventDefault();const f=new FormData(e.currentTarget);const r=await fetch('/auth/login',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{username:f.get('username'),password:f.get('password'),next}})}});const d=await r.json();if(r.ok)location.href=d.next;else document.getElementById('message').textContent=d.error||'Sign in failed';}});</script></body></html>''', mimetype="text/html")
+
+    @app.get("/healthz")
+    def healthz():
+        feed_path = resolve_path(ROUNDS_REL)
+        feed_status = round_data_status(feed_path)
+        return jsonify({
+            "status": "ok",
+            "round_feed_available": bool(feed_path and os.path.isfile(feed_path)),
+            "round_indexing": bool(feed_status.get("counting")),
+            "round_total_known": bool(feed_status.get("total_known")),
+            "timestamp": _utc_now_iso(),
+        })
+
+    @app.after_request
+    def add_cors_headers(response):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        if request.path.startswith(("/login", "/auth/")):
+            response.headers["X-Frame-Options"] = "DENY"
+        else:
+            response.headers["Content-Security-Policy"] = "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.route("/")
+    def index():
+        if has_dist:
+            return send_from_directory(dist_dir, "index.html")
+        return """<!DOCTYPE html>
+<html>
+<head>
+    <title>F-35 Tactical Cockpit Dashboard</title>
+    <link rel="icon" type="image/png" href="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png" />
+    <meta http-equiv="refresh" content="2">
+    <style>
+        body { background: #0a0e17; color: #00ffcc; font-family: 'Consolas', monospace; padding: 30px; }
+        .card { background: #111927; border: 1px solid #00ffcc; border-radius: 8px; padding: 20px; max-width: 800px; margin: auto; }
+        .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; }
+        .brand img { width: 52px; height: 52px; border-radius: 50%; border: 2px solid #00d4ff; object-fit: cover; }
+        h1 { color: #00ffcc; margin: 0; }
+        .tagline { color: #ff0055; font-weight: bold; }
+        a { color: #00e5ff; text-decoration: none; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <div class="brand">
+            <img src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png" alt="The Cockpit Badge" />
+            <h1>F-35 TACTICAL COCKPIT DASHBOARD</h1>
+        </div>
+        <p class="tagline">WE LOCK. WE STRIKE. IT NEVER ESCAPES.</p>
+        <p>Telemetry API Server is <strong>ONLINE</strong>.</p>
+        <p>Available Endpoints: <a href="/api/state">/api/state</a> | <a href="/api/debug">/api/debug</a> | <a href="/api/events">/api/events (SSE)</a> | <a href="/api/sessions">/api/sessions</a></p>
+    </div>
+</body>
+</html>""", 200, {"Content-Type": "text/html"}
+
+    @app.route("/api/info")
+    @allowed_roles("ceo")
+    def info():
+        return jsonify({
+            "status": "online",
+            "system": "F-35 Cockpit Unified Observer",
+            "tagline": "WE LOCK. WE STRIKE. IT NEVER ESCAPES.",
+            "auth_protected": True,
+            "role_based": True,
+            "endpoints": ["/api/state", "/api/events", "/api/rounds", "/api/toggle_mode", "/api/ack", "/api/blackbox", "/api/sessions"],
+        })
+
+    @app.route("/api/state")
+    def state():
+        try:
+            return jsonify(_public_telemetry(build_state()))
+        except Exception as e:
+            return jsonify({"ok": False, "error": "Telemetry state is temporarily unavailable.", "timestamp": _utc_now_iso(timespec="seconds")}), 500
+
+    @app.route("/api/debug")
+    @allowed_roles("ceo")
+    def api_debug():
+        sp = resolve_path(STATE_BASENAME)
+        sigp = resolve_path(SIGNAL_BASENAME)
+        status = read_json_safe(sp)
+        signal = read_json_safe(sigp)
+        sample = build_state()
+        return jsonify({
+            "cwd": os.getcwd(),
+            "script_dir": _SCRIPT_DIR,
+            "status_file": sp,
+            "status_exists": bool(sp and os.path.isfile(sp)),
+            "status_age_seconds": sample.get("status_age_seconds"),
+            "status_size": os.path.getsize(sp) if sp and os.path.isfile(sp) else 0,
+            "signal_file": sigp,
+            "signal_exists": bool(sigp and os.path.isfile(sigp)),
+            "signal_age_seconds": sample.get("signal_age_seconds"),
+            "signal_action": signal.get("action") if isinstance(signal, dict) else None,
+            "status_last_signal": status.get("last_signal") if isinstance(status, dict) else None,
+            "fused_signal": sample.get("game", {}).get("last_signal"),
+            "signal_source": sample.get("signal_source"),
+            "data_source": sample.get("data_source"),
+            "tail_lock_active": bool((sample.get("tail_lock") or {}).get("active")),
+            "hunter_state": (sample.get("hunter") or {}).get("state"),
+            "search_roots": _expand_search_roots()[:12],
+        })
+
+    images_dir = os.path.join(_SCRIPT_DIR, "src", "assets", "images")
+    dist_assets_dir = os.path.join(dist_dir, "assets")
+
+    @app.route("/src/assets/images/<path:filename>")
+    @app.route("/assets/images/<path:filename>")
+    def serve_src_images(filename):
+        if os.path.exists(images_dir) and os.path.exists(os.path.join(images_dir, filename)):
+            return send_from_directory(images_dir, filename)
+        if os.path.exists(dist_assets_dir):
+            base_prefix = filename.split(".")[0]
+            for f in os.listdir(dist_assets_dir):
+                if base_prefix in f:
+                    return send_from_directory(dist_assets_dir, f)
+        return jsonify({"error": "image not found"}), 404
+
+    aistudio_public_dir = os.path.join(_SCRIPT_DIR, "public", "assets", "aistudio")
+    aistudio_dist_dir = os.path.join(dist_dir, "assets", "aistudio")
+
+    @app.route("/assets/aistudio/<path:filename>")
+    @app.route("/public/assets/aistudio/<path:filename>")
+    def serve_aistudio_assets(filename):
+        if os.path.exists(aistudio_public_dir) and os.path.exists(os.path.join(aistudio_public_dir, filename)):
+            return send_from_directory(aistudio_public_dir, filename)
+        if os.path.exists(aistudio_dist_dir) and os.path.exists(os.path.join(aistudio_dist_dir, filename)):
+            return send_from_directory(aistudio_dist_dir, filename)
+        return jsonify({"error": "asset not found"}), 404
+
+    @app.route("/api/rounds", methods=["GET", "POST"])
+    def api_rounds():
+        if request.method == "POST":
+            identity = current_user() or {}
+            if identity.get("role") not in ("ceo", "supervisor"):
+                return jsonify({"error": "forbidden"}), 403
+            try:
+                if os.getenv("F35_ALLOW_TEST_ROUND_INGEST", "false").lower() != "true":
+                    return jsonify({"error": "Manual test-round ingestion is disabled. Set F35_ALLOW_TEST_ROUND_INGEST=true only for local simulation."}), 403
+                data = request.get_json(force=True) or {}
+                tail, total_count, resolved_jsonl = read_rounds_with_total(limit=1)
+                next_r = data.get("round_number") or (tail[-1]["round_number"] + 1 if tail and "round_number" in tail[-1] else total_count + 1)
+                crash = float(data.get("crash_multiplier") or data.get("crash") or 1.0)
+                now_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                new_round = {
+                    "round_number": next_r,
+                    "timestamp": now_str,
+                    "crash_multiplier": crash,
+                    "round_duration_seconds": float(data.get("round_duration_seconds", round(crash * 1.5, 1))),
+                    "total_bets_placed": int(data.get("total_bets_placed", 1450)),
+                    "bets_won": int(data.get("bets_won", 650 if crash >= 2.0 else 120)),
+                    "bets_lost": int(data.get("bets_lost", 800 if crash >= 2.0 else 1330)),
+                }
+                jsonl_path = resolved_jsonl or os.path.join(_SCRIPT_DIR, ROUNDS_REL)
+                os.makedirs(os.path.dirname(jsonl_path), exist_ok=True)
+                with open(jsonl_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(new_round) + "\n")
+
+                sig_path = resolve_path(SIGNAL_BASENAME) or os.path.join(_SCRIPT_DIR, SIGNAL_BASENAME)
+                sig_data = {
+                    "action": "WIN" if crash >= 2.0 else "LOSS",
+                    "panel": 1,
+                    "round_number": next_r,
+                    "multiplier": crash,
+                    "stake": 2.0,
+                    "target": 2.0,
+                    "timestamp": _utc_now_iso(),
+                }
+                with open(sig_path, "w", encoding="utf-8") as f:
+                    json.dump(sig_data, f, indent=2)
+
+                return jsonify({"success": True, "round": new_round})
+            except Exception as e:
+                return jsonify({"error": str(e)}), 400
+
+        try:
+            limit_param = request.args.get("limit")
+            limit = max(1, min(5000, int(limit_param))) if limit_param else 0
+        except Exception:
+            limit = 0
+        rounds, total_count, resolved_jsonl = read_rounds_with_total(limit=limit)
+        feed_status = round_data_status(resolved_jsonl)
+        return jsonify({
+            "rounds": _public_telemetry(rounds),
+            "total": total_count,
+            "totalKnown": feed_status.get("total_known", False),
+            "indexing": feed_status.get("counting", False),
+            "malformedRecords": feed_status.get("malformed", 0),
+            "dataError": bool(feed_status.get("error")),
+            "liveFeedActive": bool(resolved_jsonl and os.path.exists(resolved_jsonl)),
+            "timestamp": _utc_now_iso(),
+        })
+
+    @app.route("/api/toggle_mode", methods=["POST"])
+    @allowed_roles("ceo", "supervisor")
+    def api_toggle_mode():
+        try:
+            data = request.get_json(force=True) or {}
+            status_path = resolve_path(STATE_BASENAME) or os.path.join(_SCRIPT_DIR, STATE_BASENAME)
+            status_data = read_json_safe(status_path)
+            new_dry = data.get("dry_run")
+            if new_dry is None:
+                new_dry = not status_data.get("dry_run", True)
+            if not bool(new_dry) and os.getenv("F35_ALLOW_LIVE_MODE", "false").lower() != "true":
+                return jsonify({"error": "Live mode switching is disabled. Set F35_ALLOW_LIVE_MODE=true in the local environment to opt in."}), 403
+            status_data["dry_run"] = bool(new_dry)
+            status_data["last_updated"] = _utc_now_iso()
+            with open(status_path, "w", encoding="utf-8") as f:
+                json.dump(status_data, f, indent=4)
+
+            cfg_path = str(config_path())
+            if os.path.exists(cfg_path):
+                import re
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                content = re.sub(r"dry_run:\s*(true|false)", f"dry_run: {str(bool(new_dry)).lower()}", content)
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+
+            return jsonify({
+                "success": True,
+                "dry_run": bool(new_dry),
+                "mode": "DRY_RUN_SIMULATION" if new_dry else "LIVE_MONEY_MODE",
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+    @app.route("/api/sessions")
+    @allowed_roles("ceo", "supervisor")
+    def get_sessions():
+        limit = min(500, int(request.args.get("limit", 100)))
+        records = []
+        if os.path.exists(SESSIONS_LEDGER_PATH):
+            try:
+                with open(SESSIONS_LEDGER_PATH, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            records.append(json.loads(line))
+            except Exception:
+                pass
+        return jsonify({
+            "sessions": records[-limit:],
+            "total_records": len(records),
+        })
+
+    @app.route("/api/ack", methods=["POST"])
+    def ack_signal():
+        try:
+            data = request.get_json(force=True) or {}
+            round_no = data.get("round_number", 0)
+            panel = data.get("panel", 1)
+            ack_record = {
+                "round_number": round_no,
+                "panel": panel,
+                "ack_timestamp": _utc_now_iso(),
+                "observer_ip": request.remote_addr,
+            }
+            with open(ACKS_LEDGER_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(ack_record) + "\n")
+            return jsonify({"status": "acknowledged", "round_number": round_no})
+        except Exception as e:
+            return jsonify({"status": "error", "message": str(e)}), 400
+
+    @app.route("/api/blackbox")
+    def get_blackbox():
+        with blackbox_lock:
+            return jsonify({
+                "signals": _public_telemetry(list(blackbox_buffer)),
+                "count": len(blackbox_buffer),
+            })
+
+    @app.route("/api/events")
+    def events_stream():
+        def generate() -> Generator[str, None, None]:
+            last_sig_time = None
+            last_auth_check = 0.0
+            while True:
+                try:
+                    now = time.monotonic()
+                    if now - last_auth_check >= 15:
+                        if not current_user():
+                            break
+                        last_auth_check = now
+                    payload = _public_telemetry(build_state())
+                    sig = payload.get("signal") or {}
+                    curr_sig_time = sig.get("timestamp")
+                    if curr_sig_time and curr_sig_time != last_sig_time:
+                        last_sig_time = curr_sig_time
+                        record_blackbox_signal(sig)
+                        action = str(sig.get("action") or "").upper()
+                        panel = _i(sig.get("panel"), 1)
+                        event_id = f"{sig.get('round_number', 0)}_{panel}_{curr_sig_time}"
+                        if action == "WIN":
+                            sim_account.process_win(event_id, _f(sig.get("profit"), 0.0), panel=panel)
+                        elif action == "LOSS":
+                            sim_account.process_loss(event_id, _f(sig.get("stake"), 0.0), panel=panel)
+                        payload["sim_account"] = sim_account.to_dict()
+                    yield f"data: {json.dumps(payload)}\n\n"
+                except Exception as e:
+                    yield f"data: {json.dumps({'ok': False, 'error': str(e)})}\n\n"
+                time.sleep(0.5)
+
+        return Response(stream_with_context(generate()), mimetype="text/event-stream")
+
+    @app.get("/api/security/summary")
+    def security_summary():
+        identity = current_user() or {}
+        return jsonify({"user": identity, "permissions": sorted(ROLE_PERMISSIONS.get(identity.get("role"), set())), "active_accounts": user_count(), "local_only": True})
+
+    @app.get("/api/security/users")
+    @app.get("/api/security/audit")
+    @allowed_roles("ceo")
+    def security_admin_data():
+        if request.path.endswith("/users"):
+            return jsonify({"users": list_users()})
+        return jsonify({"events": audit_records(request.args.get("limit", 100))})
+
+    @app.post("/api/security/users")
+    @allowed_roles("ceo")
+    def security_create_user():
+        payload = request.get_json(silent=True) or {}
+        username, password, role = (str(payload.get(k, "")).strip() for k in ("username", "password", "role"))
+        identity = current_user() or {}
+        if username.casefold() == str(identity.get("username", "")).casefold() and role != "ceo":
+            return jsonify({"error": "The active CEO cannot demote their own account."}), 400
+        try:
+            provision_user(username, password, role)
+        except (ValueError, OSError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        audit_event(identity.get("username"), identity.get("role"), "account_created", {"username": username, "role": role})
+        return jsonify({"created": True}), 201
+
+    @app.post("/api/security/users/<username>/disable")
+    @allowed_roles("ceo")
+    def security_disable_user(username: str):
+        identity = current_user() or {}
+        if username.casefold() == str(identity.get("username", "")).casefold():
+            return jsonify({"error": "You cannot disable your own account."}), 400
+        try:
+            deactivate_user(username)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"disabled": True})
+
+    @app.route("/api/admin/settings", methods=["GET", "PUT"])
+    @allowed_roles("ceo", "supervisor")
+    def admin_settings():
+        cfg = config_path()
+        env_file = Path(_SCRIPT_DIR) / ".env"
+        if request.method == "GET":
+            raw_env = env_file.read_text(encoding="utf-8") if env_file.is_file() else ""
+            masked_lines = []
+            secret_markers = ("TOKEN", "PASSWORD", "PASS", "SECRET", "KEY", "COOKIE", "CREDENTIAL", "AUTH")
+            for raw_line in raw_env.splitlines():
+                stripped = raw_line.strip()
+                if stripped and not stripped.startswith("#") and "=" in stripped:
+                    k, v = raw_line.split("=", 1)
+                    ku = k.strip().upper()
+                    if any(marker in ku for marker in secret_markers) and v.strip().strip('"').strip("'"):
+                        masked_lines.append(f'{k.strip()}="***REDACTED***"')
+                        continue
+                masked_lines.append(raw_line)
+            return jsonify({
+                "config_text": cfg.read_text(encoding="utf-8") if cfg.is_file() else "",
+                "env_text": "\n".join(masked_lines),
+            })
+        payload = request.get_json(silent=True) or {}
+        updates = ((cfg, payload.get("config_text")), (env_file, payload.get("env_text")))
+        if any(not isinstance(content, str) or len(content.encode("utf-8")) > 1024 * 1024 for _, content in updates):
+            return jsonify({"error": "Settings must be text no larger than 1 MiB."}), 400
+        try:
+            import yaml
+            parsed_config = yaml.safe_load(payload["config_text"])
+            if not isinstance(parsed_config, dict):
+                raise ValueError("Configuration root must be a YAML mapping.")
+        except Exception as exc:
+            return jsonify({"error": f"Configuration was not saved: invalid YAML ({exc})."}), 400
+        allowed_env = {
+            "GEMINI_API_KEY", "APP_URL", "F35_DASH_PORT", "F35_DASH_HOST", "F35_DASH_USER", "F35_DASH_PASS", "F35_VITE_PORT",
+            "F35_PROJECT_ROOT", "F35_CONFIG_FILE",
+            "F35_DATA_DIR", "F35_DB_PATH", "F35_STATUS_DIR", "F35_STATUS_PATH",
+            "F35_SIGNAL_PATH", "F35_ROUNDS_FILE", "AVIATOR_JSONL_PATH",
+            "F35_MANUAL_JSONL_PATH", "F35_ALLOW_TEST_ROUND_INGEST",
+            "F35_TAIL_LOCK_FILE", "CHARTPRO_PORT", "F35_CHART_LIVE_PORT",
+            "AVIATOR_REFRESH_MS", "AVIATOR_HEAVY_REFRESH_MS", "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_CHAT_ID", "TELEGRAM_ENABLED", "COCKPIT_NET_PROBE",
+            "F35_LIVE_DASH_REFRESH_MS",
+        }
+        seen_env: set[str] = set()
+        for line_number, raw_line in enumerate(payload["env_text"].splitlines(), 1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "=" not in line:
+                return jsonify({"error": f".env line {line_number} must use KEY=VALUE format."}), 400
+            key = line.split("=", 1)[0].strip()
+            env_value = line.split("=", 1)[1].strip().strip('"').strip("'")
+            if not key.replace("_", "").isalnum() or key[0].isdigit():
+                return jsonify({"error": f".env line {line_number} has an invalid variable name."}), 400
+            if key.upper() not in allowed_env:
+                return jsonify({"error": f"{key} is not an approved Cockpit setting."}), 400
+            if key.upper() == "F35_DASH_HOST" and env_value not in ("127.0.0.1", "localhost"):
+                return jsonify({"error": "F35_DASH_HOST must remain localhost or 127.0.0.1."}), 400
+            if key.upper() == "F35_PROJECT_ROOT" and env_value:
+                if Path(env_value).expanduser().resolve() != Path(_SCRIPT_DIR).resolve():
+                    return jsonify({"error": "F35_PROJECT_ROOT must stay on this project folder."}), 400
+            if key.upper() == "F35_CONFIG_FILE" and env_value:
+                try:
+                    Path(env_value).expanduser().resolve().relative_to(Path(_SCRIPT_DIR).resolve())
+                except ValueError:
+                    return jsonify({"error": "F35_CONFIG_FILE must point inside the project folder."}), 400
+            if key.upper() in seen_env:
+                return jsonify({"error": f".env variable {key} appears more than once."}), 400
+            seen_env.add(key.upper())
+        existing_env: dict[str, str] = {}
+        if env_file.is_file():
+            for existing_line in env_file.read_text(encoding="utf-8").splitlines():
+                s = existing_line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    ek, ev = existing_line.split("=", 1)
+                    existing_env[ek.strip().upper()] = ev
+        restored_env_lines: list[str] = []
+        for raw_line in payload["env_text"].splitlines():
+            s = raw_line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                ek, ev = raw_line.split("=", 1)
+                if ev.strip().strip('"').strip("'") == "***REDACTED***" and ek.strip().upper() in existing_env:
+                    restored_env_lines.append(f"{ek.strip()}={existing_env[ek.strip().upper()]}")
+                    continue
+            restored_env_lines.append(raw_line)
+        final_env_text = "\n".join(restored_env_lines)
+        updates = ((cfg, payload.get("config_text")), (env_file, final_env_text))
+        try:
+            if cfg.is_symlink() or env_file.is_symlink():
+                return jsonify({"error": "Refusing to replace settings files that are symbolic links."}), 400
+            backups = Path(_SCRIPT_DIR) / ".security" / "settings-backup"
+            backups.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            staged = []
+            for target, content in updates:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_file():
+                    import shutil
+                    shutil.copy2(target, backups / f"{stamp}-{target.name}.bak")
+                temporary = target.with_name(target.name + f".{stamp}.pending")
+                temporary.write_text(content, encoding="utf-8", newline="\n")
+                staged.append((target, temporary))
+            for target, temporary in staged:
+                os.replace(temporary, target)
+        except OSError:
+            return jsonify({"error": "Settings could not be saved. Check project folder permissions."}), 500
+        identity = current_user() or {}
+        audit_event(identity.get("username"), identity.get("role"), "settings_updated", {"files": [cfg.name, ".env"]})
+        return jsonify({"saved": True, "restart_required": True})
+
+    return app
+
+
+if __name__ == "__main__":
+    host = loopback_host(os.getenv("F35_DASH_HOST", "127.0.0.1"))
+    print("=" * 68)
+    print("  F-35 TACTICAL COCKPIT DASHBOARD SERVER (UNIFIED PRODUCTION-GRADE)")
+    print("  Tagline: 'WE LOCK. WE STRIKE. IT NEVER ESCAPES.'")
+    print("  Auth: local accounts and roles are enforced across all dashboards")
+    print(f"  Project this dashboard on your big screen: http://{host}:{PORT}")
+    print("=" * 68)
+    app = create_app()
+    if app:
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise RuntimeError("The desktop cockpit only supports loopback binding; do not expose it to a network.")
+        app.run(host=host, port=PORT, threaded=True, use_reloader=False)

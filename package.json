@@ -1,5 +1,5 @@
 {
-  "name": "react-example",
+  "name": "thecockpit_f35",
   "private": true,
   "version": "0.0.0",
   "type": "module",
@@ -7,8 +7,11 @@
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "node -e \"for (const p of ['dist','server.js']) require('fs').rmSync(p, {recursive:true, force:true})\"",
+    "lint": "tsc --noEmit",
+    "quality:rounds": "python analyze_round_data_quality.py",
+    "start:cockpit": "python cockpit_launcher.py",
+    "analyze:entries": "python analyze_entry_signals.py"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

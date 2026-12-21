@@ -1,0 +1,5697 @@
+#!/usr/bin/env python3
+"""
+STREAK DASHBOARD PRO — merged & hardened.
+Includes Streak Transition Matrix & Entry Advisor (Markov-based).
+"""
+
+import os
+import sys
+import json
+import csv
+import threading
+import traceback
+import time
+import logging
+from datetime import datetime
+from collections import Counter
+import math
+import random
+from collections import deque, defaultdict
+from typing import Optional, List, Dict, Tuple, Any, Union
+
+logger = logging.getLogger("AGMEngine")
+
+# ── AGM Logging paths ─────────────────────────────────────────────────────────
+BETS_LOG_PATH  = "bets_crash.csv"
+PRED_LOG_PATH  = "predictions_crash.csv"
+
+def _append_csv(path: str, row: dict, header: list):
+    """Append one row to a CSV, writing header on first use."""
+    exists = os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        import csv as _csv
+        w = _csv.DictWriter(f, fieldnames=header)
+        if not exists:
+            w.writeheader()
+        w.writerow(row)
+
+# ── Manual-mode CLI flag ──────────────────────────────────────────────────
+# Run:   python chartlivepro3.py          → auto mode (reads scraper JSONL)
+# Run:   python chartlivepro3.py --manual → manual mode (browser entry panel)
+MANUAL_MODE: bool = "--manual" in sys.argv
+
+try:
+    import pandas as pd
+    import numpy as np
+    import dash
+    from dash import dcc, html, Input, Output, State
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+except ImportError:
+    class _DummyPD:
+        class DataFrame:
+            def __init__(self, *args, **kwargs):
+                pass
+        class Series:
+            def __init__(self, *args, **kwargs):
+                pass
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: None
+    pd = _DummyPD()
+    np = None
+    
+    class _DummyComponent:
+        def __init__(self, *args, **kwargs):
+            pass
+        def __call__(self, *args, **kwargs):
+            return self
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: self
+
+    class _DummyDashModule:
+        Dash = _DummyComponent
+        dcc = _DummyComponent()
+        html = _DummyComponent()
+        Input = _DummyComponent()
+        Output = _DummyComponent()
+        State = _DummyComponent()
+        def __getattr__(self, name):
+            return _DummyComponent()
+
+    dash = _DummyDashModule()
+    dcc = dash.dcc
+    html = dash.html
+    Input = dash.Input
+    Output = dash.Output
+    State = dash.State
+    go = _DummyComponent()
+    make_subplots = lambda *args, **kwargs: _DummyComponent()
+
+# =============================================================================
+# Streak Transition (Markov-based)
+# =============================================================================
+class _StreakTransition:
+    """Markov-based streak transition analysis."""
+
+    @staticmethod
+    def extract_streak_lengths(binary: list) -> list:
+        """Convert a binary 0/1 sequence into a list of consecutive run lengths."""
+        if not binary:
+            return []
+        streaks, current, count = [], binary[0], 1
+        for val in binary[1:]:
+            if val == current:
+                count += 1
+            else:
+                streaks.append(count)
+                current, count = val, 1
+        streaks.append(count)
+        return streaks
+
+    @staticmethod
+    def extract_alternating_runs(binary: list) -> list:
+        """Extract alternating runs with their binary types as a list of tuples (type, length)."""
+        if not binary:
+            return []
+        runs = []
+        current, count = binary[0], 1
+        for val in binary[1:]:
+            if val == current:
+                count += 1
+            else:
+                runs.append((current, count))
+                current, count = val, 1
+        runs.append((current, count))
+        return runs
+
+    @staticmethod
+    def build_separated_transition_matrices(runs: list) -> tuple:
+        """Build two distinct transition matrices: zero_to_one (M -> H) and one_to_zero (H -> M')."""
+        from collections import defaultdict
+        zero_to_one_counts = defaultdict(lambda: defaultdict(int))
+        one_to_zero_counts = defaultdict(lambda: defaultdict(int))
+        
+        for i in range(len(runs) - 1):
+            curr_type, curr_len = runs[i]
+            next_type, next_len = runs[i + 1]
+            if curr_type == 0 and next_type == 1:
+                zero_to_one_counts[curr_len][next_len] += 1
+            elif curr_type == 1 and next_type == 0:
+                one_to_zero_counts[curr_len][next_len] += 1
+                
+        # Turn into probability matrices
+        m_zero_to_one = {}
+        for cur, nexts in zero_to_one_counts.items():
+            total = sum(nexts.values())
+            m_zero_to_one[cur] = {nxt: cnt / total for nxt, cnt in nexts.items()}
+            
+        m_one_to_zero = {}
+        for cur, nexts in one_to_zero_counts.items():
+            total = sum(nexts.values())
+            m_one_to_zero[cur] = {nxt: cnt / total for nxt, cnt in nexts.items()}
+            
+        return m_zero_to_one, m_one_to_zero
+
+    @staticmethod
+    def build_transition_matrix(streaks: list) -> dict:
+        from collections import defaultdict
+        counts: dict = defaultdict(lambda: defaultdict(int))
+        for i in range(len(streaks) - 1):
+            counts[streaks[i]][streaks[i + 1]] += 1
+        matrix: dict = {}
+        for cur, nexts in counts.items():
+            total = sum(nexts.values())
+            matrix[cur] = {nxt: cnt / total for nxt, cnt in nexts.items()}
+        return matrix
+
+    @staticmethod
+    def entry_advisor(current_streak: int, prob_matrix: dict, strategy: str = "conservative") -> str:
+        if current_streak not in prob_matrix:
+            return "WAIT — insufficient data for this streak length"
+        nexts = prob_matrix[current_streak]
+        if not nexts:
+            return "WAIT — no transition data"
+        most_likely_next = max(nexts, key=nexts.get)
+        most_likely_prob  = nexts[most_likely_next]
+        if strategy == "aggressive":
+            hit_prob = nexts.get(1, 0.0)
+            if hit_prob >= 0.45:
+                return f"BET — {hit_prob*100:.1f}% chance of immediate hit (next streak = 1)"
+            return f"WAIT — only {hit_prob*100:.1f}% chance of immediate hit"
+        else:
+            if most_likely_next <= 2:
+                return f"BET — most likely next streak = {most_likely_next} (p={most_likely_prob*100:.1f}%)"
+            return f"WAIT — most likely next streak = {most_likely_next} (p={most_likely_prob*100:.1f}%)"
+
+
+# Singleton so existing code calling st.xxx() works unchanged
+st = _StreakTransition()
+
+# =============================================================================
+# Configuration
+# =============================================================================
+MANUAL_DATA_PATH: str = os.path.join("round_data", "manualcrashdata.jsonl")
+
+if MANUAL_MODE:
+    JSONL_PATH = MANUAL_DATA_PATH
+else:
+    JSONL_PATH = os.environ.get(
+        "AVIATOR_JSONL_PATH",
+        os.path.join("round_data", "all_rounds.jsonl"),
+    )
+
+REFRESH_INTERVAL_MS = int(os.environ.get("AVIATOR_REFRESH_MS", "800"))
+STALE_AFTER_SECONDS = 90
+
+SAVE_DIR = "live_streak"
+os.makedirs(SAVE_DIR, exist_ok=True)
+AGG_CSV_PATH = os.path.join(SAVE_DIR, "streak_history_all_thresholds.csv")
+PER_ROUND_CSV_PATH = os.path.join(SAVE_DIR, "per_round_binary_data.csv")
+
+THRESHOLDS = [1.5, 2.0, 5.0, 10.0]
+MAX_ROWS_IN_MEMORY = 20000
+
+DEFAULT_MA_PERIOD = 20
+DEFAULT_RSI_PERIOD = 14
+DEFAULT_BB_PERIOD = 20
+DEFAULT_BB_STD = 2.0
+DEFAULT_VOL_MA_PERIOD = 10
+DEFAULT_PLAYERS_MA_PERIOD = 10
+DEFAULT_TRACKED_MA_PERIOD = 10
+
+# =============================================================================
+# Incremental, thread-safe data store with lock and performance cache
+# =============================================================================
+_lock = threading.Lock()
+_state = {
+    "df": pd.DataFrame(columns=["timestamp", "crash", "total_bets", "players", "session_id"]),
+    "file_pos": 0,
+    "last_size": -1,
+    "last_new_row_time": None,
+    "last_session_id": None,
+    "session_boundaries": [],   # row positions where a new session started
+    "last_checked_time": 0.0,    # timestamp of last os.stat/file refresh to prevent thundering herd
+    "_processed_len": 0,         # AGM engine processed rows
+    "_csv_processed_len": 0,     # CSV logging processed rows
+    "_session_anchor": 0,        # offset of current session
+}
+
+# Thread-safe global callback output cache to prevent redundant UI layout/math rebuilding
+_cache_lock = threading.Lock()
+_callback_cache = {}
+
+
+def _read_new_lines(path: str, file_pos: int):
+    try:
+        with open(path, "rb") as f:
+            f.seek(file_pos)
+            chunk = f.read()
+    except FileNotFoundError:
+        return [], file_pos
+    except Exception:
+        return [], file_pos
+
+    if not chunk:
+        return [], file_pos
+
+    if chunk.endswith(b"\n"):
+        complete = chunk
+        new_pos = file_pos + len(chunk)
+    else:
+        last_nl = chunk.rfind(b"\n")
+        if last_nl == -1:
+            return [], file_pos
+        complete = chunk[: last_nl + 1]
+        new_pos = file_pos + last_nl + 1
+
+    lines = complete.decode("utf-8", errors="replace").splitlines()
+    return lines, new_pos
+
+
+def _parse_line(line: str):
+    line = line.strip()
+    if not line:
+        return None
+    try:
+        rec = json.loads(line)
+    except Exception:
+        return None
+    ts_str = rec.get("round_end_time") or rec.get("timestamp")
+    if not ts_str:
+        return None
+    try:
+        dt = pd.to_datetime(ts_str)
+    except Exception:
+        try:
+            dt = pd.to_datetime(ts_str, format="%Y%m%d_%H%M%S")
+        except Exception:
+            return None
+    total_bets = (rec.get("total_bets_placed")
+                  or rec.get("total_bets")
+                  or rec.get("live_bets_peak")
+                  or 0)
+    players = rec.get("player_count_final") or rec.get("player_count_peak") or 0
+    session_id = rec.get("session_id")
+
+    return {
+        "timestamp": dt,
+        "crash": rec.get("crash_multiplier", 0),
+        "total_bets": total_bets,
+        "players": players,
+        "session_id": session_id,
+    }
+
+
+# =============================================================================
+# SESSION BOUNDARY DETECTOR
+# =============================================================================
+SESSION_GAP_THRESHOLD_SEC = 900   # 15 minutes
+
+
+def _detect_session_gaps(df: pd.DataFrame) -> list:
+    if df.empty:
+        return []
+    boundaries = [0]
+    sid_col = df["session_id"].values if "session_id" in df.columns else [None] * len(df)
+    ts_col = df["timestamp"].values
+    for i in range(1, len(df)):
+        explicit_break = (
+            sid_col[i] is not None and sid_col[i - 1] is not None
+            and sid_col[i] != sid_col[i - 1]
+        )
+        gap_sec = (pd.Timestamp(ts_col[i]) - pd.Timestamp(ts_col[i - 1])).total_seconds()
+        time_break = gap_sec > SESSION_GAP_THRESHOLD_SEC
+        if explicit_break or time_break:
+            boundaries.append(i)
+    return boundaries
+
+
+def get_current_session_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    boundaries = _detect_session_gaps(df)
+    if not boundaries:
+        return df
+    start = boundaries[-1]
+    return df.iloc[start:].reset_index(drop=True)
+
+
+def refresh_data() -> pd.DataFrame:
+    """
+    Refreshes data from the logs.
+    Includes a highly-optimized rate-limiter to prevent 'thundering herd'
+    where multiple concurrent callbacks choke Python's GIL with file I/O.
+    """
+    now = time.time()
+    # Cache hit: if checked in the last 200ms, return immediately!
+    if now - _state["last_checked_time"] < 0.2:
+        return _state["df"]
+
+    with _lock:
+        # Re-check timestamp inside lock in case another thread refreshed it
+        if now - _state["last_checked_time"] < 0.2:
+            return _state["df"]
+
+        _state["last_checked_time"] = now
+        try:
+            st_stat = os.stat(JSONL_PATH)
+        except FileNotFoundError:
+            return _state["df"]
+        except Exception:
+            return _state["df"]
+
+        if st_stat.st_size == _state["last_size"]:
+            return _state["df"]
+
+        if st_stat.st_size < _state["file_pos"]:
+            # Log truncation or manual reset detected - clear memory state safely
+            _state["file_pos"] = 0
+            _state["df"] = pd.DataFrame(columns=["timestamp", "crash", "total_bets", "players", "session_id"])
+            _state["_processed_len"] = 0
+            _state["_csv_processed_len"] = 0
+            _state["_session_anchor"] = 0
+
+        first_load = (_state["file_pos"] == 0)
+
+        lines, new_pos = _read_new_lines(JSONL_PATH, _state["file_pos"])
+        _state["file_pos"] = new_pos
+        _state["last_size"] = st_stat.st_size
+
+        new_records = [r for r in (_parse_line(l) for l in lines) if r is not None]
+
+        if new_records:
+            new_df = pd.DataFrame(new_records)
+            _state["df"] = pd.concat([_state["df"], new_df], ignore_index=True)
+            _state["df"] = _state["df"].sort_values("timestamp").reset_index(drop=True)
+            if len(_state["df"]) > MAX_ROWS_IN_MEMORY:
+                _state["df"] = _state["df"].tail(MAX_ROWS_IN_MEMORY).reset_index(drop=True)
+            _state["last_new_row_time"] = datetime.now()
+
+        # --- IMPORTANT OPTIMIZATION FOR IMMEDIATE AND EFFICIENT STARTUP ---
+        if first_load and not _state["df"].empty:
+            boundaries = _detect_session_gaps(_state["df"])
+            latest_boundary = boundaries[-1] if boundaries else 0
+            _state["_processed_len"] = latest_boundary
+            _state["_session_anchor"] = latest_boundary
+            _state["_csv_processed_len"] = len(_state["df"])
+
+            # Warm start the engine statistics with historical data prior to _processed_len
+            if _state["_processed_len"] > 0:
+                warm_start_len = min(_state["_processed_len"], 1500)
+                crashes_warm = _state["df"]["crash"].iloc[_state["_processed_len"] - warm_start_len : _state["_processed_len"]].astype(float).tolist()
+                _engine.warm_start(crashes_warm)
+
+        return _state["df"]
+
+
+# =============================================================================
+# Streak / stats helpers
+# =============================================================================
+def compute_streaks_for_threshold(df: pd.DataFrame, threshold: float):
+    if df is None or df.empty:
+        return [], [], []
+    binary = (df["crash"] >= threshold).astype(int).tolist()
+    zero_streaks, one_streaks = [], []
+    current, count = None, 0
+    for val in binary:
+        if val == current:
+            count += 1
+        else:
+            if current is not None:
+                (zero_streaks if current == 0 else one_streaks).append(count)
+            current, count = val, 1
+    if current is not None:
+        (zero_streaks if current == 0 else one_streaks).append(count)
+    return binary, zero_streaks, one_streaks
+
+
+def compute_stats(streaks):
+    if not streaks:
+        return {"Count": 0, "Mean": None, "Median": None, "Max": None, "Min": None, "Mode": None}
+    arr = np.array(streaks)
+    return {
+        "Count": len(streaks),
+        "Mean": round(float(np.mean(arr)), 2),
+        "Median": round(float(np.median(arr)), 2),
+        "Max": int(np.max(arr)),
+        "Min": int(np.min(arr)),
+        "Mode": Counter(streaks).most_common(1)[0][0],
+    }
+
+
+def get_current_streak_fast(df: pd.DataFrame, threshold: float):
+    if df is None or df.empty:
+        return 0, 0
+    arr = (df["crash"].values >= threshold)
+    last = bool(arr[-1])
+    count = 0
+    for v in arr[::-1]:
+        if bool(v) == last:
+            count += 1
+        else:
+            break
+    return (count, 0) if not last else (0, count)
+
+
+def compute_moving_average(series: pd.Series, period: int):
+    return series.rolling(window=period, min_periods=1).mean()
+
+
+def compute_rsi(series: pd.Series, period: int):
+    delta = series.diff()
+    gain = delta.where(delta > 0, 0).rolling(window=period, min_periods=1).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=period, min_periods=1).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - (100 / (1 + rs))
+    return rsi.fillna(50)
+
+
+def compute_bollinger_bands(series: pd.Series, period: int, std_dev: float):
+    ma = series.rolling(window=period, min_periods=1).mean()
+    std = series.rolling(window=period, min_periods=1).std().fillna(0)
+    return ma, ma + std * std_dev, ma - std * std_dev
+
+
+def directional_bar_colors(series: pd.Series, up_color: str, down_color: str, flat_color: str):
+    diffs = series.diff()
+    colors = []
+    for d in diffs:
+        if pd.isna(d) or d == 0:
+            colors.append(flat_color)
+        elif d > 0:
+            colors.append(up_color)
+        else:
+            colors.append(down_color)
+    return colors
+
+
+def compute_tracked_numbers(df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["timestamp", "tracked"])
+    is_hit = (df["crash"].values >= threshold)
+    timestamps = df["timestamp"].values
+    counter = 0
+    records = []
+    for i in range(len(is_hit)):
+        if is_hit[i]:
+            records.append((timestamps[i], counter))
+            counter = 0
+        else:
+            counter += 1
+    if not records:
+        return pd.DataFrame(columns=["timestamp", "tracked"])
+    return pd.DataFrame(records, columns=["timestamp", "tracked"])
+
+
+def compute_hit_streaks(df: pd.DataFrame, threshold: float) -> pd.DataFrame:
+    """Track the consecutive hits (at or above threshold) before a miss occurs."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["timestamp", "tracked"])
+    is_hit = (df["crash"].values >= threshold)
+    timestamps = df["timestamp"].values
+    counter = 0
+    records = []
+    for i in range(len(is_hit)):
+        if not is_hit[i]:
+            if counter > 0:
+                records.append((timestamps[i], counter))
+                counter = 0
+        else:
+            counter += 1
+    if not records:
+        return pd.DataFrame(columns=["timestamp", "tracked"])
+    return pd.DataFrame(records, columns=["timestamp", "tracked"])
+
+
+def build_frequency_table_layout(tracked_df, df, title, row_label, t):
+    tracked_values = tracked_df["tracked"].tolist() if not tracked_df.empty else []
+    columns, freqs = compute_tracked_frequency_table(tracked_values)
+    gap_stats = compute_class_gap_stats(tracked_df, df, columns)
+
+    c_base = {"padding": "8px 12px", "border": f"1px solid {t['border']}",
+               "color": t["text"], "textAlign": "center", "minWidth": "42px",
+               "whiteSpace": "nowrap"}
+    hdr   = {**c_base, "background": t["bg"] if t.get("bg") else "#f0f0f0",
+             "fontWeight": "bold"}
+    lbl   = {**hdr, "textAlign": "left", "position": "sticky", "left": "0",
+             "minWidth": "165px", "zIndex": "1"}
+    val   = c_base
+    val_h = {**c_base, "fontWeight": "bold", "color": t["accent"]}
+    na_cell = {**c_base, "color": t["subtext"]}
+
+    def gap_cell(stats, key):
+        if stats is None or stats.get(key) is None:
+            return html.Td("—", style=na_cell)
+        raw = stats[key]
+        display = str(raw) if isinstance(raw, int) else f"{raw:.1f}"
+        return html.Td(display, style=val)
+
+    if columns:
+        col_headers = [html.Th(str(c), style=hdr) for c in columns[:12]]
+
+        freq_row = html.Tr(
+            [html.Td("Frequency", style={**lbl, "background": t["panel_bg"]})] +
+            [html.Td(str(f), style=val_h) for f in freqs[:12]]
+        )
+        avg_row = html.Tr(
+            [html.Td("Avg rounds between", style={**lbl, "background": t["panel_bg"]})] +
+            [gap_cell(gap_stats.get(c), "avg") for c in columns[:12]]
+        )
+        max_row = html.Tr(
+            [html.Td("Max rounds between", style={**lbl, "background": t["panel_bg"]})] +
+            [gap_cell(gap_stats.get(c), "max") for c in columns[:12]]
+        )
+        min_row = html.Tr(
+            [html.Td("Min rounds between", style={**lbl, "background": t["panel_bg"]})] +
+            [gap_cell(gap_stats.get(c), "min") for c in columns[:12]]
+        )
+        mode_row = html.Tr(
+            [html.Td("Mode rounds between", style={**lbl, "background": t["panel_bg"]})] +
+            [gap_cell(gap_stats.get(c), "mode") for c in columns[:12]]
+        )
+        median_row = html.Tr(
+            [html.Td("Median rounds between", style={**lbl, "background": t["panel_bg"]})] +
+            [gap_cell(gap_stats.get(c), "median") for c in columns[:12]]
+        )
+
+        # ─── Dual-Curve Post-Hit Renewal Calculation ───
+        import re
+        match = re.search(r"(\d+(\.\d+)?)x", title)
+        threshold = float(match.group(1)) if match else 2.0
+
+        if not df.empty:
+            is_hit = (df["crash"].values >= threshold)
+            p_empirical = float(np.mean(is_hit))
+        else:
+            p_empirical = 0.483
+
+        p_empirical = max(0.01, min(0.99, p_empirical)) # Safe guard boundaries
+        q_empirical = 1.0 - p_empirical
+        is_pre_hit = "Pre-Hit" in title or "zero" in row_label or "Miss" in title
+
+        exp_gaps = []
+        for c in columns[:12]:
+            if is_pre_hit:
+                # E[cold_gap(k)] = 1 / (p^2 * q^k)
+                val_exp = (1.0 / (p_empirical ** 2)) * ((1.0 / q_empirical) ** c)
+            else:
+                # E[hot_gap(k)] = 1 / (q^2 * p^k)
+                val_exp = (1.0 / (q_empirical ** 2)) * ((1.0 / p_empirical) ** c)
+            exp_gaps.append(val_exp)
+
+        def format_gap_val(g):
+            if g == float("inf") or np.isinf(g) or np.isnan(g):
+                return "—"
+            if g > 100000:
+                return f"{g:.1e}"
+            return f"{g:.1f}"
+
+        exp_row = html.Tr(
+            [html.Td("Theoretical E[gap]", style={**lbl, "background": t["panel_bg"], "fontStyle": "italic"})] +
+            [html.Td(format_gap_val(g), style={**val, "fontStyle": "italic", "color": t["flat"]}) for g in exp_gaps]
+        )
+
+        df_ts = np.sort(df["timestamp"].values)
+        live_streaks = []
+        for c in columns[:12]:
+            class_rows = tracked_df[tracked_df["tracked"] == c]
+            if class_rows.empty:
+                val_streak = len(df_ts)
+            else:
+                last_ts = class_rows["timestamp"].max()
+                positions = np.searchsorted(df_ts, [last_ts], side="left")
+                if len(positions) > 0:
+                    last_idx = int(positions[0])
+                    val_streak = len(df_ts) - 1 - last_idx
+                else:
+                    val_streak = len(df_ts)
+            live_streaks.append(val_streak)
+
+        val_live = {**c_base, "fontWeight": "bold", "color": t["accent"]}
+        live_streak_row = html.Tr(
+            [html.Td(row_label, style={**lbl, "background": t["panel_bg"]})] +
+            [html.Td(str(s), style=val_live) for s in live_streaks]
+        )
+
+        ratio_cells = []
+        for s, g in zip(live_streaks, exp_gaps):
+            if g == float("inf") or g == 0 or np.isinf(g) or np.isnan(g):
+                ratio_cells.append(html.Td("—", style=na_cell))
+            else:
+                ratio = s / g
+                style_cell = {**val}
+                display_text = f"{ratio:.2f}x"
+                if ratio >= 3.0:
+                    # Critical drought! Highlight in prominent warning style
+                    style_cell = {**val, "fontWeight": "bold", "color": "#ef4444", "background": "rgba(239, 68, 68, 0.15)", "borderRadius": "4px"}
+                    display_text = f"⚠️ {ratio:.2f}x"
+                elif ratio >= 1.5:
+                    # Moderate/Elevated drought
+                    style_cell = {**val, "fontWeight": "bold", "color": "#f59e0b", "background": "rgba(245, 158, 11, 0.10)"}
+                    display_text = f"🟡 {ratio:.2f}x"
+                elif ratio <= 0.5:
+                    # Fast arrival / safe
+                    style_cell = {**val, "color": "#10b981", "background": "rgba(16, 185, 129, 0.05)"}
+                ratio_cells.append(html.Td(display_text, style=style_cell))
+
+        ratio_row = html.Tr(
+            [html.Td("Live/Expected Ratio", style={**lbl, "background": t["panel_bg"], "fontWeight": "600"})] +
+            ratio_cells
+        )
+
+        return html.Div([
+            html.H5(title, style={"color": t["text"], "marginTop": "18px", "fontWeight": "600", "fontSize": "13px"}),
+            html.Div(
+                html.Table(
+                    [html.Tr([html.Th("Class (streak length)", style=lbl)] + col_headers),
+                     freq_row, avg_row, max_row, min_row, mode_row, median_row, exp_row, live_streak_row, ratio_row],
+                    style={"borderCollapse": "collapse", "fontSize": "13px",
+                           "margin": "auto", "background": t["panel_bg"],
+                           "tableLayout": "auto"},
+                ),
+                style={"overflowX": "auto", "overflowY": "hidden", "maxWidth": "100%", "marginTop": "8px", "borderRadius": "6px"},
+            )
+        ])
+    else:
+        return html.Div(f"No {title.lower()} recorded yet.", style={"color": t["subtext"], "marginTop": "14px", "textAlign": "center"})
+
+
+def compute_tracked_frequency_table(tracked_values):
+    if not tracked_values:
+        return [], []
+    lo, hi = min(tracked_values), max(tracked_values)
+    counts = Counter(tracked_values)
+    columns = list(range(lo, hi + 1))
+    freqs = [counts.get(v, 0) for v in columns]
+    return columns, freqs
+
+
+def compute_class_gap_stats(tracked_df: pd.DataFrame, df: pd.DataFrame, columns: list) -> dict:
+    if tracked_df.empty or df.empty:
+        return {c: None for c in columns}
+    df_ts = np.sort(df["timestamp"].values)
+    result = {}
+    for c in columns:
+        class_rows = tracked_df[tracked_df["tracked"] == c].sort_values("timestamp")
+        if len(class_rows) < 2:
+            result[c] = None
+            continue
+        positions = np.searchsorted(df_ts, class_rows["timestamp"].values, side="left")
+        gaps = np.diff(positions.astype(np.int64))
+        gaps = gaps[gaps > 0]
+        if len(gaps) == 0:
+            result[c] = None
+            continue
+        mode_val = Counter(gaps.tolist()).most_common(1)[0][0]
+        result[c] = {
+            "avg": round(float(np.mean(gaps)), 2),
+            "max": int(np.max(gaps)),
+            "min": int(np.min(gaps)),
+            "mode": mode_val,
+            "median": round(float(np.median(gaps)), 2),
+        }
+    return result
+
+
+# =============================================================================
+# CSV persistence
+# =============================================================================
+def append_per_round_csv(new_records, full_df):
+    if not new_records:
+        return
+    header_needed = not os.path.exists(PER_ROUND_CSV_PATH)
+    rows = []
+    for rec in new_records:
+        ts = rec["timestamp"]
+        matches = full_df.index[full_df["timestamp"] == ts]
+        pos = matches[-1] if len(matches) else len(full_df) - 1
+        row = {"timestamp": ts, "crash_multiplier": rec["crash"]}
+        for t in THRESHOLDS:
+            sub = full_df.iloc[: pos + 1]
+            binary = (sub["crash"] >= t).astype(int).tolist()
+            cz, co = get_current_streak_fast(sub, t)
+            row[f"threshold_{t}_binary"] = binary[-1] if binary else 0
+            row[f"threshold_{t}_current_zero"] = cz
+            row[f"threshold_{t}_current_one"] = co
+        rows.append(row)
+    try:
+        with open(PER_ROUND_CSV_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            if header_needed:
+                writer.writeheader()
+            writer.writerows(rows)
+    except Exception as e:
+        print(f"⚠️ per-round CSV save failed: {e}")
+
+
+def append_aggregate_csv(df, all_streaks):
+    try:
+        row = {"timestamp": datetime.now().isoformat(), "total_rounds": len(df)}
+        for t in THRESHOLDS:
+            s = all_streaks[t]
+            p = f"thr{t}"
+            row[f"{p}_zero_count"] = s["stats_zero"]["Count"]
+            row[f"{p}_one_count"] = s["stats_one"]["Count"]
+            row[f"{p}_current_zero"] = s["current_zero"]
+            row[f"{p}_current_one"] = s["current_one"]
+        file_exists = os.path.isfile(AGG_CSV_PATH)
+        with open(AGG_CSV_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=row.keys())
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as e:
+        print(f"⚠️ aggregate CSV save failed: {e}")
+
+
+# =============================================================================
+# AGM STRATEGY ENGINE — Adaptive Geometric Martingale
+# =============================================================================
+class AGMEngine:
+    """
+    Adaptive Geometric Martingale engine.
+    """
+    COOLDOWN_PARAMS = {
+        3: (0.50, 0.40), 4: (0.55, 0.38), 5: (0.60, 0.35),
+        6: (0.65, 0.30), 7: (0.70, 0.28), 8: (0.75, 0.25),
+        9: (0.78, 0.22), 10: (0.80, 0.20),
+    }
+
+    def __init__(self, base_unit=1.0, base_T=6, base_M=15,
+                 profit_target=50.0, stop_loss=-100.0, pure_martingale=False,
+                 nro_dynamic_t_m=None, min_stake=1.0, **kwargs):
+        self.base_unit     = base_unit
+        self.base_T        = base_T
+        self.base_M        = base_M
+        self.profit_target = profit_target
+        self.stop_loss     = stop_loss
+        self.pure_martingale = pure_martingale
+        self.min_stake     = float(min_stake)
+        self.bare_min_balance = 100.0
+        self.base_capital_unit = 64.0
+        self.sec_reserve_rounds = 10
+        self.sec_reserve_unit = 10.0
+        self.max_start_stake_cap = 50.0
+        self.initial_session_balance = None
+        self.last_sl_scale_time = 0.0
+        self.sl_scale_multiplier = 1.0
+        self.stake_scaling_enabled = True
+        self.max_scaled_stake = 50.0
+        self.tripling_count = 0
+        self.tripling_anchor_balance = None
+
+        if nro_dynamic_t_m is None:
+            nro_dynamic_t_m = True
+        try:
+            import yaml
+            import os
+            if os.path.exists("config_enhanced.yaml"):
+                with open("config_enhanced.yaml", "r", encoding="utf-8") as f:
+                    config = yaml.safe_load(f) or {}
+                    bot_cfg = config.get("bot") or {}
+                    if isinstance(bot_cfg, dict):
+                        self.bare_min_balance = float(bot_cfg.get("bare_min_balance", 100.0))
+                        self.base_capital_unit = float(bot_cfg.get("base_capital_unit", 64.0))
+                        self.sec_reserve_rounds = int(bot_cfg.get("sec_reserve_rounds", 10))
+                        self.sec_reserve_unit = float(bot_cfg.get("sec_reserve_unit", 10.0))
+                        self.max_start_stake_cap = float(bot_cfg.get("max_start_stake", 50.0))
+                        if "min_stake" in bot_cfg:
+                            self.min_stake = float(bot_cfg.get("min_stake", self.min_stake))
+                    strat = config.get("strategy") or {}
+                    if isinstance(strat, dict):
+                        if "nro_dynamic_t_m" in strat:
+                            nro_dynamic_t_m = strat.get("nro_dynamic_t_m", True)
+        except Exception:
+            pass
+        self.nro_dynamic_t_m = nro_dynamic_t_m
+
+        self.p_hit = 0.483
+        self.q     = 1 - self.p_hit
+
+        self.total_rounds    = 0
+        self.current_streak  = 0
+        self.streak_history  = deque(maxlen=500)
+        self.class_gaps      = {k: deque(maxlen=30) for k in range(30)}
+        self.last_occurrence = {k: None for k in range(30)}
+
+        # Post-Hit / Hot Streak state tracking
+        self.current_hot_streak = 0
+        self.hot_streak_history = deque(maxlen=500)
+        self.hot_class_gaps = {k: deque(maxlen=30) for k in range(30)}
+        self.last_hot_occurrence = {k: None for k in range(30)}
+
+        self.current_T       = base_T
+        self.current_M       = base_M
+        self.cooldown_factor = 0.65
+        self.in_cooldown     = False
+        self.cooldown_remaining = 0
+
+        self.profit          = 0.0
+        self.gross_loss      = 0.0
+        self.session_active  = True
+
+        self.last_signal     = "WAIT"
+        self.last_reason     = "Initialising…"
+        self.last_prediction = {}
+        self.last_chisq      = None
+
+        # Martingale state
+        self.active_bet_sequence = False
+        self.martingale_step = 0
+        self.martingale_start_stake = 0.0
+
+        # ETI x Chi-Square composite signal tracking state
+        self.recent_crashes      = deque(maxlen=200)
+        self.composite_history   = deque(maxlen=50)
+        self.quadrant_streak     = 0
+        self.last_quadrant       = None
+        self.last_composite      = None
+
+        # Intelligent Layer state
+        self.intelligent_layer_active = False
+        self.intelligent_layer_reason = ""
+        self.stake_multiplier_override = 1.0
+        self.t_target_override = None
+        self.adjuster_locked = False
+
+        # Tracking for multi-threshold crash occurrence rounds & exploitation shift signals
+        self.last_crash_threshold_rounds = {2: 0, 3: 0, 5: 0, 10: 0, 20: 0, 50: 0, 100: 0}
+        self.is_exploitation_shift = False
+
+        # Initialize Neural Regime Optimizer
+        from neural_optimizer import RealTimeNeuralOptimizer
+        self.neural_optimizer = RealTimeNeuralOptimizer(base_T=self.base_T, learning_rate=0.005)
+
+        # Initialize Pre-Cursor Pattern Mining Tracker
+        from pattern_tracker import PreCursorPatternTracker
+        self.feature_history = deque(maxlen=40)
+        self.pattern_tracker = PreCursorPatternTracker(
+            feature_dim=None,
+            window_size=10,
+            storage_path="patterns.json",
+            classes=[1.5, 2.0, 2.5, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0],
+            min_occurrences=10
+        )
+
+        # Rolling Lead-Lag Cross-Correlation Micro-Trend Tracking
+        self.lead_lag_history = deque(maxlen=200)
+        self.lead_lag_correlations = deque(maxlen=100)
+        self.lead_lag_trend_signal = 0.0
+        self.last_lead_lag_calc_round = 0
+        self.round_counter_since_calibration = 0
+
+    def get_current_window(self) -> Optional[list]:
+        """Returns the last 10 normalized state feature vectors from history."""
+        if not hasattr(self, "feature_history") or len(self.feature_history) < 10:
+            return None
+        return list(self.feature_history)[-10:]
+
+    def get_class(self, crash: float) -> str:
+        """
+        Maps continuous crash multiplier to discrete VATAR class Z..P.
+        """
+        from pattern_sequence_tracker import crash_to_class
+        return crash_to_class(crash)
+
+    def verify_negative_t_adjustment(self, target_t: int) -> tuple:
+        """
+        Intelligently verifies if lowering T below base_T is credible and safe,
+        incorporating MLP neural optimizer, Markov transition probabilities,
+        and pre-hit Class 7+ streak metrics.
+        """
+        if getattr(self, "adjuster_locked", False):
+            return False, "Rejection: T & M Adjuster is LOCKED."
+            
+        if target_t >= self.base_T:
+            return True, "No negative adjustment proposed."
+            
+        recent_streaks = list(self.streak_history)[-40:]
+        long_streaks = sum(1 for s in recent_streaks if s >= 7)
+        if long_streaks >= 1:
+            return False, f"Rejection: {long_streaks} recent Class 7+ cold streaks detected in memory."
+            
+        cold_ratios = {k: (self.live_cold_gap(k) / self.expected_gap(k)) if self.expected_gap(k) > 0 else 0.0 for k in range(7, 11)}
+        if any(r >= 1.0 for r in cold_ratios.values()):
+            max_r = max(cold_ratios.values())
+            return False, f"Rejection: Pre-hit Class 7+ ratio elevated ({max_r:.2f} >= 1.0)."
+            
+        comp = getattr(self, "last_composite", None) or {}
+        curr_quad = comp.get("quadrant", "Q1_NORMAL_COLD") if comp else "Q1_NORMAL_COLD"
+        try:
+            if hasattr(self, "neural_optimizer") and self.neural_optimizer and hasattr(self.neural_optimizer, "markov_classifier") and self.neural_optimizer.markov_classifier:
+                m_probs = self.neural_optimizer.markov_classifier.get_transition_probs_from_state(curr_quad)
+            else:
+                m_probs = [0.25, 0.25, 0.25, 0.25]
+        except Exception:
+            m_probs = [0.25, 0.25, 0.25, 0.25]
+        p_to_cold = m_probs[1] if len(m_probs) > 1 else 0.25
+        if p_to_cold >= 0.30:
+            return False, f"Rejection: Markov chain predicts cold transition risk (P={p_to_cold:.2f})."
+            
+        nn_t_adj, _, disparity = self.neural_optimizer.get_optimal_adjustment(self)
+        if disparity < 0.0:
+            return False, f"Rejection: MLP Neural Network predicts negative regime disparity ({disparity:+.3f})."
+            
+        return True, "Verified: Market conditions and neural MLP justify negative T adjustment."
+
+    def warm_start(self, crashes: list):
+        """
+        Warms up the engine's statistical indicators (recent_crashes, streak_history,
+        class_gaps, etc.) using historical crashes without triggering decisions, settles, or logging.
+        """
+        self._is_warming_up = True
+        try:
+            self.recent_crashes.clear()
+            self.streak_history.clear()
+            self.current_streak = 0
+            self.current_hot_streak = 0
+            self.total_rounds = 0
+            
+            # Initialize occurrence maps
+            self.last_occurrence = {k: None for k in range(30)}
+            self.last_hot_occurrence = {k: None for k in range(30)}
+            self.last_crash_threshold_rounds = {2: 0, 3: 0, 5: 0, 10: 0, 20: 0, 50: 0, 100: 0}
+            for k in range(30):
+                self.class_gaps[k].clear()
+                self.hot_class_gaps[k].clear()
+
+            # Feed crashes sequentially
+            for i, crash in enumerate(crashes, start=1):
+                # Record state for the round *before* the crash updates the state
+                self.neural_optimizer.record_state(i, self)
+
+                # Record feature vector for pattern sequence mining
+                feat_vec = self.neural_optimizer.build_features(self)
+                self.feature_history.append(feat_vec)
+
+                # Record 10-step trajectory preceding a qualifying multiplier
+                if crash >= 2.0 and len(self.feature_history) > 10:
+                    preceding_window = list(self.feature_history)[-11:-1]
+                    if len(preceding_window) == 10:
+                        self.pattern_tracker.add_sequence(crash, preceding_window, auto_save=False)
+
+                self.total_rounds = i
+                self.recent_crashes.append(crash)
+                
+                # Update last crash threshold rounds
+                for x in [2, 3, 5, 10, 20, 50, 100]:
+                    if crash >= x:
+                        self.last_crash_threshold_rounds[x] = i
+                
+                if crash >= 2.0:
+                    # Cold streak ends
+                    cls = self.current_streak
+                    prev = self.last_occurrence.get(cls)
+                    if prev is not None:
+                        self.class_gaps[cls].append(i - prev)
+                    self.last_occurrence[cls] = i
+                    self.streak_history.append(self.current_streak)
+
+                    # Retrospectively train the neural network for all the rounds in this cold streak
+                    median_gap = self.median_gap(self.current_T)
+                    for r in range(i - cls, i + 1):
+                        self.neural_optimizer.process_outcome(r, cls, median_gap)
+
+                    self.current_streak = 0
+                    self.current_hot_streak += 1
+                else:
+                    # Hot streak ends
+                    hls = self.current_hot_streak
+                    prev_hot = self.last_hot_occurrence.get(hls)
+                    if prev_hot is not None:
+                        self.hot_class_gaps[hls].append(i - prev_hot)
+                    self.last_hot_occurrence[hls] = i
+                    self.hot_streak_history.append(self.current_hot_streak)
+                    self.current_hot_streak = 0
+                    self.current_streak += 1
+
+            # Save learned patterns once after warm-start completes
+            if hasattr(self, "pattern_tracker") and self.pattern_tracker is not None:
+                self.pattern_tracker.save()
+
+            # Call adapt once to settle parameters based on the warmed up data
+            self.adapt()
+        finally:
+            self._is_warming_up = False
+
+    def expected_gap(self, k: int) -> float:
+        return (1.0 / self.p_hit**2) * (1.0 / self.q) ** k
+
+    def expected_hot_gap(self, k: int) -> float:
+        return (1.0 / self.q**2) * (1.0 / self.p_hit) ** k
+
+    def live_cold_gap(self, k: int) -> int:
+        last = self.last_occurrence.get(k)
+        return (self.total_rounds - last) if last is not None else self.total_rounds
+
+    def live_hot_gap(self, k: int) -> int:
+        last = self.last_hot_occurrence.get(k)
+        return (self.total_rounds - last) if last is not None else self.total_rounds
+
+    def get_dual_curve_anomalies(self) -> dict:
+        """Analyze both cold (pre-hit) and hot (post-hit) curves for statistical anomalies."""
+        cold_anomalies = {}
+        hot_anomalies = {}
+        
+        # Check active streak lengths (classes 1 to 10)
+        for k in range(1, 11):
+            exp_cold = self.expected_gap(k)
+            live_cold = self.live_cold_gap(k)
+            ratio_cold = live_cold / exp_cold if exp_cold > 0 else 0.0
+            if ratio_cold >= 3.0:
+                cold_anomalies[k] = {"type": "drought", "ratio": ratio_cold, "live": live_cold, "expected": exp_cold}
+
+            exp_hot = self.expected_hot_gap(k)
+            live_hot = self.live_hot_gap(k)
+            ratio_hot = live_hot / exp_hot if exp_hot > 0 else 0.0
+            if ratio_hot >= 3.0:
+                hot_anomalies[k] = {"type": "drought", "ratio": ratio_hot, "live": live_hot, "expected": exp_hot}
+                
+        return {
+            "cold": cold_anomalies,
+            "hot": hot_anomalies,
+            "max_hot_ratio": max([a["ratio"] for a in hot_anomalies.values()]) if hot_anomalies else 0.0,
+            "max_cold_ratio": max([a["ratio"] for a in cold_anomalies.values()]) if cold_anomalies else 0.0,
+        }
+
+    def median_gap(self, k: int) -> float:
+        return math.log(2) * self.expected_gap(k)
+
+    def se_ratio(self, k: int) -> float:
+        gaps = self.class_gaps.get(k)
+        if not gaps or len(gaps) < 2:
+            return float("inf")
+        arr = list(gaps)
+        mean_ = sum(arr) / len(arr)
+        if mean_ == 0:
+            return float("inf")
+        std_ = (sum((x - mean_)**2 for x in arr) / (len(arr)-1)) ** 0.5
+        return (std_ / len(arr)**0.5) / mean_
+
+    def overload_score(self) -> float:
+        if len(self.streak_history) < 50:
+            return 0.0
+        obs = sum(1 for s in self.streak_history if s > self.current_T)
+        exp = len(self.streak_history) * (self.q ** (self.current_T + 1))
+        return (obs / max(exp, 1e-9)) - 1.0
+
+    def chisquare_regime_test_full(self, window: int = 500, min_class_count: int = 5) -> dict:
+        """
+        Extended, directional chi-square regime goodness-of-fit test.
+        Returns:
+          - chi2, dof, p_value
+          - significant: true if p_value < 0.05
+          - direction: 'HOT' (deficit of long cold streaks), 'COLD' (excess of long cold streaks), or 'NEUTRAL'
+          - signed_stat: positive = cold-skewed, negative = hot-skewed
+          - effect_size: Cramér's V (strength of deviation)
+          - residuals: per-class signed Pearson residuals (observed - expected) / sqrt(expected)
+          - p_hat: MLE estimate of p over the window
+          - p_hat_ci_low, p_hat_ci_high: Wilson 95% confidence interval boundaries for p
+          - p_regime: classification of p_hat CI relative to baseline p_hit
+        """
+        recent = list(self.streak_history)[-window:]
+        n = len(recent)
+        if n < 50:
+            return None
+
+        from collections import Counter as _Counter
+        obs_counts = _Counter(recent)
+        max_k = max(obs_counts.keys()) if obs_counts else 0
+
+        # Build bins with Cochran's rule (expected >= min_class_count)
+        bins_obs, bins_exp, bin_labels = [], [], []
+        tail_obs, tail_exp = 0, 0.0
+        cum_p = 0.0
+
+        for k in range(0, max_k + 1):
+            p_k   = (self.q ** k) * self.p_hit
+            exp_k = n * p_k
+            cum_p += p_k
+            if exp_k < min_class_count:
+                tail_obs += obs_counts.get(k, 0)
+                tail_exp += exp_k
+                continue
+            bins_obs.append(obs_counts.get(k, 0))
+            bins_exp.append(exp_k)
+            bin_labels.append(k)
+
+        tail_exp += n * (1.0 - cum_p)
+        if tail_exp >= 1.0:
+            bins_obs.append(tail_obs)
+            bins_exp.append(tail_exp)
+            bin_labels.append('tail')
+
+        if len(bins_obs) < 2:
+            return None
+
+        # ── Core chi-square ──────────────────────────────────────────────────────
+        chi2 = sum(((o - e) ** 2) / e for o, e in zip(bins_obs, bins_exp) if e > 0)
+        dof  = len(bins_obs) - 1
+        p_value = self._chi2_sf(chi2, dof)
+
+        # ── Per-class signed residuals ───────────────────────────────────────────
+        residuals = {}
+        for label, o, e in zip(bin_labels, bins_obs, bins_exp):
+            if e > 0:
+                residuals[str(label)] = round((o - e) / e**0.5, 4)
+
+        # ── Direction ────────────────────────────────────────────────────────────
+        low_resid  = sum(v for k, v in residuals.items() if k not in ('tail',) and int(k) <= 2)
+        high_resid = sum(v for k, v in residuals.items() if k == 'tail' or (k not in ('tail',) and int(k) >= 3))
+        signed_stat = high_resid - low_resid
+
+        if abs(signed_stat) < 0.5:
+            direction = 'NEUTRAL'
+        elif signed_stat > 0:
+            direction = 'COLD'
+        else:
+            direction = 'HOT'
+
+        # ── Effect size: Cramér's V ──────────────────────────────────────────────
+        effect_size = (chi2 / (n * max(dof, 1))) ** 0.5
+
+        # ── Rolling p_hat (MLE from window) ──────────────────────────────────────
+        total_misses = sum(k * cnt for k, cnt in obs_counts.items())
+        total_rounds = n + total_misses
+        p_hat = n / total_rounds if total_rounds > 0 else self.p_hit
+
+        # Wilson 95% CI on p_hat
+        z = 1.96
+        denom  = 1 + z**2 / total_rounds
+        centre = (p_hat + z**2 / (2 * total_rounds)) / denom
+        margin = z * (p_hat*(1-p_hat)/total_rounds + z**2/(4*total_rounds**2))**0.5 / denom
+        ci_low  = max(0.0, centre - margin)
+        ci_high = min(1.0, centre + margin)
+
+        if ci_low > self.p_hit:
+            p_regime = 'HOT'
+        elif ci_high < self.p_hit:
+            p_regime = 'COLD'
+        else:
+            p_regime = 'NORMAL'
+
+        return {
+            "chi2":          round(chi2, 3),
+            "dof":           dof,
+            "p_value":       round(p_value, 5),
+            "significant":   p_value < 0.05,
+            "direction":     direction,
+            "signed_stat":   round(signed_stat, 4),
+            "effect_size":   round(effect_size, 4),
+            "residuals":     residuals,
+            "p_hat":         round(p_hat, 4),
+            "p_hat_ci_low":  round(ci_low, 4),
+            "p_hat_ci_high": round(ci_high, 4),
+            "p_regime":      p_regime,
+            "n_streaks":     n,
+            "n_classes":     len(bins_obs),
+        }
+
+    def compute_eti(self, recent_crashes: list, window: int = 30) -> dict:
+        """
+        Elastic Tension Index over the last `window` rounds.
+        ETI = (Expected_Hits - Actual_Hits) / Expected_Hits * 100
+        Positive ETI  → cold deficit  (fewer hits than expected)
+        Negative ETI  → hot surplus   (more hits than expected)
+        ETI near zero → equilibrium
+        """
+        segment = recent_crashes[-window:]
+        n = len(segment)
+        if n == 0:
+            return {"eti": 0.0, "phase": "EQUILIBRIUM", "actual_hits": 0,
+                    "expected": 0.0, "tension_pct": 0.0}
+
+        actual   = sum(1 for c in segment if c >= 2.0)
+        expected = n * self.p_hit
+
+        eti = (expected - actual) / expected * 100 if expected > 0 else 0.0
+
+        # Phase classification using 1-sigma bands
+        sigma = (n * self.p_hit * self.q) ** 0.5
+        sigma_pct = sigma / expected * 100 if expected > 0 else 0.0
+
+        if eti > sigma_pct:
+            phase = 'COLD'
+        elif eti < -sigma_pct:
+            phase = 'HOT'
+        else:
+            phase = 'EQUILIBRIUM'
+
+        return {
+            "eti":         round(eti, 2),
+            "phase":       phase,
+            "actual_hits": actual,
+            "expected":    round(expected, 2),
+            "sigma_pct":   round(sigma_pct, 2),
+            "tension_pct": round(min(100.0, max(-100.0, eti)), 2),
+            "n_rounds":    n,
+        }
+
+    def eti_multi_window(self, recent_crashes: list) -> dict:
+        """
+        ETI computed at three distinct timescales to analyze transition dynamics.
+        """
+        short  = self.compute_eti(recent_crashes, window=15)
+        medium = self.compute_eti(recent_crashes, window=30)
+        long_  = self.compute_eti(recent_crashes, window=60)
+
+        phases = [short["phase"], medium["phase"], long_["phase"]]
+
+        trend_sequence = {
+            ('HOT',  'HOT',  'HOT'):          'ENTRENCHED_HOT',
+            ('COLD', 'COLD', 'COLD'):         'ENTRENCHED_COLD',
+            ('HOT',  'HOT',  'EQUILIBRIUM'):  'HOT_BUILDING',
+            ('HOT',  'HOT',  'COLD'):         'TRANSITIONING_HOT',
+            ('HOT',  'EQUILIBRIUM', 'COLD'):  'COLD_FADING',
+            ('COLD', 'COLD', 'EQUILIBRIUM'):  'COLD_BUILDING',
+            ('COLD', 'EQUILIBRIUM', 'HOT'):   'HOT_FADING',
+            ('EQUILIBRIUM', 'EQUILIBRIUM', 'EQUILIBRIUM'): 'STABLE',
+        }
+        trend = trend_sequence.get(tuple(phases), 'MIXED')
+
+        return {
+            "short":   short,
+            "medium":  medium,
+            "long":    long_,
+            "trend":   trend,
+            "phases":  phases,
+        }
+
+    def composite_regime_signal(self, recent_crashes: list, eti_window: int = 30) -> dict:
+        """
+        Calculates the complete dual-curve ETI × Chi-Square composite signal.
+        Enforces a 200-streak gate for exploitation to ensure CI is narrow enough.
+        """
+        eti_result  = self.compute_eti(recent_crashes, eti_window)
+        chisq_result = self.chisquare_regime_test_full()
+
+        eti_phase   = eti_result.get("phase", "EQUILIBRIUM")
+        chisq_sig   = chisq_result.get("significant", False) if chisq_result else False
+        chisq_dir   = chisq_result.get("direction", "NEUTRAL") if chisq_result else "NEUTRAL"
+        p_regime    = chisq_result.get("p_regime", "NORMAL") if chisq_result else "NORMAL"
+        effect_size = chisq_result.get("effect_size", 0.0) if chisq_result else 0.0
+        p_value     = chisq_result.get("p_value", 1.0) if chisq_result else 1.0
+        p_hat       = chisq_result.get("p_hat", self.p_hit) if chisq_result else self.p_hit
+
+        n_streaks   = len(self.streak_history)
+        enough_data = n_streaks >= 30
+
+        # Quadrant classification
+        if eti_phase == 'COLD' and not chisq_sig:
+            quadrant = 'Q1_NORMAL_COLD'
+            action   = 'STANDARD'
+            t_adj    = 0
+            stake_m  = 1.0
+            label    = '❄️ Normal Cold Variance'
+            reason   = 'Cold deficit within expected geometric variance. Memoryless. No adjustment.'
+
+        elif eti_phase == 'COLD' and chisq_sig:
+            quadrant = 'Q2_CONFIRMED_COLD_SHIFT'
+            action   = 'DEFEND'
+            t_adj    = +1
+            stake_m  = max(0.5, round(1.0 - effect_size * 2.0, 3))
+            label    = '🔴 Confirmed Cold Regime Shift'
+            reason   = (f'χ² significant (p={p_value:.4f}) + cold deficit. '
+                        f'p_hat={p_hat:.4f} < baseline 0.483. '
+                        f'Raise T, reduce exposure.')
+
+        elif eti_phase in ('HOT', 'EQUILIBRIUM') and not chisq_sig:
+            quadrant = 'Q3_NORMAL_HOT'
+            if enough_data and eti_phase == 'HOT':
+                action   = 'EXPLOIT_MILD'
+                t_adj    = -1
+                eti_mag  = abs(eti_result.get("eti", 0.0))
+                stake_m  = min(1.5, round(1.0 + (eti_mag / 100.0) * 1.5, 3))
+                label    = '🟡 Normal Hot Variance — Mild Exploit'
+                reason   = (f'Hot surplus within expected variance. ETI={eti_result.get("eti",0):.1f}%. '
+                            f'Lowering T by 1, stake ×{stake_m:.2f}.')
+            else:
+                action   = 'STANDARD'
+                t_adj    = 0
+                stake_m  = 1.0
+                label    = '⚖️ Dynamic Equilibrium'
+                reason   = 'Perfect balance on baseline. No adjustments.'
+
+        else:  # ETI HOT/EQUIL + chisq_sig
+            if enough_data and chisq_dir == 'HOT':
+                quadrant = 'Q4_CONFIRMED_HOT_SHIFT'
+                action   = 'EXPLOIT_AGGRESSIVE'
+                t_adj    = -1
+                stake_m  = 1.5
+                label    = '🟢 Confirmed Hot Regime Shift — Aggressive Exploit'
+                reason   = (f'χ² significant (p={p_value:.4f}) + hot surplus. '
+                            f'p_hat={p_hat:.4f} > 0.483 confirmed. '
+                            f'Maximum exploitation: T-1, stake ×1.5.')
+            else:
+                quadrant = 'Q1_NORMAL_COLD'
+                action   = 'STANDARD'
+                t_adj    = 0
+                stake_m  = 1.0
+                label    = '⚖️ Dynamic Equilibrium'
+                reason   = 'Baseline stable. Exploitation gated/held.'
+
+        # ── Signal strength (0.0 → 1.0) ──────────────────────────────────────────
+        chisq_strength = 1.0 - p_value
+        eti_strength   = min(1.0, abs(eti_result.get("eti", 0.0)) / 50.0)
+        signal_strength = (chisq_strength * 0.70 + eti_strength * 0.30)
+
+        return {
+            "quadrant":       quadrant,
+            "action":         action,
+            "label":          label,
+            "reason":         reason,
+            "t_adjustment":   t_adj,
+            "stake_mult":     round(stake_m, 3),
+            "signal_strength": round(signal_strength, 4),
+            "eti":            eti_result,
+            "chisq":          chisq_result,
+            "enough_data":    enough_data,
+        }
+
+    def select_secondary_panel_cashout(self, min_target: float = 1.5, max_target: Optional[float] = None, regime_action: Optional[str] = None) -> float:
+        """
+        Analyzes overdelayed multiplier classes (i.e. [1.5, 2, 2.5, 3, 5, 10, 20, 50, 100])
+        across candidate targets within the specified [min_target, max_target] range.
+        Combines empirical pre-hit overdelay ratios (30%), Pre-Cursor Pattern Mining Tracker
+        prototype similarity & probability (40%), and empirical win accuracy (30%) into an integrated
+        confidence score to lock onto the most optimal trajectory.
+
+        Dynamically adjusts secondary target cap based on regime action:
+        - EXPLOIT_AGGRESSIVE: up to 5.0x
+        - EXPLOIT_MILD: up to 3.0x
+        - STANDARD: capped at 2.0x
+        - DEFEND: capped at 1.5x
+        """
+        thresholds = [1.5, 2.0, 2.5, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0]
+        
+        # Calculate expected vs live gaps for each class
+        # Under survival function P(X >= x) = 0.97 / x, expected gap is x / 0.97
+        ratios = {}
+        for x in thresholds:
+            last_round = getattr(self, "last_crash_threshold_rounds", {}).get(x, 0)
+            live_delay = max(0, self.total_rounds - last_round)
+            expected = max(1.0, x / 0.97)
+            ratios[x] = live_delay / expected
+
+        comp = self.last_composite or {}
+        action = regime_action or comp.get("action", "STANDARD")
+
+        # Caching optimization: reuse target for 5 rounds if bounds and regime action remain unchanged
+        cache_key = (min_target, max_target, action)
+        cached_data = getattr(self, "_sec_target_cache", None)
+        if cached_data is not None:
+            last_round, last_key, last_target = cached_data
+            if last_key == cache_key and (self.total_rounds - last_round < 5) and not getattr(self, "_is_backtesting", False):
+                return float(last_target)
+        
+        # Determine ceiling threshold based on regime intensity and max_target bound
+        if action == "EXPLOIT_AGGRESSIVE":
+            regime_ceiling = 5.0
+        elif action == "EXPLOIT_MILD":
+            regime_ceiling = 3.0
+        elif action == "DEFEND":
+            regime_ceiling = 1.5
+        else:
+            regime_ceiling = 2.0
+
+        eff_max = min(regime_ceiling, max_target) if max_target is not None else regime_ceiling
+        eff_min = min_target if min_target is not None else 1.5
+
+        # If user explicitly specified max_target greater than regime ceiling, honor user ceiling
+        if max_target is not None and max_target > regime_ceiling:
+            eff_max = max_target
+
+        valid_thresholds = [x for x in thresholds if eff_min - 1e-4 <= x <= eff_max + 1e-4]
+        if not valid_thresholds:
+            # If no discrete thresholds fit inside the custom range, clamp to closest
+            valid_thresholds = [min(thresholds, key=lambda x: abs(x - eff_min))]
+
+        # Query Pre-Cursor Pattern Mining Intelligence Layer
+        pattern_advice = None
+        pattern_probs = {}
+        pattern_scores = {}
+        if hasattr(self, "pattern_tracker") and self.pattern_tracker is not None:
+            cur_window = self.get_current_window()
+            if cur_window is not None:
+                pattern_advice = self.pattern_tracker.get_best_target_advice(
+                    cur_window,
+                    regime_action=action,
+                    min_target=eff_min,
+                    max_target=eff_max
+                )
+                try:
+                    pattern_probs = self.pattern_tracker.compute_class_probabilities(cur_window)
+                    pattern_scores = self.pattern_tracker.get_all_scores(cur_window)
+                except Exception:
+                    pass
+
+        # Composite multi-factor scoring for each candidate in valid_thresholds
+        candidate_composite_scores = {}
+        for c in valid_thresholds:
+            # 1. Overdelay ratio contribution (normalized, cap at 2.0)
+            c_ratio = min(2.0, ratios.get(c, 1.0))
+            score_overdelay = c_ratio / 2.0  # in [0.0, 1.0]
+
+            # 2. Pattern similarity & probability contribution
+            c_prob = pattern_probs.get(c, 1.0 / max(1, len(valid_thresholds)))
+            c_sim = pattern_scores.get(c, {}).get("similarity", 0.50) if pattern_scores else 0.50
+            score_pattern = 0.60 * c_sim + 0.40 * min(1.0, c_prob * 2.5)
+
+            # 3. Empirical historical accuracy contribution
+            hist_wr = pattern_scores.get(c, {}).get("details", {}).get("historical_win_rate", 0.50) if pattern_scores else 0.50
+            score_accuracy = min(1.0, hist_wr)
+
+            # Combined weighted score (30% delay ratio, 40% pattern alignment, 30% empirical accuracy)
+            total_score = 0.30 * score_overdelay + 0.40 * score_pattern + 0.30 * score_accuracy
+            candidate_composite_scores[c] = total_score
+
+        # Temperature-softmax distribution over candidate scores
+        import math, random
+        temperature = 0.15
+        max_s = max(candidate_composite_scores.values()) if candidate_composite_scores else 1.0
+        exp_scores = {c: math.exp((s - max_s) / temperature) for c, s in candidate_composite_scores.items()}
+        sum_exp = sum(exp_scores.values()) or 1.0
+        prob_dist = {c: exp_scores[c] / sum_exp for c in exp_scores}
+
+        sorted_candidates = sorted(candidate_composite_scores.keys(), key=lambda x: candidate_composite_scores[x], reverse=True)
+        top_c = sorted_candidates[0]
+        if prob_dist.get(top_c, 0.0) >= 0.45 or getattr(self, "_is_backtesting", False):
+            best_threshold = top_c
+        else:
+            r_val = random.random()
+            cum = 0.0
+            best_threshold = top_c
+            for c, p in prob_dist.items():
+                cum += p
+                if r_val <= cum:
+                    best_threshold = c
+                    break
+
+        # Honor high-confidence pattern sieve advice if present
+        if pattern_advice and pattern_advice.get("advised", False):
+            adv_target = pattern_advice.get("target_class")
+            if adv_target in valid_thresholds or (adv_target and eff_min - 1e-4 <= adv_target <= eff_max + 1e-4):
+                best_threshold = adv_target
+                if not getattr(self, "_is_backtesting", False) and not getattr(self, "_is_warming_up", False):
+                    logger.info(
+                        f"🧠 [Pattern Tracker Sieve] Locked onto range target {best_threshold}x (Sim: {pattern_advice.get('similarity', 0):.2f}, "
+                        f"Prob: {pattern_advice.get('confidence', 0)*100:.1f}%, Range: [{eff_min:.1f}x - {eff_max:.1f}x], Reason: {pattern_advice.get('reason')})"
+                    )
+
+        if not getattr(self, "_is_backtesting", False) and not getattr(self, "_is_warming_up", False):
+            logger.info(
+                f"🎯 [Secondary Panel Cashout Advisor] Range: [{eff_min:.1f}x - {eff_max:.1f}x] | "
+                + "Composite scores: " + ", ".join([f"{x}x: {candidate_composite_scores.get(x, 0):.2f}" for x in valid_thresholds])
+                + f" | Selected Dynamic Target: {best_threshold:.2f}x | Regime: {action}"
+            )
+        final_target = float(best_threshold)
+        self._sec_target_cache = (self.total_rounds, cache_key, final_target)
+        return final_target
+
+    def select_conservative_secondary_target(self, min_target: float = 1.5, max_target: Optional[float] = None, regime_action: Optional[str] = None) -> float:
+        """Alias for select_secondary_panel_cashout with regime-adaptive bounds."""
+        return self.select_secondary_panel_cashout(min_target=min_target, max_target=max_target, regime_action=regime_action)
+
+    def chisquare_regime_test(self, window: int = 500, min_class_count: int = 5):
+        recent = list(self.streak_history)[-window:]
+        n = len(recent)
+        if n < 50:
+            return None
+
+        from collections import Counter as _Counter
+        obs_counts = _Counter(recent)
+        max_k = max(obs_counts.keys()) if obs_counts else 0
+
+        bins_obs, bins_exp = [], []
+        cum_p = 0.0
+        tail_obs = 0
+        tail_exp_total = 0.0
+        for k in range(0, max_k + 1):
+            p_k = (self.q ** k) * self.p_hit
+            exp_k = n * p_k
+            cum_p += p_k
+            if exp_k < min_class_count:
+                tail_obs += obs_counts.get(k, 0)
+                tail_exp_total += exp_k
+                continue
+            bins_obs.append(obs_counts.get(k, 0))
+            bins_exp.append(exp_k)
+
+        tail_exp_total += n * (1.0 - cum_p)
+        if tail_exp_total >= 1.0:
+            bins_obs.append(tail_obs)
+            bins_exp.append(tail_exp_total)
+
+        if len(bins_obs) < 2:
+            return None
+
+        chi2 = sum(((o - e) ** 2) / e for o, e in zip(bins_obs, bins_exp) if e > 0)
+        dof = len(bins_obs) - 1
+
+        p_value = self._chi2_sf(chi2, dof)
+
+        return {
+            "chi2": round(chi2, 3),
+            "dof": dof,
+            "p_value": round(p_value, 5),
+            "significant": p_value < 0.05,
+            "n_classes_tested": len(bins_obs),
+            "n_streaks": n,
+        }
+
+    @staticmethod
+    def _chi2_sf(x: float, k: int) -> float:
+        if x <= 0 or k <= 0:
+            return 1.0
+        a = k / 2.0
+        xx = x / 2.0
+        if xx < a + 1.0:
+            term = 1.0 / a
+            total = term
+            n_ = a
+            for _ in range(200):
+                n_ += 1.0
+                term *= xx / n_
+                total += term
+                if abs(term) < abs(total) * 1e-12:
+                    break
+            gln = math.lgamma(a)
+            P = total * math.exp(-xx + a * math.log(xx) - gln)
+            return max(0.0, min(1.0, 1.0 - P))
+        else:
+            tiny = 1e-300
+            b = xx + 1.0 - a
+            c = b
+            d = 1.0 / b
+            h = d
+            for i in range(1, 200):
+                an_ = -i * (i - a)
+                b += 2.0
+                d = an_ * d + b
+                if abs(d) < tiny:
+                    d = tiny
+                c = b + an_ / c
+                if abs(c) < tiny:
+                    c = tiny
+                d = 1.0 / d
+                delta = d * c
+                h *= delta
+                if abs(delta - 1.0) < 1e-12:
+                    break
+            gln = math.lgamma(a)
+            Q = math.exp(-xx + a * math.log(xx) - gln) * h
+            return max(0.0, min(1.0, Q))
+
+    def cluster_warning(self) -> bool:
+        for k in range(self.current_T + 1, min(20, self.current_T + 8)):
+            gaps = self.class_gaps.get(k)
+            if not gaps or len(gaps) < 3:
+                continue
+            arr = list(gaps)
+            mean_ = sum(arr) / len(arr)
+            std_  = (sum((x - mean_)**2 for x in arr) / len(arr)) ** 0.5
+            if std_ == 0:
+                continue
+            current_gap = (self.total_rounds - (self.last_occurrence.get(k) or self.total_rounds))
+            if current_gap < mean_ - std_:
+                return True
+        return False
+
+    def se_pause(self) -> bool:
+        _, thr = self.COOLDOWN_PARAMS.get(min(self.current_T, 10), (0.65, 0.30))
+        gaps = self.class_gaps.get(self.current_T)
+        if not gaps or len(gaps) < 3:
+            return False
+        
+        # Regime-adaptive tolerance proportional to signal strength:
+        # In sustained hot regimes (EXPLOIT_MILD / EXPLOIT_AGGRESSIVE), dynamically expand threshold
+        # proportional to signal strength (e.g. + 0.05 + 0.08 * sig_strength) so high-conviction continuation
+        # opportunities are not prematurely paused. In DEFENSE, tighten proportionately.
+        comp = getattr(self, "last_composite", None)
+        if comp and isinstance(comp, dict):
+            action = comp.get("action", "")
+            sig_strength = float(comp.get("signal_strength", 0.5) or 0.5)
+            if action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE"):
+                thr = thr + (0.05 + 0.08 * sig_strength)
+            elif action == "DEFENSE":
+                thr = max(0.15, thr - (0.03 + 0.04 * sig_strength))
+
+        return self.se_ratio(self.current_T) > thr
+
+    def compute_dynamic_T(self) -> int:
+        """
+        Computes a mathematically grounded dynamic target threshold T in [3, 10] based on:
+        1. Multi-timescale ETI tension & Chi-Square regime classification (p-value, direction, effect size)
+        2. Neural Regime Optimizer (NRO) disparity
+        3. Markov Chain state transition probabilities (P(to Cold) vs P(to Hot))
+        4. Class 7+ cold streak ratio defense (c6, c7, c8, c10 ratios)
+        5. Extreme cold anomaly pre-emption (defending against long tails >12)
+        """
+        comp = getattr(self, "last_composite", None)
+        if comp is None:
+            try:
+                comp = self.composite_regime_signal(list(self.recent_crashes))
+                self.last_composite = comp
+            except Exception:
+                comp = {}
+
+        action = comp.get("action", "STANDARD")
+        eti = comp.get("eti", {})
+        eti_val = eti.get("eti", 0.0) if isinstance(eti, dict) else 0.0
+        chisq = comp.get("chisq", {})
+        p_val = chisq.get("p_value", 1.0) if isinstance(chisq, dict) and chisq else 1.0
+
+        # Retrieve NRO disparity and adjustments
+        nn_t_adj, nn_m_adj, disparity = self.neural_optimizer.get_optimal_adjustment(self)
+
+        # Class 6-10 overdue ratios
+        cold_ratios = {}
+        for k in range(6, 11):
+            exp_c = self.expected_gap(k)
+            live_c = self.live_cold_gap(k)
+            cold_ratios[k] = live_c / exp_c if exp_c > 0 else 0.0
+        max_c7_plus_ratio = max(cold_ratios.values()) if cold_ratios else 0.0
+
+        # Markov Chain Transition Probabilities
+        curr_quad = comp.get("quadrant", "Q1_NORMAL_COLD") if comp else "Q1_NORMAL_COLD"
+        try:
+            if hasattr(self, "neural_optimizer") and self.neural_optimizer and hasattr(self.neural_optimizer, "markov_classifier") and self.neural_optimizer.markov_classifier:
+                m_probs = self.neural_optimizer.markov_classifier.get_transition_probs_from_state(curr_quad)
+            else:
+                m_probs = [0.25, 0.25, 0.25, 0.25]
+        except Exception:
+            m_probs = [0.25, 0.25, 0.25, 0.25]
+        p_to_cold = m_probs[1] if len(m_probs) > 1 else 0.25  # Q2 index
+        p_to_hot = m_probs[3] if len(m_probs) > 3 else 0.25   # Q4 index
+
+        # Check recent long streaks
+        recent_streaks = list(self.streak_history)[-40:]
+        long_streaks_count = sum(1 for s in recent_streaks if s >= 7)
+        depth_10_count = sum(1 for s in recent_streaks if s >= 10)
+
+        T = self.base_T
+
+        # --- 1. Proactive Defense: Cold Regime / High Disparity / Class 7+ Risk ---
+        if (
+            action == "DEFEND"
+            or (eti_val > 25.0 and p_val < 0.05)
+            or disparity < -0.35
+            or max_c7_plus_ratio >= 1.25
+            or p_to_cold >= 0.45
+            or long_streaks_count >= 2
+            or depth_10_count >= 1
+        ):
+            t_bump = 2 if (disparity < -0.50 or max_c7_plus_ratio >= 1.45 or depth_10_count >= 1 or p_val < 0.02) else 1
+            T = self.base_T + t_bump
+            self.intelligent_layer_active = True
+            self.intelligent_layer_reason = (
+                f"🛡️ Proactive Cold Defense: Raised T to {T} "
+                f"(Disparity={disparity:+.2f}, Class 7+ Ratio={max_c7_plus_ratio:.2f}, P(Cold)={p_to_cold:.2f})"
+            )
+
+        # --- 2. Proactive Exploitation: Hot Regime / Surplus Variance / High P(Hot) ---
+        elif (
+            action in ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD")
+            or (eti_val < -20.0 and p_val < 0.05)
+            or disparity > 0.40
+            or p_to_hot >= 0.45
+        ):
+            # Cap t_drop strictly to 1 so T never drops below 2, preventing premature hot regime entries
+            t_drop = 1
+            proposed_T = max(2, self.base_T - t_drop)
+            is_valid, rej_reason = self.verify_negative_t_adjustment(proposed_T)
+            if is_valid:
+                T = proposed_T
+                self.intelligent_layer_active = True
+                self.intelligent_layer_reason = (
+                    f"🔥 Proactive Hot Exploit: Lowered T to {T} "
+                    f"(Disparity={disparity:+.2f}, Action={action}, P(Hot)={p_to_hot:.2f})"
+                )
+            else:
+                T = self.base_T
+                self.intelligent_layer_reason = f"Negative T adjustment unverified ({rej_reason}). Kept T={self.base_T}."
+
+        # --- 3. Dynamic Fine Adjustment from Neural Regime Optimizer & ETI ---
+        else:
+            combined_t_adj = comp.get("t_adjustment", 0) + nn_t_adj
+            proposed_T = self.base_T + combined_t_adj
+            if proposed_T < self.base_T:
+                is_valid, _ = self.verify_negative_t_adjustment(proposed_T)
+                if not is_valid:
+                    proposed_T = self.base_T
+            T = proposed_T
+
+        # --- 4. Extreme Cold Tail Anomaly Defense (>12 Cold Rounds in Progress) ---
+        if self.current_streak >= 12:
+            T = max(T, min(self.base_T + 2, self.base_T + 3))
+            self.intelligent_layer_active = True
+            self.intelligent_layer_reason = f"🚨 Extreme streak tail (>12 rounds). Pre-empting catastrophic entry: Raised T={T}."
+
+        # --- 5. Advanced Lead-Lag Micro-Trend Modulation (Lag +2 Cross-Correlation) ---
+        ll_sig = getattr(self, "lead_lag_trend_signal", 0.0)
+        if ll_sig >= 0.10:
+            proposed_T = T - 1
+            if proposed_T < self.base_T:
+                is_valid, _ = self.verify_negative_t_adjustment(proposed_T)
+                if is_valid:
+                    T = proposed_T
+            else:
+                T = proposed_T
+        elif ll_sig <= -0.10:
+            T = min(self.base_T + 2, T + 1)
+
+        # Bound T safely around base_T (at most +2 over base_T)
+        T = max(2, min(self.base_T + 2, T))
+        return T
+
+    def adapt(self):
+        # 0. Enforce Lock State if adjuster_locked is True
+        if getattr(self, "adjuster_locked", False):
+            self.current_T = self.base_T
+            self.current_M = self.base_M
+            self.intelligent_layer_active = False
+            self.intelligent_layer_reason = f"T & M Adjuster is LOCKED by user command (T={self.base_T}, M={self.base_M})."
+            return
+
+        # Initialize default overrides
+        self.intelligent_layer_active = False
+        self.intelligent_layer_reason = ""
+        self.stake_multiplier_override = 1.0
+        self.t_target_override = None
+
+        if not getattr(self, "nro_dynamic_t_m", True):
+            self.current_T = self.base_T
+            self.current_M = self.base_M
+            return
+
+        # Compute multi-factor dynamic T
+        self.current_T = self.compute_dynamic_T()
+
+        # Dynamically balance depth M with current_T:
+        # If T is raised (cautious/defensive mode), reduce starting stake exposure & allow safe depth M
+        if self.current_T > self.base_T:
+            self.stake_multiplier_override = 0.5 if (self.current_T - self.base_T >= 2) else 0.75
+            self.current_M = max(2, min(18, self.base_M + 1))
+        elif self.current_T < self.base_T:
+            self.stake_multiplier_override = 1.5 if (self.base_T - self.current_T >= 2) else 1.25
+            self.current_M = max(2, min(18, self.base_M))
+        else:
+            self.stake_multiplier_override = 1.0
+            self.current_M = self.base_M
+
+        # Cooldown adjustments
+        cf_default, _ = self.COOLDOWN_PARAMS.get(min(self.current_T, 10), (0.65, 0.30))
+        comp = self.last_composite or {}
+        action = comp.get("action", "STANDARD")
+        if action == "DEFEND":
+            self.cooldown_factor = min(0.85, cf_default + 0.10)
+        elif action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE"):
+            self.cooldown_factor = max(0.45, cf_default - 0.05)
+        else:
+            self.cooldown_factor = cf_default
+
+    def observe(self, crash: float, round_no: int, player_count=None, total_win=None):
+        # Update moving averages in the neural optimizer
+        self.neural_optimizer.update_moving_averages(player_count, total_win, crash)
+
+        # 1. Record state for the round *before* the crash updates the state
+        self.neural_optimizer.record_state(round_no, self)
+
+        # Extract normalized state feature vector for sequence mining
+        feat_vec = self.neural_optimizer.build_features(self)
+        self.feature_history.append(feat_vec)
+
+        # If a qualifying crash multiplier occurred and we have enough preceding history, record trajectory
+        if crash >= 2.0 and len(self.feature_history) > 10:
+            preceding_window = list(self.feature_history)[-11:-1]
+            if len(preceding_window) == 10:
+                self.pattern_tracker.add_sequence(crash, preceding_window)
+
+        # 2. Update states with the current round's crash first so we are completely up-to-date
+        self.total_rounds = round_no
+        self.recent_crashes.append(crash)
+
+        # Update last crash threshold rounds
+        if not hasattr(self, "last_crash_threshold_rounds"):
+            self.last_crash_threshold_rounds = {2: 0, 3: 0, 5: 0, 10: 0, 20: 0, 50: 0, 100: 0}
+        for x in [2, 3, 5, 10, 20, 50, 100]:
+            if crash >= x:
+                self.last_crash_threshold_rounds[x] = round_no
+
+        if crash >= 2.0:
+            # Cold streak ends! Record length.
+            cls = self.current_streak
+            prev = self.last_occurrence.get(cls)
+            if prev is not None:
+                self.class_gaps[cls].append(round_no - prev)
+            self.last_occurrence[cls] = round_no
+            self.streak_history.append(self.current_streak)
+
+            # Retrospectively train the neural network for all the rounds in this cold streak
+            median_gap = self.median_gap(self.current_T)
+            for r in range(round_no - cls, round_no + 1):
+                self.neural_optimizer.process_outcome(r, cls, median_gap)
+
+            self.current_streak = 0
+
+            # Hot streak continues!
+            self.current_hot_streak += 1
+        else:
+            # Hot streak ends! Record length.
+            hls = self.current_hot_streak
+            prev_hot = self.last_hot_occurrence.get(hls)
+            if prev_hot is not None:
+                self.hot_class_gaps[hls].append(round_no - prev_hot)
+            self.last_hot_occurrence[hls] = round_no
+            self.hot_streak_history.append(self.current_hot_streak)
+            self.current_hot_streak = 0
+
+            # Cold streak continues!
+            self.current_streak += 1
+
+        if self.in_cooldown:
+            self.cooldown_remaining -= 1
+            if self.cooldown_remaining <= 0:
+                self.in_cooldown = False
+
+        # Update composite quadrant streak/persistence
+        prev_action = None
+        if self.last_composite is not None:
+            prev_action = self.last_composite.get("action")
+
+        comp = self.composite_regime_signal(list(self.recent_crashes))
+        quadrant = comp["quadrant"]
+        if quadrant == self.last_quadrant:
+            self.quadrant_streak += 1
+        else:
+            self.quadrant_streak = 1
+            self.last_quadrant = quadrant
+
+        comp["persistence"] = self.quadrant_streak
+        persistence_mult = min(3.0, 1.0 + (self.quadrant_streak - 1) * 0.5)
+        comp["persistence_mult"] = round(persistence_mult, 2)
+        self.last_composite = comp
+
+        current_action = comp.get("action")
+        self.is_exploitation_shift = (
+            prev_action not in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE") and
+            current_action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE")
+        )
+
+        # Update lead-lag cross-correlation buffer
+        if player_count is not None or total_win is not None:
+            self.update_lead_lag_data({
+                "crash_multiplier": crash,
+                "total_win_peak_kes": float(total_win or 0.0),
+                "player_count_peak": float(player_count or 0.0)
+            })
+            self.compute_lead_lag_signal(lag=2)
+
+        # Trigger dynamic capital & solvency re-calibration every 50 rounds
+        self.round_counter_since_calibration = getattr(self, "round_counter_since_calibration", 0) + 1
+        if self.round_counter_since_calibration >= 50:
+            self.round_counter_since_calibration = 0
+            self.auto_calibrate_capital()
+
+        # Settle parameters on every single round end for continuous optimization
+        self.adapt()
+
+        # 2. Decide for the UPCOMING round now that we have updated our states
+        sig, stake, reason = self.decide()
+
+        # Return the up-to-date decision for logging/settlement
+        return sig, stake, reason
+
+    def decide(self):
+        ol   = self.overload_score()
+        cl   = self.cluster_warning()
+        sp   = self.se_pause()
+        mgap = self.median_gap(self.current_T)
+        min_floor = self.current_T + 1
+        cooldown_rounds = max(min_floor, int(self.cooldown_factor * mgap))
+
+        # Get composite signal
+        recent_list = list(self.recent_crashes)
+        comp = self.last_composite
+        if comp is None:
+            comp = self.composite_regime_signal(recent_list)
+            self.last_composite = comp
+
+        quadrant = comp["quadrant"]
+        action = comp["action"]
+        stake_mult = comp["stake_mult"]
+        chisq_sig = comp["chisq"]["significant"] if comp["chisq"] else False
+        chisq_p = comp["chisq"]["p_value"] if comp["chisq"] else None
+
+        self.last_prediction = {
+            "round_id":   self.total_rounds,
+            "T":          self.current_T,
+            "M":          self.current_M,
+            "streak":     self.current_streak,
+            "mean_gap":   round(self.expected_gap(self.current_T), 2),
+            "median_gap": round(mgap, 2),
+            "cooldown":   cooldown_rounds,
+            "overload":   round(ol, 4),
+            "cluster":    int(cl),
+            "se_pause":   int(sp),
+            "chisq_p":    chisq_p,
+            "chisq_sig":  int(chisq_sig),
+        }
+
+        if not self.session_active:
+            self.last_signal = "STOP"
+            self.last_reason = "Session ended (profit target or stop-loss hit)"
+            return self.last_signal, 0.0, self.last_reason
+
+        if self.profit >= self.profit_target or self.profit <= self.stop_loss:
+            self.session_active = False
+            self.last_signal = "STOP"
+            self.last_reason = "Profit target / stop-loss reached"
+            return self.last_signal, 0.0, self.last_reason
+
+        # ── Martingale Active Sequence ──
+        if self.active_bet_sequence:
+            self.last_signal = "BET"
+            final_stake = round(self.martingale_start_stake * (2 ** self.martingale_step), 2)
+            self.last_reason = (f"Martingale Step {self.martingale_step + 1}/{self.current_M} "
+                                f"| Stake: {final_stake} (Start: {self.martingale_start_stake:.2f}) "
+                                f"| Streak: {self.current_streak}")
+            return self.last_signal, final_stake, self.last_reason
+
+        # ── Advisor checks (Only apply when starting a new sequence) ──
+        if getattr(self, "pure_martingale", False):
+            pass
+        else:
+            if action == "DEFEND":
+                self.last_signal = "WAIT"
+                self.last_reason = f"Confirmed COLD Regime Shift (p={chisq_p:.4f}) — protecting capital"
+                return self.last_signal, 0.0, self.last_reason
+
+            if ol > 0.35 or cl:
+                self.last_signal = "WAIT"
+                self.last_reason = f"High-risk regime (overload={ol:.2f}, cluster={cl})"
+                return self.last_signal, 0.0, self.last_reason
+
+            if sp:
+                self.last_signal = "WAIT"
+                self.last_reason = f"SE/mean too high for class {self.current_T} — estimate unreliable"
+                return self.last_signal, 0.0, self.last_reason
+
+            if self.in_cooldown:
+                self.last_signal = "WAIT"
+                self.last_reason = f"Cooldown: {self.cooldown_remaining} rounds remaining"
+                return self.last_signal, 0.0, self.last_reason
+
+        # ── Trigger a new martingale sequence or force on exploitation shift! ──
+        if self.current_streak >= self.current_T or getattr(self, "is_exploitation_shift", False):
+            balance = getattr(self, "current_balance", 10000.0)
+            stake_floor = getattr(self, "min_stake", 1.0)
+
+            # Hot variance primary panel scaling multiplier
+            regime_mult = 1.0
+            if action in ("EXPLOIT_MILD", "EXPLOIT_AGGRESSIVE"):
+                signed_adj = self.current_T - self.base_T
+                # Only scale up if T was legitimately raised for deep conviction, NEVER if T was lowered
+                if signed_adj > 0:
+                    if signed_adj == 2:
+                        regime_mult = 1.5
+                    elif signed_adj > 2:
+                        regime_mult = 2.0
+
+            start_stake, eff_M, intel_reason = self.compute_intelligent_martingale_parameters(
+                balance=balance,
+                regime_mult=regime_mult
+            )
+
+            if start_stake < stake_floor or eff_M < 1:
+                self.active_bet_sequence = False
+                self.last_signal = "WAIT"
+                self.last_reason = f"🛑 [Solvency/Stop-Loss Guard] Cannot place bet: {intel_reason}"
+                return self.last_signal, 0.0, self.last_reason
+
+            self.current_M = eff_M
+            self.active_bet_sequence = True
+            self.martingale_step = 0
+            self.martingale_start_stake = start_stake
+
+            self.last_signal = "BET"
+            final_stake = self.martingale_start_stake
+            self.last_reason = (f"Trigger reached! (Streak {self.current_streak} >= T={self.current_T} "
+                                f"or Exploitation Shift={getattr(self, 'is_exploitation_shift', False)}) "
+                                f"| Starting Martingale | Step 1/{self.current_M} | Stake: {final_stake:.2f} KES "
+                                f"| {intel_reason}")
+            return self.last_signal, final_stake, self.last_reason
+
+        self.last_signal = "WAIT"
+        self.last_reason = f"Streak {self.current_streak} < T={self.current_T} | {comp['label']}"
+        return self.last_signal, 0.0, self.last_reason
+
+    def compute_dual_panel_parameters(
+        self,
+        balance: Optional[float] = None,
+        regime_mult: float = 1.0,
+        signal_quality_mult: float = 1.0
+    ) -> Tuple[float, float, int, float, float, str]:
+        """
+        Computes synchronized, mathematically sound staking parameters for BOTH Panel 1 (Primary)
+        and Panel 2 (Secondary) with dynamic bankroll awareness.
+        
+        Mathematical Specification:
+        1. Panel 1 requires 64 * P1_start to guarantee Martingale depth M=6 (sequence cost = 63 * P1_start).
+        2. Panel 2 reserve set aside is at least 10 rounds of the Panel 1 start stake (sec_reserve_rounds * P1_start).
+        3. Panel 2 first bet stake is determined directly by the primary panel's start stake (P2_start = P1_start).
+        4. Total required starting amount is configured by bare_min_balance (default 100.0 KES in config.yaml).
+        
+        Returns:
+            (p1_start, p2_start, effective_M, p1_stop_loss, p2_reserve_budget, rationale)
+        """
+        import time
+        bal = balance if balance is not None else getattr(self, "current_balance", 10000.0)
+        stake_floor = float(getattr(self, "min_stake", 1.0))
+        base_p1_unit = float(getattr(self, "base_capital_unit", 64.0))
+        bare_min_bal = float(getattr(self, "bare_min_balance", 100.0))
+        sec_res_rounds = int(getattr(self, "sec_reserve_rounds", 10))
+        max_start_cap = float(getattr(self, "max_start_stake_cap", 50.0))
+
+        # Check bare minimum capital requirement (configured in config.yaml, default 100 KES)
+        if bal < bare_min_bal:
+            return 0.0, 0.0, 0, 0.0, 0.0, (
+                f"🛑 [Capital Protection] Balance {bal:.2f} KES < bare minimum {bare_min_bal:.2f} KES required "
+                f"(Panel 1: {base_p1_unit:.0f} KES + Panel 2 {sec_res_rounds} rounds reserve: {sec_res_rounds * stake_floor:.0f} KES + safety margin). "
+                f"Live wagering disabled on both panels; simulation recommended."
+            )
+
+        # Register or track opening session balance for growth watcher
+        if getattr(self, "initial_session_balance", None) is None and bal > 0:
+            self.initial_session_balance = bal
+            self.tripling_anchor_balance = bal
+            self.tripling_count = 0
+            self.last_sl_scale_time = time.time()
+            self.sl_scale_multiplier = 1.0
+
+        # Compounding Capital Growth & Active Drawdown Stake Reduction:
+        # Step up starting stake whenever account balance triples (3x, 9x, 27x progression).
+        # Step down starting stake gracefully during active drawdown so risk is never escalated.
+        stake_scaling_active = getattr(self, "stake_scaling_enabled", True)
+        max_scaled_cap = float(getattr(self, "max_scaled_stake", 50.0))
+        tripling_growth_mult = 1.0
+
+        if stake_scaling_active and bal > 0:
+            anchor_bal = float(getattr(self, "tripling_anchor_balance", None) or getattr(self, "initial_session_balance", bal) or bal)
+            if anchor_bal > 0:
+                # Step up on balance growth
+                while bal >= (3.0 * anchor_bal):
+                    self.tripling_count = getattr(self, "tripling_count", 0) + 1
+                    self.tripling_anchor_balance = anchor_bal * 3.0
+                    anchor_bal = self.tripling_anchor_balance
+                    logger.info(f"🚀 [Capital Tripled] Account balance reached {bal:.2f} KES! Tripling step {self.tripling_count} reached. New anchor balance: {anchor_bal:.2f} KES.")
+
+                # Step down on active drawdown
+                while getattr(self, "tripling_count", 0) > 0 and bal < (anchor_bal / 2.0):
+                    self.tripling_count -= 1
+                    self.tripling_anchor_balance = max(float(getattr(self, "initial_session_balance", bal) or bal), anchor_bal / 3.0)
+                    anchor_bal = self.tripling_anchor_balance
+                    logger.info(f"🛡️ [Drawdown Stake Reduction] Balance dropped to {bal:.2f} KES. Tripling step reduced to {self.tripling_count}. New anchor: {anchor_bal:.2f} KES.")
+
+                count = getattr(self, "tripling_count", 0)
+                if count > 0:
+                    tripling_growth_mult = float(2 ** count)
+
+        # Intelligent Watcher profit scaling check
+        verified_profit = float(getattr(self, "profit", 0.0))
+        opening_bal = float(getattr(self, "initial_session_balance", bal) or bal)
+        now_ts = time.time()
+        last_scale_ts = float(getattr(self, "last_sl_scale_time", 0.0))
+        cooldown_sec = 600.0
+
+        is_market_stable = True
+        try:
+            comp = self.last_composite or {}
+            quadrant = comp.get("quadrant", "Q1_NORMAL_COLD")
+            if "CRASH" in quadrant or "VOLATILE" in quadrant:
+                is_market_stable = False
+        except Exception:
+            pass
+
+        if (
+            opening_bal > 0
+            and verified_profit >= (2.0 * opening_bal * self.sl_scale_multiplier)
+            and (now_ts - last_scale_ts) >= cooldown_sec
+            and is_market_stable
+            and self.sl_scale_multiplier < 4.0
+        ):
+            self.sl_scale_multiplier *= 2.0
+            self.last_sl_scale_time = now_ts
+
+        # Dual-Panel Combined Unit Cost: Base P1 (64 KES) + P2 10-round reserve (10 KES) = 74 KES per unit
+        dual_unit_capital = base_p1_unit + (sec_res_rounds * stake_floor)
+        U = bal / max(1.0, dual_unit_capital)
+
+        if U < 2.0:
+            unit_multiplier = 1
+            calculated_p1 = stake_floor
+            target_p1_sl_budget = 1.0 * base_p1_unit
+        else:
+            raw_N = int(math.floor(bal / max(1.0, base_p1_unit))) if base_p1_unit >= 100.0 else (int(math.floor(U)) - 1)
+            raw_N = max(1, raw_N)
+            max_N_cap = max(1, int(math.floor(max_start_cap / max(1.0, stake_floor))))
+            unit_multiplier = min(raw_N, max_N_cap)
+            
+            if self.sl_scale_multiplier > 1.0 and unit_multiplier * self.sl_scale_multiplier <= max_N_cap:
+                unit_multiplier = int(unit_multiplier * self.sl_scale_multiplier)
+
+            calculated_p1 = float(unit_multiplier * stake_floor)
+            target_p1_sl_budget = float(unit_multiplier * base_p1_unit)
+
+        # Apply capital tripling doubling multiplier if active
+        if tripling_growth_mult > 1.0:
+            scaled_p1 = calculated_p1 * tripling_growth_mult
+            effective_cap = min(max_start_cap, max_scaled_cap)
+            if scaled_p1 > effective_cap:
+                scaled_p1 = effective_cap
+            calculated_p1 = scaled_p1
+            target_p1_sl_budget = target_p1_sl_budget * tripling_growth_mult
+
+        # Dynamic Stop Loss - ensure budget never exceeds available balance
+        if bal > 0 and target_p1_sl_budget > bal:
+            target_p1_sl_budget = bal
+        dynamic_sl = -target_p1_sl_budget
+        self.stop_loss = dynamic_sl
+
+        # Calculate Primary Martingale Depth
+        target_M = self.current_M if self.current_M > 0 else self.base_M
+        max_M_cap = max(6, target_M)
+        survivable_M = int(math.floor(math.log2(1.0 + (target_p1_sl_budget / max(0.01, calculated_p1)))))
+        survivable_M = max(1, min(survivable_M, max_M_cap, 20))
+        effective_M = min(target_M, survivable_M)
+
+        # Apply fine-tuning adjustments to Panel 1
+        intel_mult = getattr(self, "stake_multiplier_override", 1.0) if getattr(self, "intelligent_layer_active", False) else 1.0
+        combined_mult = regime_mult * intel_mult * signal_quality_mult
+        final_p1 = calculated_p1 * combined_mult
+
+        total_depth_factor = (2 ** effective_M) - 1
+        surv_stake_limit = target_p1_sl_budget / max(1, total_depth_factor)
+        final_p1 = max(stake_floor, min(final_p1, max_start_cap, surv_stake_limit))
+
+        if stake_floor.is_integer():
+            final_p1 = float(max(int(stake_floor), int(math.floor(final_p1))))
+        else:
+            final_p1 = round(final_p1, 2)
+
+        while final_p1 * ((2 ** effective_M) - 1) > target_p1_sl_budget and effective_M > 1:
+            effective_M -= 1
+
+        # Panel 2 First Bet Stake & Reserve Calculation:
+        # The secondary panel first stake is determined directly by the primary start stake
+        final_p2 = final_p1
+        p2_reserve_budget = float(sec_res_rounds * final_p1)
+
+        p1_max_cost = final_p1 * ((2 ** effective_M) - 1)
+        total_reserved = p1_max_cost + p2_reserve_budget
+        rebuild_reserve = max(0.0, bal - total_reserved)
+
+        rationale = (
+            f"Dual-Panel Self-Aware Staking: Bal={bal:.2f} KES | Dual Units={U:.2f} (N={unit_multiplier}) "
+            f"| P1 Start={final_p1:.2f} KES (Depth M={effective_M}, SL={dynamic_sl:.2f} KES) "
+            f"| P2 Start={final_p2:.2f} KES (Reserve={p2_reserve_budget:.2f} KES, {sec_res_rounds} rounds) "
+            f"| Total Reserved={total_reserved:.2f} KES | Buffer Reserve={rebuild_reserve:.2f} KES"
+        )
+        return final_p1, final_p2, effective_M, dynamic_sl, p2_reserve_budget, rationale
+
+    def get_stop_loss_advisor_metrics(self, balance: Optional[float] = None) -> dict:
+        """
+        Intelligent Stop-Loss Auto-Setting Advisor:
+        Analyzes the current stop loss setting against live account balance and capital headroom.
+        If nominal stop-loss magnitude is higher than the available balance or affordable budget,
+        dynamically clamps and aligns it to protect against false alerts and catastrophic liquidation.
+        """
+        bal = balance if balance is not None else getattr(self, "current_balance", 1000.0)
+        nominal_sl = float(getattr(self, "stop_loss", -100.0))
+        bare_min = float(getattr(self, "bare_min_balance", 64.0))
+        affordable = max(0.0, bal - bare_min)
+        
+        # Effective stop loss can never exceed available balance or affordable budget
+        eff_sl_mag = min(abs(nominal_sl), affordable if affordable > 0 else max(1.0, bal))
+        effective_sl = -eff_sl_mag
+        current_loss = abs(min(0.0, float(getattr(self, "profit", 0.0))))
+        headroom = max(0.0, eff_sl_mag - current_loss)
+        is_constrained = (abs(nominal_sl) > bal or (affordable > 0 and abs(nominal_sl) > affordable))
+        
+        # Calculate maximum survivable Martingale depth M given current balance
+        start_stake = max(getattr(self, "min_stake", 1.0), getattr(self, "base_unit", 1.0))
+        survivable_M = int(math.floor(math.log2(1.0 + (eff_sl_mag / max(0.01, start_stake))))) if start_stake > 0 else 0
+        survivable_M = max(0, min(survivable_M, 20))
+        
+        return {
+            "nominal_stop_loss": nominal_sl,
+            "effective_stop_loss": effective_sl,
+            "affordable_loss_budget": affordable,
+            "headroom": headroom,
+            "is_constrained": is_constrained,
+            "current_loss": current_loss,
+            "bare_min_balance": bare_min,
+            "current_balance": bal,
+            "max_survivable_m": survivable_M
+        }
+
+    def compute_capital_survival_audit(self, balance: Optional[float] = None, start_stake: Optional[float] = None, base_stake: Optional[float] = None) -> dict:
+        """
+        Computes dynamic bankroll survival depth, cold streak survivability,
+        solvency tier badge, and risk level based on live account balance and current start stake.
+        """
+        bal = float(balance if balance is not None else getattr(self, "current_balance", 0.0) or 0.0)
+        target_stake = start_stake if start_stake is not None else base_stake
+        s_base = float(target_stake if target_stake is not None else getattr(self, "base_unit", getattr(self, "base_stake", 1.0)) or 1.0)
+        s_base = max(getattr(self, "min_stake", 1.0), s_base)
+        stake_floor = getattr(self, "min_stake", 1.0)
+        T_entry = int(getattr(self, "current_T", getattr(self, "base_T", 6)))
+        M_target = int(getattr(self, "current_M", getattr(self, "base_M", 8)))
+        sec_res_rounds = int(getattr(self, "sec_reserve_rounds", 10))
+
+        # Max survivable Martingale steps M with current start stake
+        max_m_surv = int(math.floor(math.log2(1.0 + (max(0.0, bal) / max(0.01, s_base))))) if bal >= s_base else 0
+        max_cold_streak_surv = T_entry + max_m_surv
+
+        MAX_HISTORICAL_COLD_STREAK = 15
+        safety_margin_rounds = max_cold_streak_surv - MAX_HISTORICAL_COLD_STREAK
+
+        # Cost calculations
+        cost_target_m = s_base * ((2 ** M_target) - 1)
+        needed_m_for_15 = max(1, 15 - T_entry)
+        cost_for_15_streak = s_base * ((2 ** needed_m_for_15) - 1)
+        p2_reserve = sec_res_rounds * s_base
+
+        # Level 1: 15-Round Survival (Standard historical maximum)
+        req_standard_15 = cost_for_15_streak + p2_reserve + (s_base * 50.0)
+        # Level 2: 17-Round Survival (Bulletproof 11-step defense + P2 + scaling headroom)
+        req_bulletproof_17 = (s_base * 2047.0) + p2_reserve + (s_base * 100.0)
+
+        # Solvency Tier Classification
+        if max_cold_streak_surv >= 17:
+            tier_badge = "🟢 BULLETPROOF IMMUNITY"
+            tier_desc = f"Survives up to {max_cold_streak_surv} cold rounds (exceeds all 64,294 historical extremes by +{safety_margin_rounds} rounds). 0.00% bust risk."
+            risk_level = "MINIMAL"
+            is_optimal = True
+        elif max_cold_streak_surv >= 15:
+            tier_badge = "🟡 HIGH SAFETY"
+            tier_desc = f"Survives up to {max_cold_streak_surv} cold rounds (covers 100% of 64,294 historical rounds, including rare 15-streak outliers)."
+            risk_level = "LOW"
+            is_optimal = True
+        elif max_cold_streak_surv >= 12:
+            tier_badge = "🟠 MODERATE DEFENSE"
+            tier_desc = f"Survives up to {max_cold_streak_surv} cold rounds (covers 99.8% of historical rounds; exposed to extreme 13-15 cold runs)."
+            risk_level = "MODERATE"
+            is_optimal = False
+        else:
+            tier_badge = "🔴 ELEVATED RISK"
+            tier_desc = f"Survives only {max_cold_streak_surv} cold rounds (<12 rounds). Capital insufficient to absorb deep Martingale sequences."
+            risk_level = "HIGH"
+            is_optimal = False
+
+        denom_17 = (2 ** max(1, 17 - T_entry)) - 1
+        rec_start_stake_for_current_bal = max(stake_floor, round(bal / max(1.0, denom_17 + sec_res_rounds), 2))
+
+        return {
+            "current_balance": bal,
+            "base_stake": s_base,
+            "entry_T": T_entry,
+            "configured_M": M_target,
+            "max_survivable_m": max_m_surv,
+            "max_survivable_cold_streak": max_cold_streak_surv,
+            "max_historical_cold_streak": MAX_HISTORICAL_COLD_STREAK,
+            "safety_margin_rounds": safety_margin_rounds,
+            "cost_target_m": cost_target_m,
+            "cost_for_15_streak": cost_for_15_streak,
+            "p2_reserve": p2_reserve,
+            "recommended_standard_capital": round(req_standard_15, 2),
+            "recommended_bulletproof_capital": round(req_bulletproof_17, 2),
+            "solvency_tier": tier_badge,
+            "solvency_description": tier_desc,
+            "risk_level": risk_level,
+            "is_optimal": is_optimal,
+            "rec_start_stake_for_current_bal": rec_start_stake_for_current_bal
+        }
+
+    def compute_minimum_balance(self, start_stake: Optional[float] = None, safety_factor: float = 1.0) -> dict:
+        """
+        On startup, /status, and /solvency, dynamically computes the minimum safe balance
+        for the current start_bet_amount across solvency tiers and formula specifications.
+        """
+        stake_floor = float(getattr(self, "min_stake", 1.0))
+        s_base = float(start_stake if start_stake is not None else getattr(self, "base_unit", getattr(self, "base_stake", 1.0)) or 1.0)
+        s_base = max(stake_floor, s_base)
+        T_entry = int(getattr(self, "current_T", getattr(self, "base_T", 6)))
+        M_target = int(getattr(self, "current_M", getattr(self, "base_M", 8)))
+        sec_res_rounds = int(getattr(self, "sec_reserve_rounds", 10))
+
+        formula_min_balance = (((2 ** (M_target + 2)) - 1) * s_base) + (sec_res_rounds * s_base)
+
+        # High Safety (15 rounds coverage: M = max(1, 15 - T_entry))
+        m_high = max(1, 15 - T_entry)
+        high_safety_min = (s_base * ((2 ** m_high) - 1)) + (sec_res_rounds * s_base) + (s_base * 50.0)
+
+        # Bulletproof (17 rounds coverage: M = max(1, 17 - T_entry))
+        m_bulletproof = max(1, 17 - T_entry)
+        bulletproof_min = (s_base * ((2 ** m_bulletproof) - 1)) + (sec_res_rounds * s_base) + (s_base * 100.0)
+
+        return {
+            "start_stake": s_base,
+            "T": T_entry,
+            "M": M_target,
+            "formula_min_balance": round(formula_min_balance * safety_factor, 2),
+            "high_safety_m": m_high,
+            "high_safety_rounds": 15,
+            "high_safety_min_balance": round(high_safety_min * safety_factor, 2),
+            "bulletproof_m": m_bulletproof,
+            "bulletproof_rounds": 17,
+            "bulletproof_min_balance": round(bulletproof_min * safety_factor, 2),
+            "sec_reserve_budget": round(sec_res_rounds * s_base, 2),
+            "safety_factor": safety_factor
+        }
+
+    def auto_calibrate_capital(self, balance: Optional[float] = None) -> dict:
+        """
+        Automatically adjusts start_bet_amount, effective M, and T based on the live balance
+        so that the solvency tier remains constant (surviving >= 15-17 cold rounds).
+        """
+        bal = float(balance if balance is not None else getattr(self, "current_balance", 0.0) or 0.0)
+        s_base = float(getattr(self, "base_unit", getattr(self, "base_stake", 1.0)) or 1.0)
+        
+        p1_start, p2_start, eff_M, dyn_sl, p2_res, rat = self.compute_dual_panel_parameters(balance=bal)
+        if p1_start > 0:
+            self.base_unit = p1_start
+            s_base = p1_start
+            
+        m_surv = int(math.floor(math.log2(1.0 + (max(0.0, bal) / max(0.01, s_base))))) if bal >= s_base else 0
+        
+        t_adjustment = 0
+        old_T = self.current_T
+        if m_surv < 7:
+            target_T = 8 if m_surv <= 4 else 7
+            if not getattr(self, "adjuster_locked", False):
+                self.current_T = max(self.base_T, target_T)
+                t_adjustment = self.current_T - old_T
+        elif m_surv >= 12:
+            target_T = 5 if m_surv >= 14 else 6
+            if not getattr(self, "adjuster_locked", False):
+                self.current_T = min(self.base_T, target_T)
+                t_adjustment = self.current_T - old_T
+
+        audit = self.compute_capital_survival_audit(bal, s_base)
+        min_req = self.compute_minimum_balance(s_base)
+
+        return {
+            "calibrated_balance": bal,
+            "calibrated_start_stake": s_base,
+            "survivable_m": m_surv,
+            "calibrated_T": self.current_T,
+            "t_adjustment": t_adjustment,
+            "solvency_tier": audit.get("solvency_tier"),
+            "risk_level": audit.get("risk_level"),
+            "bulletproof_min_balance": min_req.get("bulletproof_min_balance"),
+            "high_safety_min_balance": min_req.get("high_safety_min_balance")
+        }
+
+    def update_lead_lag_data(self, round_data: dict):
+        """
+        Appends round telemetry to rolling buffer for cross-correlation micro-trend analysis.
+        """
+        if not round_data or not isinstance(round_data, dict):
+            return
+        c_mult = float(round_data.get("crash_multiplier", 0.0) or 0.0)
+        win_peak = float(round_data.get("total_win_peak_kes", 0.0) or 0.0)
+        p_count = float(round_data.get("player_count_peak", 0.0) or 0.0)
+        
+        self.lead_lag_history.append({
+            "crash_multiplier": c_mult,
+            "total_win_peak_kes": win_peak,
+            "player_count_peak": p_count
+        })
+
+    def compute_lead_lag_signal(self, lag: int = 2) -> dict:
+        """
+        Computes rolling cross-correlation between total_win_peak_kes and subsequent crash_multiplier
+        at lag +2. Modulates AGM decision when correlation exceeds |0.10|.
+        """
+        if len(self.lead_lag_history) < 25:
+            return {
+                "correlation": 0.0,
+                "lag": lag,
+                "trend_signal": "NEUTRAL",
+                "active_override": False,
+                "reason": "Insufficient rolling history (<25 rounds)"
+            }
+        
+        hist = list(self.lead_lag_history)
+        
+        x_vals = [h.get("total_win_peak_kes", 0.0) for h in hist[:-lag]]
+        y_vals = [h.get("crash_multiplier", 0.0) for h in hist[lag:]]
+        
+        mean_x = sum(x_vals) / len(x_vals) if x_vals else 0.0
+        mean_y = sum(y_vals) / len(y_vals) if y_vals else 0.0
+        
+        cov = sum((x - mean_x) * (y - mean_y) for x, y in zip(x_vals, y_vals))
+        var_x = sum((x - mean_x) ** 2 for x in x_vals)
+        var_y = sum((y - mean_y) ** 2 for y in y_vals)
+        
+        denom = math.sqrt(var_x * var_y)
+        corr = (cov / denom) if denom > 1e-9 else 0.0
+        
+        self.lead_lag_correlations.append(corr)
+        self.lead_lag_trend_signal = corr
+        
+        active_override = abs(corr) >= 0.10
+        if corr >= 0.10:
+            trend_signal = "HOT_SURGE_PREDICTED"
+            reason = f"Positive lead-lag correlation (+{corr:.3f} >= +0.10 at lag +{lag}): High win activity predicts higher multipliers in 2 rounds."
+        elif corr <= -0.10:
+            trend_signal = "COLD_COMPRESSION_PREDICTED"
+            reason = f"Negative lead-lag correlation ({corr:.3f} <= -0.10 at lag +{lag}): Contraction signals potential cold clustering in 2 rounds."
+        else:
+            trend_signal = "NEUTRAL"
+            reason = f"Lead-lag correlation ({corr:+.3f}) within normal noise band [-0.10, +0.10]."
+
+        return {
+            "correlation": round(corr, 4),
+            "lag": lag,
+            "trend_signal": trend_signal,
+            "active_override": active_override,
+            "reason": reason
+        }
+
+    def compute_intelligent_martingale_parameters(
+        self,
+        balance: Optional[float] = None,
+        regime_mult: float = 1.0,
+        signal_quality_mult: float = 1.0
+    ) -> Tuple[float, int, str]:
+        """
+        Intelligently determines starting stake, effective depth M, dynamic stop loss, and rebuild reserve.
+        Utilizes the synchronized Dual-Panel Staking Engine.
+        """
+        p1_start, p2_start, eff_M, dyn_sl, p2_res, rationale = self.compute_dual_panel_parameters(
+            balance=balance,
+            regime_mult=regime_mult,
+            signal_quality_mult=signal_quality_mult
+        )
+        return p1_start, eff_M, rationale
+
+    def settle(self, won: bool, stake: float, round_no: int):
+        if stake <= 0:
+            return
+        if won:
+            self.profit += stake
+            # Reset martingale state
+            self.active_bet_sequence = False
+            self.martingale_step = 0
+            self.martingale_start_stake = 0.0
+
+            if getattr(self, "pure_martingale", False):
+                self.in_cooldown = False
+                self.cooldown_remaining = 0
+            else:
+                mgap = self.median_gap(self.current_T)
+                self.cooldown_remaining = max(self.current_T + 1, int(self.cooldown_factor * mgap))
+                self.in_cooldown = True
+        else:
+            self.gross_loss += stake
+            self.profit     -= stake
+            # Increment martingale step
+            if self.active_bet_sequence:
+                self.martingale_step += 1
+                if self.martingale_step >= self.current_M:
+                    # Martingale depth hit stop loss! Terminate sequence.
+                    self.active_bet_sequence = False
+                    self.martingale_step = 0
+                    self.martingale_start_stake = 0.0
+
+        _append_csv(BETS_LOG_PATH, {
+            "timestamp": datetime.utcnow().isoformat(),
+            "round_id":  round_no,
+            "stake":     round(stake, 4),
+            "outcome":   "win" if won else "loss",
+            "profit":    round(self.profit, 4),
+            "T":         self.current_T,
+            "M":         self.current_M,
+            "reason":    self.last_reason,
+        }, ["timestamp","round_id","stake","outcome","profit","T","M","reason"])
+
+    def log_pred(self, round_no: int):
+        p = self.last_prediction
+        _append_csv(PRED_LOG_PATH, {
+            "timestamp":   datetime.utcnow().isoformat(),
+            "round_id":    round_no,
+            "signal":      self.last_signal,
+            "reason":      self.last_reason,
+            "T":           p.get("T"),
+            "M":           p.get("M"),
+            "streak":      p.get("streak"),
+            "mean_gap":    p.get("mean_gap"),
+            "median_gap":  p.get("median_gap"),
+            "cooldown":    p.get("cooldown"),
+            "overload":    p.get("overload"),
+            "cluster":     p.get("cluster"),
+            "se_pause":    p.get("se_pause"),
+            "profit":      round(self.profit, 4),
+        }, ["timestamp","round_id","signal","reason","T","M","streak",
+            "mean_gap","median_gap","cooldown","overload","cluster","se_pause","profit"])
+
+
+# ── Global engine instance ──────────────────────────────────────────────────
+_engine = AGMEngine(base_unit=1.0, base_T=6, base_M=15,
+                    profit_target=50.0, stop_loss=-100.0)
+
+
+def run_smoke_test(n: int = 2000) -> dict:
+    for p in [BETS_LOG_PATH, PRED_LOG_PATH]:
+        if os.path.exists(p):
+            os.remove(p)
+    e   = AGMEngine()
+    rng = random.Random(42)
+    bets = wins = losses = 0
+    for i in range(1, n + 1):
+        crash = 2.5 if rng.random() < 0.483 else 1.0
+        sig, stake, _ = e.observe(crash, i)
+        e.log_pred(i)
+        if sig == "BET" and stake > 0:
+            bets += 1
+            won  = crash >= 2.0
+            wins   += int(won)
+            losses += int(not won)
+            e.settle(won, stake, i)
+    return {
+        "rounds": n, "bets": bets, "wins": wins, "losses": losses,
+        "net_profit": round(e.profit, 2),
+        "final_signal": e.last_signal,
+        "final_T": e.current_T,
+        "final_M": e.current_M,
+    }
+
+
+# =============================================================================
+# BACKTEST ENGINE
+# =============================================================================
+def load_crash_sequence_for_backtest(jsonl_path: str = None, use_current_session_only: bool = True) -> list:
+    path = jsonl_path or JSONL_PATH
+    if not os.path.exists(path):
+        return []
+    records = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            rec = _parse_line(line)
+            if rec is not None:
+                records.append(rec)
+    if not records:
+        return []
+    df = pd.DataFrame(records).sort_values("timestamp").reset_index(drop=True)
+    if use_current_session_only:
+        df_session = get_current_session_df(df)
+        if len(df_session) >= 100:
+            df = df_session
+        else:
+            print(f"⚠️ Current session has only {len(df_session)} rounds. Falling back to full historical data ({len(df)} rounds) to allow backtest.")
+    return df["crash"].astype(float).tolist()
+
+
+def backtest_single_run(crashes: list, base_T: int, base_M: int,
+                         cooldown_factor_override: float = None,
+                         base_unit: float = 1.0,
+                         profit_target: float = 50.0,
+                         stop_loss: float = -100.0) -> dict:
+    e = AGMEngine(base_unit=base_unit, base_T=base_T, base_M=base_M,
+                  profit_target=profit_target, stop_loss=stop_loss)
+    e._is_backtesting = True
+    if cooldown_factor_override is not None:
+        e.cooldown_factor = cooldown_factor_override
+
+    bets = wins = losses = 0
+    max_drawdown = 0.0
+    peak_profit = 0.0
+    ruin_round = None
+
+    for i, crash in enumerate(crashes, start=1):
+        sig, stake, _ = e.observe(crash, i)
+        if cooldown_factor_override is not None:
+            e.cooldown_factor = cooldown_factor_override
+        if sig == "BET" and stake > 0:
+            bets += 1
+            won = crash >= 2.0
+            wins   += int(won)
+            losses += int(not won)
+            e.settle(won, stake, i)
+            peak_profit = max(peak_profit, e.profit)
+            drawdown = peak_profit - e.profit
+            max_drawdown = max(max_drawdown, drawdown)
+            if not e.session_active and ruin_round is None and e.profit <= stop_loss:
+                ruin_round = i
+
+    win_rate = (wins / bets) if bets else 0.0
+    return {
+        "base_T": base_T, "base_M": base_M,
+        "cooldown_factor": cooldown_factor_override if cooldown_factor_override is not None else "adaptive",
+        "rounds": len(crashes), "bets": bets, "wins": wins, "losses": losses,
+        "win_rate": round(win_rate, 4),
+        "net_profit": round(e.profit, 2),
+        "max_drawdown": round(max_drawdown, 2),
+        "ruined": ruin_round is not None,
+        "ruin_round": ruin_round,
+        "final_T": e.current_T, "final_M": e.current_M,
+    }
+
+
+def run_backtest_sweep(crashes: list = None,
+                        T_range=range(3, 9),
+                        M_range=(12, 15, 18),
+                        cooldown_factors=(0.45, 0.55, 0.65, 0.75),
+                        base_unit: float = 1.0,
+                        profit_target: float = 50.0,
+                        stop_loss: float = -100.0,
+                        jsonl_path: str = None) -> list:
+    if crashes is None:
+        crashes = load_crash_sequence_for_backtest(jsonl_path)
+    if len(crashes) < 100:
+        return []
+
+    results = []
+    for T in T_range:
+        for M in M_range:
+            for cf in cooldown_factors:
+                r = backtest_single_run(
+                    crashes, base_T=T, base_M=M, cooldown_factor_override=cf,
+                    base_unit=base_unit, profit_target=profit_target, stop_loss=stop_loss,
+                )
+                r["risk_adjusted_score"] = round(
+                    r["net_profit"] / max(r["max_drawdown"], 1.0), 4
+                )
+                results.append(r)
+
+    results.sort(key=lambda r: r["risk_adjusted_score"], reverse=True)
+    return results
+
+
+def save_backtest_results(results: list, path: str = "backtest_results.csv"):
+    if not results:
+        return
+    header = list(results[0].keys())
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=header)
+        w.writeheader()
+        for r in results:
+            w.writerow(r)
+
+
+# =============================================================================
+# Theme system
+# =============================================================================
+THEMES = {
+    "light": {
+        "bg": "#f5f6fa", "panel_bg": "#ffffff", "text": "#1a1a2e", "subtext": "#5b6472",
+        "grid": "#e3e6ec", "border": "#dde1e8", "template": "plotly_white",
+        "accent": "#2962ff", "up": "#089981", "down": "#f23645", "flat": "#9aa0a6",
+        "watermark": "rgba(0,0,0,0.03)",
+    },
+    "dark": {
+        "bg": "#0e1117", "panel_bg": "#161b22", "text": "#e6e6e6", "subtext": "#9aa0a6",
+        "grid": "#21262d", "border": "#30363d", "template": "plotly_dark",
+        "accent": "#4dabf7", "up": "#089981", "down": "#f23645", "flat": "#6e7681",
+        "watermark": "rgba(255,255,255,0.03)",
+    },
+}
+
+
+def theme_card_style(t: dict, extra: dict = None):
+    style = {
+        "border": f"1px solid {t['border']}", "borderRadius": "8px", "padding": "16px 20px",
+        "margin": "8px", "minWidth": "170px", "textAlign": "center",
+        "boxShadow": "0 2px 6px rgba(0,0,0,0.06)", "background": t["panel_bg"],
+        "color": t["text"], "flex": "1",
+    }
+    if extra:
+        style.update(extra)
+    return style
+
+
+# =============================================================================
+# Dash app definition
+# =============================================================================
+app = dash.Dash(__name__)
+app.title = "Streak Dashboard Pro"
+server = app.server
+
+if callable(getattr(server, "route", None)):
+    @server.route("/assets/aistudio/<path:filename>")
+    def _serve_aistudio_asset(filename):
+        from flask import send_from_directory, abort
+        root_dir = os.path.dirname(os.path.abspath(__file__))
+        for candidate in (
+            os.path.join(root_dir, "public", "assets", "aistudio"),
+            os.path.join(root_dir, "dist", "assets", "aistudio"),
+        ):
+            if os.path.isfile(os.path.join(candidate, filename)):
+                return send_from_directory(candidate, filename)
+        abort(404)
+
+threshold_options = [{"label": f"≥ {t}", "value": t} for t in THRESHOLDS]
+
+_ALL_INDICATOR_OPTIONS = [
+    {"label": "Moving Average (Price)", "value": "MA"},
+    {"label": "RSI", "value": "RSI"},
+    {"label": "Bollinger Bands", "value": "BB"},
+    {"label": "Volume (Total Bets)", "value": "VOL"},
+    {"label": "Volume Moving Average", "value": "VOL_MA"},
+    {"label": "Player Count", "value": "PLAYERS"},
+    {"label": "Player Count Moving Average", "value": "PLAYERS_MA"},
+    {"label": "Tracked Pre-Hit Streak", "value": "TRACKED"},
+    {"label": "Tracked Streak Moving Average", "value": "TRACKED_MA"},
+]
+_MANUAL_INDICATOR_OPTIONS = [
+    {"label": "Moving Average (Price)", "value": "MA"},
+    {"label": "RSI", "value": "RSI"},
+    {"label": "Bollinger Bands", "value": "BB"},
+    {"label": "Tracked Pre-Hit Streak", "value": "TRACKED"},
+    {"label": "Tracked Streak Moving Average", "value": "TRACKED_MA"},
+]
+INDICATOR_OPTIONS = _MANUAL_INDICATOR_OPTIONS if MANUAL_MODE else _ALL_INDICATOR_OPTIONS
+DEFAULT_INDICATORS = ["MA"] if MANUAL_MODE else ["MA", "VOL"]
+
+# Layout
+app.layout = html.Div([
+    # Store settings locally across refreshes
+    dcc.Store(id="theme-store", data="dark", storage_type="local"),
+    dcc.Store(id="manual-last-ts", data=""),
+    dcc.Store(id="agm-mode-store", data="auto"),
+
+    # ── Manual-entry panel (visible in --manual mode) ─────────────
+    html.Div([
+        html.Div([
+            html.Span("📝 MANUAL ENTRY PANEL", style={"fontWeight": "800", "fontSize": "14px",
+                                               "letterSpacing": "0.5px", "color": "#ff9800"}),
+            html.Span("  — Input crash multiplier below to log manually",
+                      style={"fontSize": "13px", "opacity": "0.8"}),
+        ], style={"marginBottom": "12px"}),
+        html.Div([
+            dcc.Input(
+                id="manual-crash-input",
+                type="number", min=1.0, step=0.01,
+                placeholder="e.g. 2.35",
+                style={"width": "140px", "fontSize": "16px", "padding": "8px 12px",
+                       "borderRadius": "6px", "marginRight": "10px", "fontWeight": "bold"},
+            ),
+            html.Button("✅ Submit", id="manual-submit-btn", n_clicks=0,
+                        style={"padding": "8px 22px", "fontWeight": "700", "fontSize": "14px",
+                               "borderRadius": "6px", "border": "none",
+                               "backgroundColor": "#ff9800", "color": "#000",
+                               "cursor": "pointer", "marginRight": "16px"}),
+            html.Span(id="manual-status", style={"fontSize": "13px", "fontWeight": "600"}),
+        ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap", "gap": "6px"}),
+        html.Div(id="manual-last-entries",
+                 style={"marginTop": "12px", "fontSize": "13px", "opacity": "0.85"}),
+    ], id="manual-panel",
+       style={"border": "1px solid #ff9800", "borderRadius": "8px",
+              "padding": "16px 20px", "margin": "16px", "background": "rgba(255, 152, 0, 0.03)"}),
+
+    html.Div(
+        "🤖 Reading data live from scraper logs." if not MANUAL_MODE else "",
+        style={"textAlign":"center","fontSize":"12px","opacity":"0.5","marginTop":"10px","marginBottom":"10px"}
+    ),
+
+    # ---- Top header bar ----
+    html.Div([
+        html.Div([
+            html.Img(
+                src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png",
+                alt="The Cockpit Armageddon Trading Badge",
+                style={
+                    "width": "42px",
+                    "height": "42px",
+                    "borderRadius": "50%",
+                    "objectFit": "cover",
+                    "marginRight": "10px",
+                    "border": "2px solid #00d4ff",
+                    "boxShadow": "0 0 10px rgba(0, 212, 255, 0.35)",
+                },
+            ),
+            html.Span("Aviator Streak Terminal Pro", style={"fontSize": "22px", "fontWeight": "800", "letterSpacing": "-0.5px"}),
+        ], style={"display": "flex", "alignItems": "center"}),
+        html.Div(id="status-bar", style={"fontSize": "14px", "fontWeight": "500"}),
+        # Top-right AGM status block
+        html.Div([
+            html.Div(id="agm-signal-box",
+                     style={"display":"inline-block","padding":"6px 14px","borderRadius":"6px",
+                            "fontWeight":"bold","fontSize":"16px","marginRight":"12px"}),
+            html.Div(id="agm-last15",
+                     style={"display":"inline-block","fontSize":"13px","fontWeight":"600"}),
+        ], style={"display":"flex","alignItems":"center","flexWrap":"wrap","gap":"6px"}),
+        html.Div([
+            html.Button("🌙 Dark", id="theme-toggle-btn", n_clicks=0,
+                        style={"padding": "8px 16px", "borderRadius": "6px", "border": "none",
+                               "cursor": "pointer", "fontWeight": "600"}),
+            html.Button("📖 Operational Guide", id="guide-toggle-btn", n_clicks=0,
+                        style={"padding": "8px 16px", "borderRadius": "6px", "border": "none",
+                               "cursor": "pointer", "fontWeight": "600", "marginLeft": "8px",
+                               "backgroundColor": "#009688", "color": "#ffffff"}),
+            html.Button("📥 Download .py", id="download-btn", n_clicks=0,
+                        style={"padding": "8px 16px", "borderRadius": "6px", "border": "none",
+                               "cursor": "pointer", "fontWeight": "600", "marginLeft": "8px"}),
+            dcc.Download(id="download-script"),
+        ], style={"display": "flex", "alignItems": "center"}),
+    ], id="top-bar", style={"display": "flex", "justifyContent": "space-between",
+                             "alignItems": "center", "padding": "16px 24px",
+                             "flexWrap": "wrap", "gap": "12px"}),
+
+    # Collapsible Operational Guide
+    html.Div([
+        html.H3("📖 Operational Guide & Diagnostic Reference", style={"textAlign": "center", "fontWeight": "800", "marginBottom": "20px"}),
+        dcc.Tabs(id="guide-tabs", value="signals", children=[
+            dcc.Tab(label="📶 Signals & Metrics", value="signals",
+                    style={"padding": "10px 16px", "fontWeight": "bold"},
+                    selected_style={"padding": "10px 16px", "fontWeight": "bold", "borderTop": "3px solid #009688"}),
+            dcc.Tab(label="📈 Betting Strategy & AGM", value="strategy",
+                    style={"padding": "10px 16px", "fontWeight": "bold"},
+                    selected_style={"padding": "10px 16px", "fontWeight": "bold", "borderTop": "3px solid #009688"}),
+            dcc.Tab(label="🎨 System Colors", value="colors",
+                    style={"padding": "10px 16px", "fontWeight": "bold"},
+                    selected_style={"padding": "10px 16px", "fontWeight": "bold", "borderTop": "3px solid #009688"}),
+            dcc.Tab(label="🌐 Dual-Channel Intercept", value="architecture",
+                    style={"padding": "10px 16px", "fontWeight": "bold"},
+                    selected_style={"padding": "10px 16px", "fontWeight": "bold", "borderTop": "3px solid #009688"}),
+            dcc.Tab(label="⚙️ Calibration & Logs", value="calibration",
+                    style={"padding": "10px 16px", "fontWeight": "bold"},
+                    selected_style={"padding": "10px 16px", "fontWeight": "bold", "borderTop": "3px solid #009688"}),
+            dcc.Tab(label="🤖 Auto Betting & UI Monitor", value="autobetting",
+                    style={"padding": "10px 16px", "fontWeight": "bold"},
+                    selected_style={"padding": "10px 16px", "fontWeight": "bold", "borderTop": "3px solid #009688"}),
+        ], style={"height": "40px", "marginBottom": "20px"}),
+        html.Div(id="guide-tabs-content")
+    ], id="guide-panel-container", style={"display": "none"}),
+
+    # Counter cards row
+    html.Div(id="counters-row",
+             style={"display": "flex", "flexWrap": "wrap", "justifyContent": "space-between", "padding": "0 16px"}),
+
+    html.Hr(id="hr-1", style={"margin": "16px 0"}),
+
+    # ---- Chart section ----
+    html.Div([
+        html.H3("📈 Real-Time Multiplier Feed & Analytics", id="chart-title",
+                style={"textAlign": "center", "fontWeight": "700", "fontSize": "20px", "marginBottom": "16px"}),
+        
+        # Configuration Grid for controls
+        html.Div([
+            html.Div([
+                html.Label("Chart threshold:", style={"fontWeight": "600", "fontSize": "13px", "marginBottom": "4px", "display": "block"}),
+                dcc.Dropdown(id="chart-threshold", options=threshold_options,
+                             value=2.0, clearable=False, style={"width": "120px"},
+                             persistence=True, persistence_type="local"),
+            ], style={"margin": "8px", "flex": "1", "minWidth": "120px"}),
+
+            html.Div([
+                html.Label("Indicators:", style={"fontWeight": "600", "fontSize": "13px", "marginBottom": "4px", "display": "block"}),
+                dcc.Dropdown(
+                    id="indicator-select",
+                    options=INDICATOR_OPTIONS,
+                    multi=True, value=DEFAULT_INDICATORS, style={"width": "100%"},
+                    persistence=True, persistence_type="local",
+                ),
+            ], style={"margin": "8px", "flex": "2", "minWidth": "240px"}),
+
+            html.Div([
+                html.Label("Points to display:", style={"fontWeight": "600", "fontSize": "13px", "marginBottom": "4px", "display": "block"}),
+                dcc.Dropdown(
+                    id="points-limit",
+                    options=[
+                        {"label": "All", "value": -1},
+                        {"label": "Last 100", "value": 100},
+                        {"label": "Last 300", "value": 300},
+                        {"label": "Last 1000", "value": 1000},
+                    ],
+                    value=300, clearable=False, style={"width": "120px"},
+                    persistence=True, persistence_type="local",
+                ),
+            ], style={"margin": "8px", "flex": "1", "minWidth": "120px"}),
+        ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "padding": "0 16px"}),
+
+        # Technical sliders row
+        html.Div([
+            html.Div([
+                html.Label("MA period:", style={"fontWeight": "600", "fontSize": "12px", "marginBottom": "4px", "display": "block"}),
+                dcc.Slider(id="ma-period", min=2, max=100, step=1, value=DEFAULT_MA_PERIOD,
+                           marks={i: str(i) for i in range(0, 101, 20)},
+                           persistence=True, persistence_type="local"),
+            ], style={"margin": "12px", "width": "180px"}),
+
+            html.Div([
+                html.Label("RSI period:", style={"fontWeight": "600", "fontSize": "12px", "marginBottom": "4px", "display": "block"}),
+                dcc.Slider(id="rsi-period", min=2, max=50, step=1, value=DEFAULT_RSI_PERIOD,
+                           marks={i: str(i) for i in range(0, 51, 10)},
+                           persistence=True, persistence_type="local"),
+            ], style={"margin": "12px", "width": "180px"}),
+
+            html.Div([
+                html.Label("BB period / std:", style={"fontWeight": "600", "fontSize": "12px", "marginBottom": "4px", "display": "block"}),
+                dcc.Slider(id="bb-period", min=2, max=100, step=1, value=DEFAULT_BB_PERIOD,
+                           marks={i: str(i) for i in range(0, 101, 20)},
+                           persistence=True, persistence_type="local"),
+                html.Div(style={"height": "10px"}),
+                dcc.Slider(id="bb-std", min=0.5, max=4, step=0.1, value=DEFAULT_BB_STD,
+                           marks={i: str(i) for i in range(1, 5)},
+                           persistence=True, persistence_type="local"),
+            ], style={"margin": "12px", "width": "200px"}),
+
+            html.Div([
+                html.Label("Volume MA period:", style={"fontWeight": "600", "fontSize": "12px", "marginBottom": "4px", "display": "block"}),
+                dcc.Slider(id="vol-ma-period", min=2, max=100, step=1, value=DEFAULT_VOL_MA_PERIOD,
+                           marks={i: str(i) for i in range(0, 101, 20)},
+                           persistence=True, persistence_type="local"),
+            ], style={"margin": "12px", "width": "180px"}),
+
+            html.Div([
+                html.Label("Players MA period:", style={"fontWeight": "600", "fontSize": "12px", "marginBottom": "4px", "display": "block"}),
+                dcc.Slider(id="players-ma-period", min=2, max=100, step=1, value=DEFAULT_PLAYERS_MA_PERIOD,
+                           marks={i: str(i) for i in range(0, 101, 20)},
+                           persistence=True, persistence_type="local"),
+            ], style={"margin": "12px", "width": "180px"}),
+
+            html.Div([
+                html.Label("Tracked-streak MA:", style={"fontWeight": "600", "fontSize": "12px", "marginBottom": "4px", "display": "block"}),
+                dcc.Slider(id="tracked-ma-period", min=2, max=50, step=1, value=DEFAULT_TRACKED_MA_PERIOD,
+                           marks={i: str(i) for i in range(0, 51, 10)},
+                           persistence=True, persistence_type="local"),
+            ], style={"margin": "12px", "width": "180px"}),
+        ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "padding": "0 16px", "gap": "10px"}),
+
+        dcc.Graph(id="crash-graph", style={"height": "75vh"},
+                  config={"displayModeBar": True, "scrollZoom": True}),
+    ]),
+
+    html.Hr(id="hr-2", style={"margin": "16px 0"}),
+
+    # ---- Stats & Binary panels side by side ----
+    html.Div([
+        html.Div([
+            html.H3("📊 Streak Stats", id="stats-title", style={"textAlign": "center", "fontWeight": "700"}),
+            html.Div([
+                html.Label("Stats threshold:", style={"fontWeight": "500", "fontSize": "12px", "marginRight": "8px"}),
+                dcc.Dropdown(id="stats-threshold", options=threshold_options,
+                             value=2.0, clearable=False, style={"width": "110px", "display": "inline-block"},
+                             persistence=True, persistence_type="local"),
+            ], style={"textAlign": "center", "marginBottom": "12px"}),
+            html.Div(id="stats-div"),
+        ], style={"flex": "1", "minWidth": "320px", "margin": "12px", "padding": "16px", "borderRadius": "8px"}),
+
+        html.Div([
+            html.H3("🔢 Binary Sequence", id="binary-title", style={"textAlign": "center", "fontWeight": "700"}),
+            html.Div([
+                html.Label("Binary threshold:", style={"fontWeight": "500", "fontSize": "12px", "marginRight": "8px"}),
+                dcc.Dropdown(id="binary-threshold", options=threshold_options,
+                             value=2.0, clearable=False, style={"width": "110px", "display": "inline-block"},
+                             persistence=True, persistence_type="local"),
+            ], style={"textAlign": "center", "marginBottom": "12px"}),
+            html.Div(id="binary-div"),
+        ], style={"flex": "1", "minWidth": "320px", "margin": "12px", "padding": "16px", "borderRadius": "8px"}),
+    ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "padding": "0 16px"}),
+
+    # ---- Transition Matrix & Entry Advisor ----
+    html.Hr(id="hr-advisor-divider"),
+    html.Div([
+        html.H3("🔄 Streak Transition & Entry Advisor", style={"textAlign": "center", "fontWeight": "700"}),
+        html.Div([
+            html.Div([
+                html.Label("Advisor threshold:", style={"fontWeight": "500", "fontSize": "12px", "display": "block", "marginBottom": "4px"}),
+                dcc.Dropdown(id="advisor-threshold", options=threshold_options,
+                             value=2.0, clearable=False, style={"width": "120px", "margin": "auto"},
+                             persistence=True, persistence_type="local"),
+            ], style={"display": "inline-block", "margin": "8px"}),
+            html.Div([
+                html.Label("Strategy:", style={"fontWeight": "500", "fontSize": "12px", "display": "block", "marginBottom": "4px"}),
+                dcc.Dropdown(
+                    id="advisor-strategy",
+                    options=[
+                        {"label": "Conservative (shorter next)", "value": "conservative"},
+                        {"label": "Aggressive (immediate hit)", "value": "aggressive"},
+                    ],
+                    value="conservative", clearable=False, style={"width": "200px", "margin": "auto"},
+                    persistence=True, persistence_type="local",
+                ),
+            ], style={"display": "inline-block", "margin": "8px"}),
+        ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "marginBottom": "16px"}),
+        html.Div(id="advisor-div", style={"textAlign": "center", "fontSize": "16px", "margin": "12px"}),
+        html.Div(id="transition-matrix-div", style={"overflowX": "auto", "maxWidth": "100%", "padding": "12px"}),
+    ], style={"margin": "24px 16px"}),
+
+    # ── AGM Engine Status panel ────────────────────────────────────────
+    html.Hr(id="hr-agm"),
+    html.Div([
+        html.H3("📡 AGM Prediction Engine", style={"textAlign":"center", "fontWeight": "700"}),
+        html.Div([
+            html.Label("Engine mode:", style={"marginRight":"8px", "fontWeight": "500"}),
+            dcc.Dropdown(
+                id="agm-mode-dropdown",
+                options=[
+                    {"label": "Auto (engine monitors + logs)", "value": "auto"},
+                    {"label": "Observe only (no CSV write)",   "value": "observe"},
+                ],
+                value="auto", clearable=False,
+                style={"width":"240px","display":"inline-block"},
+                persistence=True, persistence_type="local",
+            ),
+        ], style={"textAlign":"center","marginBottom":"16px"}),
+        html.Div(id="agm-status-div",
+                 style={"textAlign":"center","fontSize":"15px","padding":"12px", "borderRadius": "8px", "margin": "0 auto", "maxWidth": "900px"}),
+
+        # ── Neural Regime Optimizer Dashboard ────────────────────────────────
+        html.Hr(id="hr-nro", style={"margin": "24px 0"}),
+        html.Div([
+            html.H3("🧠 Neural Regime Optimizer (NRO) Dashboard", style={"textAlign":"center", "fontWeight": "800"}),
+            html.P("Real-time deep learning and regime shift detection using MLP online learning",
+                   style={"textAlign":"center", "fontSize":"13px", "opacity":"0.7", "marginTop":"-8px", "marginBottom":"16px"}),
+            
+            # Grid of stats (adjustments, MAE, active bounds)
+            html.Div([
+                html.Div(id="nro-metric-predicted-disparity", style={"flex": "1", "minWidth": "220px"}),
+                html.Div(id="nro-metric-adjustments", style={"flex": "1", "minWidth": "220px"}),
+                html.Div(id="nro-metric-mae", style={"flex": "1", "minWidth": "220px"}),
+                html.Div(id="nro-metric-bounds", style={"flex": "1", "minWidth": "220px"}),
+            ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "padding": "0 16px"}),
+            
+            # Dual Charts (Regime transitions & MAE tracking)
+            html.Div([
+                html.Div([
+                    dcc.Graph(id="nro-transitions-graph", config={"displayModeBar": False}),
+                ], style={"flex": "1", "minWidth": "450px", "padding": "8px"}),
+                html.Div([
+                    dcc.Graph(id="nro-mae-graph", config={"displayModeBar": False}),
+                ], style={"flex": "1", "minWidth": "450px", "padding": "8px"}),
+            ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "margin": "16px 0"}),
+        ], style={"margin": "24px 16px"}),
+
+        # ── Backtest engine trigger ──────────────────────────────────────
+        html.Hr(style={"margin":"20px 0"}),
+        html.Div([
+            html.Button("🔬 Run Parameter Sweep Backtest", id="backtest-run-btn", n_clicks=0,
+                        style={"padding":"12px 28px","fontWeight":"700","fontSize":"14px",
+                               "borderRadius":"6px","border":"none","cursor":"pointer",
+                               "backgroundColor":"#8957e5","color":"#fff", "boxShadow": "0 2px 8px rgba(137,87,229,0.3)"}),
+            html.Span("  Sweeps T×M×cooldown against current-session history",
+                      style={"fontSize":"12px","marginLeft":"12px","opacity":"0.7"}),
+        ], style={"textAlign":"center","marginBottom":"16px"}),
+        dcc.Loading(
+            html.Div(id="backtest-results-div",
+                     style={"overflowX":"auto","maxWidth":"100%","padding":"12px"}),
+            type="circle",
+        ),
+    ], style={"margin":"24px 16px"}),
+
+    # ── Multiplier Distribution & Statistical Gap Analysis ───────────
+    html.Hr(style={"margin":"24px 0", "borderColor": "rgba(128,128,128,0.2)"}),
+    html.Div([
+        html.H3("📊 Crash Multiplier Distribution & Statistical Gap Analysis", style={"textAlign": "center", "fontWeight": "800"}),
+        html.P("Real-time multiplier occurrences, probability density function (PDF), and live gap/renewal analysis",
+               style={"textAlign": "center", "fontSize": "13px", "opacity": "0.7", "marginTop": "-8px", "marginBottom": "20px"}),
+        
+        # Ready Analysis Tools bar
+        html.Div([
+            # Bins Preset Selector
+            html.Div([
+                html.Label("Bin Stratification", style={"fontWeight": "600", "fontSize": "11px", "display": "block", "marginBottom": "4px", "textTransform": "uppercase", "letterSpacing": "0.5px"}),
+                dcc.Dropdown(
+                    id="dist-bin-preset",
+                    options=[
+                        {"label": "Standard Aviator Classes", "value": "standard"},
+                        {"label": "Decile Split (1x - 10x)", "value": "decile"},
+                        {"label": "Fibonacci Thresholds", "value": "fibonacci"},
+                        {"label": "Custom Classes...", "value": "custom"},
+                    ],
+                    value="standard",
+                    clearable=False,
+                    searchable=False,
+                    style={"width": "180px", "fontSize": "12px", "color": "#000"},
+                )
+            ], style={"marginRight": "16px", "marginBottom": "12px"}),
+            
+            # Custom Bins Definition
+            html.Div([
+                html.Label("Custom Boundaries (Comma separated)", style={"fontWeight": "600", "fontSize": "11px", "display": "block", "marginBottom": "4px", "textTransform": "uppercase", "letterSpacing": "0.5px"}),
+                dcc.Input(
+                    id="dist-custom-bins",
+                    type="text",
+                    value="1.0, 1.15, 1.3, 1.5, 2.0, 3.0, 5.0, 10.0, 30.0",
+                    placeholder="e.g. 1.0, 1.5, 2.0, 5.0",
+                    style={"fontSize": "12px", "padding": "6px 10px", "borderRadius": "4px", "border": "1px solid #ccc", "width": "220px"},
+                )
+            ], id="dist-custom-bins-container", style={"marginRight": "16px", "marginBottom": "12px", "display": "none"}),
+            
+            # Data Scope Selector
+            html.Div([
+                html.Label("Data Filter Scope", style={"fontWeight": "600", "fontSize": "11px", "display": "block", "marginBottom": "4px", "textTransform": "uppercase", "letterSpacing": "0.5px"}),
+                dcc.Dropdown(
+                    id="dist-scope",
+                    options=[
+                        {"label": "All Session History", "value": "all"},
+                        {"label": "Last 2000 Rounds", "value": "2000"},
+                        {"label": "Last 1000 Rounds", "value": "1000"},
+                        {"label": "Last 500 Rounds", "value": "500"},
+                        {"label": "Last 200 Rounds", "value": "200"},
+                    ],
+                    value="all",
+                    clearable=False,
+                    searchable=False,
+                    style={"width": "160px", "fontSize": "12px", "color": "#000"},
+                )
+            ], style={"marginRight": "16px", "marginBottom": "12px"}),
+            
+            # Y-Axis Scaling (Linear vs Log)
+            html.Div([
+                html.Label("Y-Axis Scale", style={"fontWeight": "600", "fontSize": "11px", "display": "block", "marginBottom": "4px", "textTransform": "uppercase", "letterSpacing": "0.5px"}),
+                dcc.RadioItems(
+                    id="dist-scale-type",
+                    options=[
+                        {"label": "Linear Density", "value": "linear"},
+                        {"label": "Logarithmic", "value": "log"},
+                    ],
+                    value="linear",
+                    inline=True,
+                    labelStyle={"marginRight": "12px", "fontSize": "12px", "fontWeight": "500"},
+                )
+            ], style={"marginRight": "16px", "marginBottom": "12px", "display": "flex", "flexDirection": "column", "justifyContent": "center"}),
+            
+        ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "alignItems": "flex-end", "background": "rgba(128,128,128,0.05)", "padding": "16px", "borderRadius": "8px", "border": "1px solid rgba(128,128,128,0.1)", "margin": "0 16px 20px 16px"}),
+        
+        # Statistical highlights
+        html.Div(id="dist-summary-cards", style={"display": "flex", "flexWrap": "wrap", "gap": "12px", "justifyContent": "center", "marginBottom": "20px"}),
+        
+        # Grid layout
+        html.Div([
+            # Left: Graph
+            html.Div([
+                html.Div([
+                    html.H4("📊 Multiplier Probability Distribution Density", style={"fontSize": "14px", "fontWeight": "700", "marginBottom": "10px"}),
+                    dcc.Graph(id="dist-bar-chart", config={"displayModeBar": False}),
+                ], style={"padding": "16px", "borderRadius": "8px", "border": "1px solid rgba(128,128,128,0.15)"})
+            ], style={"flex": "1", "minWidth": "450px", "padding": "8px"}),
+            
+            # Right: Table
+            html.Div([
+                html.Div([
+                    html.H4("🧮 Multiplier Class Statistical & Renewal Gap Table", style={"fontSize": "14px", "fontWeight": "700", "marginBottom": "10px"}),
+                    html.Div(id="dist-gap-table-container"),
+                ], style={"padding": "16px", "borderRadius": "8px", "border": "1px solid rgba(128,128,128,0.15)", "height": "100%", "display": "flex", "flexDirection": "column"})
+            ], style={"flex": "1", "minWidth": "450px", "padding": "8px"}),
+        ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "margin": "0 8px"}),
+    ], style={"margin": "24px 16px"}),
+
+    dcc.Interval(id="interval", interval=REFRESH_INTERVAL_MS, n_intervals=0),
+    html.Div(id="csv-save-sentinel", style={"display": "none"}),
+], id="main-container", className="theme-dark",
+   style={"minHeight": "100vh", "paddingBottom": "40px",
+          "transition": "background-color 0.2s ease, color 0.2s ease"})
+
+
+# =============================================================================
+# Callbacks
+# =============================================================================
+
+def _manual_last_entries_div(theme: str):
+    t = THEMES[theme]
+    if not os.path.exists(MANUAL_DATA_PATH):
+        return html.Span("No manual entries logged yet.", style={"color": t["subtext"]})
+    recs = []
+    try:
+        with open(MANUAL_DATA_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        recs.append(json.loads(line))
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    if not recs:
+        return html.Span("No manual entries logged yet.", style={"color": t["subtext"]})
+    last15 = recs[-15:]
+    total  = len(recs)
+    spans  = []
+    for r in last15:
+        v   = r.get("crash_multiplier", 0)
+        col = t["up"] if v >= 2.0 else t["down"]
+        spans.append(html.Span(
+            f"{v:.2f}x ",
+            style={"color": col, "fontWeight": "700", "marginRight": "6px",
+                   "fontSize": "14px"},
+        ))
+    return html.Div([
+        html.Span(f"Last {len(last15)} of {total} entries: ",
+                  style={"color": t["subtext"], "marginRight": "8px"}),
+        *spans,
+    ])
+
+
+@app.callback(
+    [Output("manual-status",      "children"),
+     Output("manual-status",      "style"),
+     Output("manual-crash-input", "value"),
+     Output("manual-last-entries","children"),
+     Output("manual-last-ts",     "data")],
+    [Input("manual-submit-btn",   "n_clicks"),
+     Input("manual-crash-input",  "n_submit")],
+    [State("manual-crash-input",  "value"),
+     State("manual-last-ts",      "data"),
+     State("theme-store",         "data")],
+    prevent_initial_call=True,
+)
+def manual_submit(n_clicks, n_submit, crash_value, last_ts, theme):
+    t = THEMES[theme]
+    err_style = {"fontSize": "13px", "fontWeight": "600", "color": t["down"]}
+    ok_style  = {"fontSize": "13px", "fontWeight": "600", "color": t["up"]}
+
+    if not MANUAL_MODE:
+        return (dash.no_update,) * 5
+
+    if crash_value is None:
+        return "⚠️ Please enter a multiplier", err_style, dash.no_update, dash.no_update, last_ts
+    try:
+        v = round(float(crash_value), 2)
+    except (ValueError, TypeError):
+        return "⚠️ Invalid format", err_style, None, dash.no_update, last_ts
+    if v < 1.0:
+        return "⚠️ Multiplier must be ≥ 1.00", err_style, dash.no_update, dash.no_update, last_ts
+
+    ts = datetime.now().isoformat()
+    if ts[:19] == (last_ts or "")[:19]:
+        return dash.no_update, dash.no_update, None, dash.no_update, last_ts
+
+    record = {
+        "round_end_time":   ts,
+        "crash_multiplier": v,
+        "source":           "manual",
+    }
+    try:
+        os.makedirs("round_data", exist_ok=True)
+        with open(MANUAL_DATA_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record) + "\n")
+    except Exception as exc:
+        return f"❌ Save failed: {exc}", err_style, dash.no_update, dash.no_update, last_ts
+
+    return (
+        f"✅ Logged {v:.2f}x successfully!",
+        ok_style,
+        None,
+        _manual_last_entries_div(theme),
+        ts,
+    )
+
+
+@app.callback(
+    Output("manual-last-entries", "children", allow_duplicate=True),
+    [Input("interval", "n_intervals"), Input("theme-store", "data")],
+    prevent_initial_call="initial_duplicate",
+)
+def _refresh_manual_entries(n, theme):
+    if not MANUAL_MODE:
+        return dash.no_update
+    return _manual_last_entries_div(theme)
+
+
+@app.callback(
+    Output("theme-store", "data"),
+    Input("theme-toggle-btn", "n_clicks"),
+    State("theme-store", "data"),
+    prevent_initial_call=True,
+)
+def toggle_theme(n_clicks, current):
+    return "light" if current == "dark" else "dark"
+@app.callback(
+    [Output("main-container", "style"),
+     Output("main-container", "className"),
+     Output("top-bar", "style"),
+     Output("theme-toggle-btn", "children"),
+     Output("theme-toggle-btn", "style"),
+     Output("download-btn", "style"),
+     Output("hr-1", "style"),
+     Output("hr-2", "style"),
+     Output("hr-advisor-divider", "style")],
+    Input("theme-store", "data"),
+)
+def apply_theme(theme):
+    t = THEMES[theme]
+    container_style = {
+        "minHeight": "100vh", "paddingBottom": "40px",
+        "transition": "background-color 0.2s ease, color 0.2s ease",
+        "backgroundColor": t["bg"], "color": t["text"],
+    }
+    container_class = "theme-dark" if theme == "dark" else "theme-light"
+    top_bar_style = {
+        "display": "flex", "justifyContent": "space-between", "alignItems": "center",
+        "padding": "16px 24px", "flexWrap": "wrap", "gap": "12px",
+        "backgroundColor": t["panel_bg"], "borderBottom": f"1px solid {t['border']}",
+        "boxShadow": "0 2px 4px rgba(0,0,0,0.02)"
+    }
+    btn_label = "☀️ Light" if theme == "dark" else "🌙 Dark"
+    btn_style = {
+        "padding": "8px 16px", "borderRadius": "6px", "border": f"1px solid {t['border']}",
+        "cursor": "pointer", "fontWeight": "600",
+        "backgroundColor": t["accent"], "color": "#ffffff",
+    }
+    dl_style = {
+        "padding": "8px 16px", "borderRadius": "6px", "border": f"1px solid {t['border']}",
+        "cursor": "pointer", "fontWeight": "600", "marginLeft": "8px",
+        "backgroundColor": t["up"], "color": "#ffffff",
+    }
+    hr_style = {"borderColor": t["border"], "margin": "20px 0"}
+    return container_style, container_class, top_bar_style, btn_label, btn_style, dl_style, hr_style, hr_style, hr_style
+
+
+@app.callback(
+    [Output("guide-panel-container", "style"),
+     Output("guide-toggle-btn", "style"),
+     Output("guide-toggle-btn", "children")],
+    [Input("guide-toggle-btn", "n_clicks"),
+     Input("theme-store", "data")],
+    [State("guide-panel-container", "style")]
+)
+def toggle_and_theme_guide(n_clicks, theme, current_style):
+    t = THEMES[theme]
+    is_open = (n_clicks or 0) % 2 == 1
+    panel_style = (current_style or {}).copy()
+    panel_style.update({
+        "display": "block" if is_open else "none",
+        "backgroundColor": t["panel_bg"],
+        "border": f"1px solid {t['border']}",
+        "color": t["text"],
+        "margin": "16px",
+        "padding": "24px",
+        "borderRadius": "8px",
+        "boxShadow": "0 4px 12px rgba(0,0,0,0.1)"
+    })
+    btn_label = "📖 Close Guide" if is_open else "📖 Operational Guide"
+    btn_style = {
+        "padding": "8px 16px", "borderRadius": "6px", "border": f"1px solid {t['border']}",
+        "cursor": "pointer", "fontWeight": "600", "marginLeft": "8px",
+        "backgroundColor": "#009688" if not is_open else "#f23645", "color": "#ffffff",
+    }
+    return panel_style, btn_style, btn_label
+
+
+@app.callback(
+    Output("guide-tabs-content", "children"),
+    [Input("guide-tabs", "value"),
+     Input("theme-store", "data"),
+     Input("interval", "n_intervals")]
+)
+def render_guide_tabs_content(tab_name, theme, n_intervals):
+    t = THEMES[theme]
+    card_bg = t["bg"]
+    border_color = t["border"]
+    text_color = t["text"]
+    subtext_color = t["subtext"]
+    accent_color = t["accent"]
+    up_color = t["up"]
+    down_color = t["down"]
+    
+    if tab_name == "signals":
+        return html.Div([
+            html.H4("📶 Signal Interpretation & Operational Calibration", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": up_color}),
+            html.P("Our dual-channel system extracts five core telemetry signals. Understanding these is vital for calibration.",
+                   style={"fontSize": "13px", "color": subtext_color, "marginBottom": "20px"}),
+            html.Div([
+                html.Div([
+                    html.Strong("1. Crash Multiplier (Speed Signal)", style={"fontSize": "14px", "fontWeight": "700"}),
+                    html.Span("metricKey: crash_multiplier", style={"fontFamily": "monospace", "fontSize": "11px", "marginLeft": "12px", "color": accent_color}),
+                ], style={"display": "flex", "alignItems": "baseline", "justifyContent": "space-between", "borderBottom": f"1px solid {border_color}", "paddingBottom": "8px", "marginBottom": "10px"}),
+                html.P("Captures the exact point where the virtual plane takes off and exits the frame (Crash). Determines the yield of the round. High values (10x+) indicate extreme momentum, while rapid consecutive 1.00x crashes (aka 'instant-takeoffs') indicate severe cold streaks or operator margin balancing.",
+                       style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "10px"}),
+                html.Div([
+                    html.Div([html.Strong("Low Zone: "), "1.00x - 1.20x (Cold/High Loss)"], style={"flex": "1", "fontSize": "11px", "color": down_color}),
+                    html.Div([html.Strong("Nominal: "), "1.21x - 9.99x (Stable)"], style={"flex": "1", "fontSize": "11px", "color": subtext_color}),
+                    html.Div([html.Strong("Peak Zone: "), "10.00x - 100.00x+ (Spike)"], style={"flex": "1", "fontSize": "11px", "color": up_color}),
+                ], style={"display": "flex", "gap": "10px", "background": card_bg, "padding": "8px 12px", "borderRadius": "4px", "marginBottom": "10px"}),
+                html.Div([
+                    html.Strong("Recommended Playbook Reaction: ", style={"color": up_color, "fontSize": "11px"}),
+                    "If 3+ consecutive rounds crash below 1.15x, the cloud client shifts to protective cooling delays. High multipliers (>50x) trigger automatic memory recycle checkpoints immediately post-round to flush heavy DOM state."
+                ], style={"fontSize": "11px", "opacity": "0.9"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+            html.Div([
+                html.Div([
+                    html.Strong("2. Live Betting Volume (Momentum Signal)", style={"fontSize": "14px", "fontWeight": "700"}),
+                    html.Span("metricKey: live_bets_peak / bets_count_raw_last", style={"fontFamily": "monospace", "fontSize": "11px", "marginLeft": "12px", "color": accent_color}),
+                ], style={"display": "flex", "alignItems": "baseline", "justifyContent": "space-between", "borderBottom": f"1px solid {border_color}", "paddingBottom": "8px", "marginBottom": "10px"}),
+                html.P("Extracted from 'span.bets-count' (e.g. '1,420/2,300'). Measures the numerator of active players still inside vs. total bets. Reflects the live volume of participants. A steep descent in the active numerator represents mass cashing out, helping model real-time crowd risk aversion metrics.",
+                       style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "10px"}),
+                html.Div([
+                    html.Div([html.Strong("Low Zone: "), "< 300 active players"], style={"flex": "1", "fontSize": "11px", "color": down_color}),
+                    html.Div([html.Strong("Nominal: "), "300 - 1,500 active players"], style={"flex": "1", "fontSize": "11px", "color": subtext_color}),
+                    html.Div([html.Strong("Peak Zone: "), "1,500+ active players"], style={"flex": "1", "fontSize": "11px", "color": up_color}),
+                ], style={"display": "flex", "gap": "10px", "background": card_bg, "padding": "8px 12px", "borderRadius": "4px", "marginBottom": "10px"}),
+                html.Div([
+                    html.Strong("Recommended Playbook Reaction: ", style={"color": up_color, "fontSize": "11px"}),
+                    "Sudden drops in numerator speed are tracked via non-blocking async loops. Extremely high peaks (>2,000) raise telemetry write throttling thresholds automatically to save container CPU."
+                ], style={"fontSize": "11px", "opacity": "0.9"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+            html.Div([
+                html.Div([
+                    html.Strong("3. Player Ticker (Liquidity Signal)", style={"fontSize": "14px", "fontWeight": "700"}),
+                    html.Span("metricKey: player_count_peak / player_count_final", style={"fontFamily": "monospace", "fontSize": "11px", "marginLeft": "12px", "color": accent_color}),
+                ], style={"display": "flex", "alignItems": "baseline", "justifyContent": "space-between", "borderBottom": f"1px solid {border_color}", "paddingBottom": "8px", "marginBottom": "10px"}),
+                html.P("Captures peak active players registered in the lobby, compared to those remaining after crash. The difference (Peak minus Final) shows the proportion of participants who rode the wave vs. those who safely exited. If final players is high on a high multiplier, massive operator liabilities are generated.",
+                       style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "10px"}),
+                html.Div([
+                    html.Div([html.Strong("Low Zone: "), "< 500 lobby saturation"], style={"flex": "1", "fontSize": "11px", "color": down_color}),
+                    html.Div([html.Strong("Nominal: "), "500 - 3,000 lobby saturation"], style={"flex": "1", "fontSize": "11px", "color": subtext_color}),
+                    html.Div([html.Strong("Peak Zone: "), "3,000+ lobby saturation"], style={"flex": "1", "fontSize": "11px", "color": up_color}),
+                ], style={"display": "flex", "gap": "10px", "background": card_bg, "padding": "8px 12px", "borderRadius": "4px", "marginBottom": "10px"}),
+                html.Div([
+                    html.Strong("Recommended Playbook Reaction: ", style={"color": up_color, "fontSize": "11px"}),
+                    "Peak counts are parsed at a lowered frequency (1.0s interval) in our optimized script. This saves massive Chromium CPU compared to the legacy 50ms polling loop."
+                ], style={"fontSize": "11px", "opacity": "0.9"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+            html.Div([
+                html.Div([
+                    html.Strong("4. Total Win Payout (Heat Signal)", style={"fontSize": "14px", "fontWeight": "700"}),
+                    html.Span("metricKey: total_win_peak_kes", style={"fontFamily": "monospace", "fontSize": "11px", "marginLeft": "12px", "color": accent_color}),
+                ], style={"display": "flex", "alignItems": "baseline", "justifyContent": "space-between", "borderBottom": f"1px solid {border_color}", "paddingBottom": "8px", "marginBottom": "10px"}),
+                html.P("Extracts KES payouts displayed in the cashout banner ('app-total-win-widget span.cashout-value'). Measures the absolute monetary extraction from the current round. Helps correlate player volume spikes with high-multiplier payouts to locate extreme profit patterns.",
+                       style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "10px"}),
+                html.Div([
+                    html.Div([html.Strong("Low Zone: "), "< 10,000 KES Payout"], style={"flex": "1", "fontSize": "11px", "color": down_color}),
+                    html.Div([html.Strong("Nominal: "), "10,000 - 150,000 KES Payout"], style={"flex": "1", "fontSize": "11px", "color": subtext_color}),
+                    html.Div([html.Strong("Peak Zone: "), "150,000+ KES Payout"], style={"flex": "1", "fontSize": "11px", "color": up_color}),
+                ], style={"display": "flex", "gap": "10px", "background": card_bg, "padding": "8px 12px", "borderRadius": "4px", "marginBottom": "10px"}),
+                html.Div([
+                    html.Strong("Recommended Playbook Reaction: ", style={"color": up_color, "fontSize": "11px"}),
+                    "High cashout volume forces the scraper to pause memory-flush recycles until the lobby has completely settled to avoid corrupting records mid-write."
+                ], style={"fontSize": "11px", "opacity": "0.9"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+            html.Div([
+                html.Div([
+                    html.Strong("5. Lost Rounds (Diagnostic Signal)", style={"fontSize": "14px", "fontWeight": "700"}),
+                    html.Span("metricKey: lost_round_number / reason", style={"fontFamily": "monospace", "fontSize": "11px", "marginLeft": "12px", "color": accent_color}),
+                ], style={"display": "flex", "alignItems": "baseline", "justifyContent": "space-between", "borderBottom": f"1px solid {border_color}", "paddingBottom": "8px", "marginBottom": "10px"}),
+                html.P("Tracks rounds skipped during reload self-heals or connection dropouts. Diagnostic indicator showing system integrity. Ideally, lost rounds should remain at 0. A rise indicates network latency, Playwright-RPC time outs, or SportPesa server throttles.",
+                       style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "10px"}),
+                html.Div([
+                    html.Div([html.Strong("Low Zone: "), "0 - 1 (Excellent stability)"], style={"flex": "1", "fontSize": "11px", "color": up_color}),
+                    html.Div([html.Strong("Nominal: "), "2 - 3 (Minor self-heals occured)"], style={"flex": "1", "fontSize": "11px", "color": subtext_color}),
+                    html.Div([html.Strong("Peak Zone: "), "4+ (High strain / network blocks)"], style={"flex": "1", "fontSize": "11px", "color": down_color}),
+                ], style={"display": "flex", "gap": "10px", "background": card_bg, "padding": "8px 12px", "borderRadius": "4px", "marginBottom": "10px"}),
+                html.Div([
+                    html.Strong("Recommended Playbook Reaction: ", style={"color": up_color, "fontSize": "11px"}),
+                    "Triggers a soft reload on consecutive missed rounds. If lost rounds are due to 'iframe query timed out', the health auditor executes a full Chromium container restart."
+                ], style={"fontSize": "11px", "opacity": "0.9"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}"}),
+        ])
+    elif tab_name == "strategy":
+        return html.Div([
+            html.H4("📈 Adaptive Geometric Martingale (AGM) Strategy & Signal Playbook", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": up_color}),
+            html.P("Our prediction engine relies on statistical reversion-to-the-mean logic combined with non-stationary regime modeling. This prevents the classic martingale bankroll wipeout by introducing strict, dynamic boundaries.",
+                   style={"fontSize": "13px", "color": subtext_color, "marginBottom": "20px"}),
+            
+            # Section 1: Core Betting Logic
+            html.Div([
+                html.H5("🤖 1. The Core Betting Logic & Mathematical Strategy", style={"fontSize": "14px", "fontWeight": "700", "color": accent_color, "marginBottom": "12px"}),
+                html.P([
+                    html.Strong("The Trigger Gate (Target T): "),
+                    "Instead of betting on every round, the system operates on a 'trigger delay'. It actively monitors the game for consecutive crashes below 2.00x (Cold Streaks). The system stays idle until the active cold streak length reaches or exceeds a pre-calculated target ",
+                    html.Code("T", style={"fontFamily": "monospace", "fontWeight": "bold", "color": up_color}),
+                    ". This filters out noise and centers our capital entry points on highly stretched probability distributions."
+                ], style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "12px"}),
+                html.P([
+                    html.Strong("Double-Up Martingale with Dynamic Ceiling (Target M / Stop Loss): "),
+                    "Once a sequence is initiated at streak length T, the first round is placed at base stake. On subsequent losses within the sequence, the bet doubles up: ",
+                    html.Code("Stake = Base * 2^step", style={"fontFamily": "monospace", "background": card_bg, "padding": "2px 6px", "borderRadius": "3px", "fontSize": "11px"}),
+                    ". To protect against an extreme streak extending beyond expectation, the system sets a dynamic ceiling ",
+                    html.Code("M", style={"fontFamily": "monospace", "fontWeight": "bold", "color": down_color}),
+                    " that acts as an absolute Stop-Loss. If step M is reached without a win (2.00x+), the sequence aborts, state is reset, and the loss is realized. This prevents infinite exponential exposure during catastrophic streaks."
+                ], style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "12px"}),
+                html.Div([
+                    html.Div([html.Strong("Normal Base Trigger:"), " T = 6"], style={"flex": "1", "fontSize": "11px", "color": text_color}),
+                    html.Div([html.Strong("Normal Base Ceiling:"), " M = 15"], style={"flex": "1", "fontSize": "11px", "color": text_color}),
+                    html.Div([html.Strong("Double-Up Limit:"), " Realized Stop Loss at Step M"], style={"flex": "2", "fontSize": "11px", "color": down_color, "fontWeight": "bold"}),
+                ], style={"display": "flex", "gap": "10px", "background": card_bg, "padding": "8px 12px", "borderRadius": "4px", "border": f"1px solid {border_color}"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+
+            # Section 2: Regime-State Indicators
+            html.Div([
+                html.H5("📊 2. Deep Signal Understanding & Regime-State Analysis", style={"fontSize": "14px", "fontWeight": "700", "color": accent_color, "marginBottom": "12px"}),
+                html.P([
+                    "When the system issues a bet recommendation, it is not simply applying a memoryless static formula. The advice is backed by continuous ",
+                    html.Strong("Complex Regime Analysis"),
+                    " that models the game state. By assessing the actual deviation of target T against the statistical distribution, it ensures that entry points occur only when the risk is statistically bound."
+                ], style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "12px"}),
+                html.Div([
+                    html.Strong("Core Mathematical Indicators:"),
+                    html.Ul([
+                        html.Li([
+                            html.Strong("Elastic Tension Index (ETI): "),
+                            "Calculated as ETI = (Expected_Hits - Actual_Hits) / Expected_Hits * 100 over rolling 15, 30, and 60-round windows. "
+                            "Positive values indicate a cold deficit (undersupply of 2.00x+ payouts), while negative values indicate a hot surplus."
+                        ], style={"marginBottom": "6px"}),
+                        html.Li([
+                            html.Strong("Chi-Square Goodness-of-Fit Test (χ²): "),
+                            "Audits streak history against the expected geometric distribution. Calculates p-value. A significant result (p < 0.05) "
+                            "signals a major regime shift (non-stationary distribution) where standard probability model assumptions break down."
+                        ], style={"marginBottom": "6px"}),
+                        html.Li([
+                            html.Strong("Overload & Cluster Warning: "),
+                            "Measures the density of long streaks (streaks > T). High values indicate clustered 'instant-takeoffs', raising the probability "
+                            "that a streak will breach the stop-loss ceiling M."
+                        ]),
+                    ], style={"paddingLeft": "20px", "marginTop": "6px", "lineHeight": "1.6"})
+                ], style={"background": card_bg, "padding": "12px 16px", "borderRadius": "4px", "border": f"1px solid {border_color}", "marginBottom": "12px", "fontSize": "11px"}),
+                html.P([
+                    "The system maps these indicators into ",
+                    html.Strong("Four Dynamic Quadrants"),
+                    " to adaptively realign target T and ceiling M in real-time:"
+                ], style={"fontSize": "12px", "marginBottom": "12px"}),
+                html.Table([
+                    html.Thead(html.Tr([
+                        html.Th("Regime Quadrant", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}"}),
+                        html.Th("Mathematical Condition", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}"}),
+                        html.Th("T / M Adaptations", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}"}),
+                        html.Th("Playbook Action", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}"}),
+                    ])),
+                    html.Tbody([
+                        html.Tr([
+                            html.Td("❄️ Q1: Normal Cold Variance", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontWeight": "600"}),
+                            html.Td("Positive ETI (Cold) + χ² Not Significant (p >= 0.05)", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("T = Base (6), M = Base (15)", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontFamily": "monospace"}),
+                            html.Td("STANDARD - Safe Entry", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "color": "#009688", "fontWeight": "bold"}),
+                        ]),
+                        html.Tr([
+                            html.Td("🔴 Q2: Confirmed Cold Shift", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontWeight": "600"}),
+                            html.Td("Positive ETI (Cold) + χ² Significant (p < 0.05)", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("T is raised (+1), M is tightened (-1 / Stop-Loss compressed)", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("DEFEND - Entry Blocked / High Danger", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "color": down_color, "fontWeight": "bold"}),
+                        ]),
+                        html.Tr([
+                            html.Td("🟡 Q3: Normal Hot Variance", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontWeight": "600"}),
+                            html.Td("Negative ETI (Hot) + χ² Not Significant (p >= 0.05)", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("T is lowered (-1), M remains Base", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("EXPLOIT MILD - Stake multiplier increased x1.2", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "color": "#ff9800", "fontWeight": "bold"}),
+                        ]),
+                        html.Tr([
+                            html.Td("🟢 Q4: Confirmed Hot Shift", style={"padding": "8px", "fontSize": "11px", "fontWeight": "600"}),
+                            html.Td("Negative ETI (Hot) + χ² Significant (p < 0.05)", style={"padding": "8px", "fontSize": "11px"}),
+                            html.Td("T is lowered (-1), M is relaxed (+1 / Stop-Loss expanded)", style={"padding": "8px", "fontSize": "11px"}),
+                            html.Td("AGGRESSIVE EXPLOIT - Stake multiplier x1.5", style={"padding": "8px", "fontSize": "11px", "color": up_color, "fontWeight": "bold"}),
+                        ]),
+                    ])
+                ], style={"width": "100%", "borderCollapse": "collapse", "background": card_bg, "borderRadius": "4px", "overflow": "hidden"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+
+            # Section 3: Comprehensive Tutorial on Signals (Manual Mode)
+            html.Div([
+                html.H5("📶 3. Comprehensive Manual Signals Tutorial", style={"fontSize": "14px", "fontWeight": "700", "color": accent_color, "marginBottom": "12px"}),
+                html.P([
+                    "If the telemetry dashboard is set to ",
+                    html.Strong("Manual Mode"),
+                    ", operators must interpret metrics displayed in real-time to find perfect, safe entry points and determine their own trigger target T:"
+                ], style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "12px"}),
+                html.Div([
+                    html.Strong("🚀 Step 1: Check the Chi-Square Significance (Trend Non-Stationarity)"),
+                    html.P("Locate the p-value metric. If p < 0.05, the game is experiencing an intense, structured trend (high-risk non-stationarity). Avoid standard entries. If p >= 0.05, standard memoryless variance is active, making reversion indicators highly accurate.", style={"fontSize": "11px", "marginTop": "4px", "marginBottom": "10px"}),
+                    
+                    html.Strong("🌊 Step 2: Read the Elastic Tension Index (ETI)"),
+                    html.P("Check the short (15-round) and medium (30-round) ETI percentage. "
+                           "An ETI between +20% and +35% with a stable p-value indicates a ripe, high-probability entry window (payouts are overdue, but the regime isn't broken). "
+                           "If ETI spikes above +40% with a significant p-value (p < 0.05), you are in a cold-regime trap (Q2) — suspend manual entry immediately until ETI cools down or increase your target T to at least 8.", style={"fontSize": "11px", "marginTop": "4px", "marginBottom": "10px"}),
+                    
+                    html.Strong("⚠️ Step 3: Audit the Overload and Cluster Alerts"),
+                    html.P("If the 'Overload Score' exceeds +0.25, long cold streaks are occurring in close proximity. This indicates severe developer-side margin balancing. Keep triggers high (T >= 7) and compress your stop-loss (M <= 12) to protect capital. "
+                           "If 'Overload Score' is negative (e.g. -0.15), the system is clearing streaks quickly, indicating a smooth, safe environment for manual exploitation.", style={"fontSize": "11px", "marginTop": "4px"}),
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "4px", "border": f"1px solid {border_color}", "fontSize": "11px"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}"}),
+        ])
+    elif tab_name == "colors":
+        return html.Div([
+            html.H4("🎨 Telemetry Dashboard Color-Alert Framework", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": up_color}),
+            html.P("Our interface uses a highly standardized, color-coded visual indicator system. This lets telemetry operators scan system health at a glance, immediately identifying bottlenecks, state shifts, and database errors.",
+                   style={"fontSize": "13px", "color": subtext_color, "marginBottom": "20px"}),
+            html.Div([
+                html.Div([
+                    html.Div("Crimson Warning (#EF4444)", style={"fontWeight": "bold", "color": "#f23645", "marginBottom": "6px"}),
+                    html.P("Critical warnings, connection drops, memory spikes (>1.2GB) or extreme low crash multipliers (<1.10x).", style={"fontSize": "12px", "color": text_color})
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "borderLeft": "5px solid #f23645", "flex": "1", "minWidth": "250px"}),
+                html.Div([
+                    html.Div("Stable Emerald (#10B981)", style={"fontWeight": "bold", "color": "#089981", "marginBottom": "6px"}),
+                    html.P("Nominal operational status, active socket stream, successful mutation observer hooks, and completed JSONL persists.", style={"fontSize": "12px", "color": text_color})
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "borderLeft": "5px solid #089981", "flex": "1", "minWidth": "250px"}),
+                html.Div([
+                    html.Div("Strategic Amber (#F59E0B)", style={"fontWeight": "bold", "color": "#f59e0b", "marginBottom": "6px"}),
+                    html.P("Moderately high multipliers (2.00x - 9.99x) or warning self-heals. Signifies stable action with average system strain.", style={"fontSize": "12px", "color": text_color})
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "borderLeft": "5px solid #f59e0b", "flex": "1", "minWidth": "250px"}),
+                html.Div([
+                    html.Div("Profound Indigo (#6366F1)", style={"fontWeight": "bold", "color": "#6366f1", "marginBottom": "6px"}),
+                    html.P("System background processes. Periodic memory flush ticks, garbage collection routines, and websocket frame intercepts.", style={"fontSize": "12px", "color": text_color})
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "borderLeft": "5px solid #6366f1", "flex": "1", "minWidth": "250px"}),
+                html.Div([
+                    html.Div("Legendary Amethyst (#8B5CF6)", style={"fontWeight": "bold", "color": "#8b5cf6", "marginBottom": "6px"}),
+                    html.P("Super high multipliers (10.00x - 100.00x+) indicating legendary round durations. Initiates automatic post-round grace extensions.", style={"fontSize": "12px", "color": text_color})
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "borderLeft": "5px solid #8b5cf6", "flex": "1", "minWidth": "250px"}),
+            ], style={"display": "flex", "flexWrap": "wrap", "gap": "16px"})
+        ])
+    elif tab_name == "architecture":
+        return html.Div([
+            html.H4("🌐 Dual-Channel Intercept Logic Flow", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": up_color}),
+            html.P("Our optimized python cloud monitor operates a sophisticated Dual-Channel Intercept System. This architecture eliminates missing rounds during browser reloads or WebSocket timeouts.",
+                   style={"fontSize": "13px", "color": subtext_color, "marginBottom": "20px"}),
+            html.Div([
+                html.Strong("CHANNEL A: Socket Intercept", style={"color": accent_color, "fontSize": "14px", "display": "block", "marginBottom": "6px"}),
+                html.P("Exposes a listener on Playwright's websocket.on('framereceived'). Extracts the binary stream, searches for 'multiplier' strings, and instantly registers the climb sequence. MAIN TELEMETRY LANE – Latency: <1ms.", style={"fontSize": "12px", "color": text_color})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+            html.Div([
+                html.Strong("CHANNEL B: Mutation Callback (Fast Path)", style={"color": up_color, "fontSize": "14px", "display": "block", "marginBottom": "6px"}),
+                html.P("Exposes a Javascript callback onDomCrashValueDetected. Attaches directly to the payouts container in Chromium DOM, bypassing JSON-RPC communication polling loops. FAST PATH FAIL-SAFE – Latency: <3ms.", style={"fontSize": "12px", "color": text_color})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+            html.Div([
+                html.Strong("Chronological Recovery Fail-Safe Sequence (Anti-Boot Gap)", style={"color": "#ff9800", "fontSize": "14px", "display": "block", "marginBottom": "10px"}),
+                html.P("A critical hazard in traditional web scraping is the Boot Gap — rounds played during reloads, network timeouts, or docker containers scaling up. Legacy scripts missed these forever, corrupting statistics. Our recovery algorithm handles this cleanly:", style={"fontSize": "12px", "color": text_color, "marginBottom": "10px"}),
+                html.Ol([
+                    html.Li([html.Strong("Presence Verification:"), " Upon loading, the recovery module enters a structured sleep loop, waiting up to 45 seconds for the .payouts-block container to fully load and display visible historical multipliers."]),
+                    html.Li([html.Strong("Sequence Match Anchor:"), " The engine retrieves the last 15 recorded rounds from the local JSONL. It performs a descending slide-sequence match (trying lengths of 5 down to 1) comparing DOM payouts against the recorded multipliers."]),
+                    html.Li([html.Strong("Chronological Alignment:"), " If an exact anchor match is located at DOM Index i, the engine identifies that all multipliers from index 0 to i-1 are missed rounds."]),
+                    html.Li([html.Strong("Chronological Insertion:"), " Gaps are filled chronologically, generating estimated end times and timestamps based on total reload duration. Scraper's current round number adjusts immediately to prevent offset collisions."]),
+                ], style={"fontSize": "12px", "paddingLeft": "20px", "lineHeight": "1.8"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}"}),
+        ])
+    elif tab_name == "calibration":
+        return html.Div([
+            html.H4("⚙️ Calibration Parameters & Terminal Logs Dictionary", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": up_color}),
+            html.Div([
+                html.Strong("Calibration Parameters (config_enhanced.yaml)", style={"fontSize": "14px", "color": accent_color, "display": "block", "marginBottom": "10px"}),
+                html.Div([
+                    html.P([html.Strong("memory_flush_interval (RAM Recycle Threshold): "), "The number of rounds before the scraper forces a soft page reload and calls python's garbage collector. Nominally set to 150. This keeps Chrome's memory heap locked below 120MB indefinitely."], style={"fontSize": "12px", "marginBottom": "8px"}),
+                    html.P([html.Strong("no_crash_reload (WS Stream Quiet Threshold): "), "The maximum seconds the health monitor waits with no WS activity before assuming a quiet-period stream disconnect and triggering a reload. Nominally set to 240s."], style={"fontSize": "12px", "marginBottom": "8px"}),
+                    html.P([html.Strong("round_stale_after (Long Round Ceiling): "), "Tolerant limit of highly elongated rounds (extreme 1000x+ climbs). Nominally set to 90.0s to safely allow long runs while catching frozen tabs."], style={"fontSize": "12px"})
+                ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "20px"}),
+                html.Strong("Terminal Logs Interpretation Dictionary", style={"fontSize": "14px", "color": up_color, "display": "block", "marginBottom": "10px"}),
+                html.Table([
+                    html.Thead(html.Tr([
+                        html.Th("Terminal Log Message Pattern", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}"}),
+                        html.Th("Signal Interpretation", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}"}),
+                    ])),
+                    html.Tbody([
+                        html.Tr([
+                            html.Td("🔍 Initiating missed rounds recovery check...", style={"fontFamily": "monospace", "padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("The scraper has successfully booted or completed a reload. It is starting the sequence audit in the DOM to check for gaps.", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("⚠️ No historical multipliers found in .payouts-block.", style={"fontFamily": "monospace", "padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("The scraper checked DOM payouts before they loaded. Our rebuilt script fixes this by sleeping and retrying until elements appear.", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("🌐 BlueBox WebSocket Handshake intercepted: ...", style={"fontFamily": "monospace", "padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("Playwright successfully mapped Chromium's network layer and established a full duplex intercept with Spribe gaming sockets.", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("🛫 Round #2146 initiated. Multiplier starting to climb...", style={"fontFamily": "monospace", "padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("WebSocket registered a fresh round initiation. Active bets metrics are wiped, and lobbies are monitored for cashout actions.", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("⚡ Fast Path DOM MutationObserver fully integrated.", style={"fontFamily": "monospace", "padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("MutationObserver successfully attached to '.payouts-block' DOM elements. Real-time crash detection backup is fully operational.", style={"padding": "8px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("⚠️ Health Auditor scheduled self-healing reload. Reasons: ...", style={"fontFamily": "monospace", "padding": "8px", "fontSize": "11px"}),
+                            html.Td("The Health Monitor detected an iframe lockup or response timeout. It scheduled a non-destructive page refresh to clear state.", style={"padding": "8px", "fontSize": "11px"}),
+                        ]),
+                    ])
+                ], style={"width": "100%", "borderCollapse": "collapse", "background": card_bg, "borderRadius": "6px", "overflow": "hidden"})
+            ])
+        ])
+    elif tab_name == "autobetting":
+        # Load betting status & error logs
+        status_data = {
+            "last_updated": "Never",
+            "auto_bet_enabled": False,
+            "dry_run": False,
+            "panels_count": 0,
+            "last_signal": "WAIT",
+            "last_stake": 0.0,
+            "last_reason": "No data",
+            "strategy": {
+                "current_streak": 0,
+                "current_T": 6,
+                "current_M": 15,
+                "martingale_step": 0,
+                "profit": 0.0
+            },
+            "panels": []
+        }
+        if os.path.exists("betting_status.json"):
+            try:
+                with open("betting_status.json", "r", encoding="utf-8") as f:
+                    status_data = json.load(f)
+            except Exception:
+                pass
+
+        errors_list = []
+        if os.path.exists("betting_errors.csv"):
+            try:
+                with open("betting_errors.csv", "r", newline="", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        errors_list.append(row)
+            except Exception:
+                pass
+        errors_list.reverse()
+        errors_list = errors_list[:10]
+
+        # Build Status Metrics Cards
+        auto_enabled = status_data.get("auto_bet_enabled", False)
+        dry_run = status_data.get("dry_run", False)
+        status_badge_text = "🟢 ACTIVE AUTO-BET" if auto_enabled else "🔴 INACTIVE/OFF"
+        status_badge_color = up_color if auto_enabled else down_color
+        
+        mode_badge_text = "🧪 DRY RUN SIMULATION" if dry_run else "⚡ LIVE MONEY MODE"
+        mode_badge_color = "#ff9800" if dry_run else "#f44336" if auto_enabled else subtext_color
+
+        strategy_info = status_data.get("strategy", {})
+
+        metrics_grid = html.Div([
+            html.Div([
+                html.Span("🤖 Auto-Bet Status", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
+                html.Span(status_badge_text, style={"fontSize": "15px", "fontWeight": "800", "color": status_badge_color})
+            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
+            
+            html.Div([
+                html.Span("⚙️ Operating Mode", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
+                html.Span(mode_badge_text, style={"fontSize": "15px", "fontWeight": "800", "color": mode_badge_color})
+            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
+
+            html.Div([
+                html.Span("🎯 Next Signal / Stake", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
+                html.Span(f"{status_data.get('last_signal', 'WAIT')} ({status_data.get('last_stake', 0.0):.2f} KES)", 
+                          style={"fontSize": "15px", "fontWeight": "800", "color": up_color if status_data.get('last_signal') == "BET" else accent_color})
+            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
+
+            html.Div([
+                html.Span("🔄 Martingale Step / Limit M", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
+                html.Span(f"Step {strategy_info.get('martingale_step', 0)} / Depth {strategy_info.get('current_M', 15)}", 
+                          style={"fontSize": "15px", "fontWeight": "800", "color": "#ff9800"})
+            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
+
+            html.Div([
+                html.Span("💰 Accumulated Session Profit", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
+                html.Span(f"{strategy_info.get('profit', 0.0):+.2f} KES", 
+                          style={"fontSize": "15px", "fontWeight": "800", "color": up_color if strategy_info.get('profit', 0.0) >= 0 else down_color})
+            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
+        ], style={"display": "flex", "flexWrap": "wrap", "gap": "10px", "marginBottom": "20px"})
+
+        # Build Panels Monitor Row
+        panels = status_data.get("panels", [])
+        panels_rows = []
+        if not panels:
+            panels_rows.append(html.Tr([
+                html.Td("No active betting panels currently detected. Ensure the Spribe Aviator iframe is loaded and active.", 
+                        colSpan=6, style={"textAlign": "center", "padding": "15px", "color": subtext_color, "fontSize": "12px"})
+            ]))
+        else:
+            for p in panels:
+                p_idx = p.get("panel_index", 0)
+                tab = p.get("active_tab", "Unknown")
+                co_toggle = p.get("cashout_toggle", "Unknown")
+                co_mult = p.get("cashout_multiplier", "Unknown")
+                stake = p.get("stake", "Unknown")
+                btn_state = p.get("button_state", "Unknown")
+                btn_text = p.get("button_text", "")
+                
+                # Colors
+                tab_color = up_color if tab == "Auto" else subtext_color
+                co_toggle_color = up_color if co_toggle == "ON" else down_color
+                btn_color = up_color if btn_state == "BET" else "#ff9800" if btn_state == "CANCEL" else down_color if btn_state == "CASHOUT" else text_color
+
+                panels_rows.append(html.Tr([
+                    html.Td(f"Panel #{p_idx + 1}", style={"padding": "10px", "fontWeight": "bold", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(tab, style={"padding": "10px", "color": tab_color, "fontWeight": "600", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(co_toggle, style={"padding": "10px", "color": co_toggle_color, "fontWeight": "600", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(f"{co_mult}x", style={"padding": "10px", "fontFamily": "monospace", "fontWeight": "bold", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(f"{stake} KES", style={"padding": "10px", "fontFamily": "monospace", "fontWeight": "bold", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(html.Span(btn_text if btn_text else btn_state, style={"color": "#fff", "background": btn_color, "padding": "3px 8px", "borderRadius": "4px", "fontSize": "11px", "fontWeight": "bold"}), style={"padding": "10px", "borderBottom": f"1px solid {border_color}"}),
+                ]))
+
+        panels_table = html.Div([
+            html.Strong("🖥️ Live Bet UI Monitor (Browser Controls telemetry)", style={"fontSize": "14px", "color": accent_color, "display": "block", "marginBottom": "10px"}),
+            html.Table([
+                html.Thead(html.Tr([
+                    html.Th("Control Panel", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Active Tab", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Auto Cashout", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Cashout Limit", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Current Stake", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Button Live Text", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                ])),
+                html.Tbody(panels_rows)
+            ], style={"width": "100%", "borderCollapse": "collapse", "background": card_bg, "borderRadius": "6px", "overflow": "hidden", "marginBottom": "20px"})
+        ])
+
+        # Build Errors Log table
+        error_rows = []
+        if not errors_list:
+            error_rows.append(html.Tr([
+                html.Td("No automated betting execution errors logged. Operational parameters are nominal.", 
+                        colSpan=6, style={"textAlign": "center", "padding": "15px", "color": up_color, "fontSize": "12px", "fontWeight": "600"})
+            ]))
+        else:
+            for err in errors_list:
+                ts = err.get("timestamp", "")
+                if ts:
+                    try:
+                        ts = datetime.fromisoformat(ts).strftime("%H:%M:%S")
+                    except Exception:
+                        pass
+                p_idx = err.get("panel_index", "-1")
+                p_str = f"Panel #{int(p_idx) + 1}" if p_idx != "-1" else "N/A"
+                action = err.get("action", "")
+                err_type = err.get("error_type", "")
+                msg = err.get("message", "")
+                stk = err.get("stake", "0.0")
+                target = err.get("target_multiplier", "0.0")
+
+                error_rows.append(html.Tr([
+                    html.Td(ts, style={"padding": "8px", "fontFamily": "monospace", "fontSize": "11px", "borderBottom": f"1px solid {border_color}", "color": subtext_color}),
+                    html.Td(p_str, style={"padding": "8px", "fontSize": "11px", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(action, style={"padding": "8px", "fontWeight": "600", "fontSize": "11px", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(err_type, style={"padding": "8px", "color": down_color, "fontWeight": "bold", "fontSize": "11px", "borderBottom": f"1px solid {border_color}"}),
+                    html.Td(msg, style={"padding": "8px", "fontSize": "11px", "borderBottom": f"1px solid {border_color}", "maxWidth": "300px", "overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap"}),
+                    html.Td(f"{stk} KES / {target}x", style={"padding": "8px", "fontFamily": "monospace", "fontSize": "11px", "borderBottom": f"1px solid {border_color}"}),
+                ]))
+
+        error_table = html.Div([
+            html.Strong("🚨 Live Betting Error Log (Failure diagnostics)", style={"fontSize": "14px", "color": down_color, "display": "block", "marginBottom": "10px"}),
+            html.Table([
+                html.Thead(html.Tr([
+                    html.Th("Time (UTC)", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Panel", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Action", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Error Type", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Diagnostic Message", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                    html.Th("Stake/Limit", style={"textAlign": "left", "padding": "8px", "borderBottom": f"2px solid {border_color}", "fontSize": "12px", "color": subtext_color}),
+                ])),
+                html.Tbody(error_rows)
+            ], style={"width": "100%", "borderCollapse": "collapse", "background": card_bg, "borderRadius": "6px", "overflow": "hidden"})
+        ])
+
+        manual_section = html.Div([
+            html.Hr(style={"border": f"1px solid {border_color}", "margin": "30px 0"}),
+            html.H4("📘 Operating Manual: Automated Betting Manager (betting_manager.py)", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": accent_color}),
+            html.P("This user guide details the structural architecture, system parameters, metrics, telemetry monitoring, and diagnostic procedures of our automated bet executive module.",
+                   style={"fontSize": "13px", "color": subtext_color, "marginBottom": "20px"}),
+            
+            # Sub-section 1: Core Architecture
+            html.Div([
+                html.H5("🏗️ 1. Architectural Role & Orchestration", style={"fontSize": "14px", "fontWeight": "700", "color": text_color, "marginBottom": "10px"}),
+                html.P([
+                    "The ", html.Code("betting_manager.py", style={"fontFamily": "monospace", "background": card_bg, "padding": "2px 4px", "borderRadius": "3px"}),
+                    " module acts as the physical actuator for our ", html.Strong("Adaptive Geometric Martingale (AGM)"), " engine. "
+                    "When the mathematical model registers a ripe probability state (such as a deep cold streak reaching the target threshold T), the Betting Manager intercepts the browser's DOM layer, "
+                    "configures betting wagers and cashout points in the Spribe Aviator iframe, and physically places the wager."
+                ], style={"fontSize": "12px", "lineHeight": "1.6", "color": text_color}),
+                html.Ul([
+                    html.Li([html.Strong("Deterministic Safeguards:"), " Integrates with the mathematical analyzer to enforce base stake limitations and stops betting wagers instantly once the dynamic stop-loss ceiling M is reached."]),
+                    html.Li([html.Strong("Warm-Start Integration:"), " Upon boot or reload, the manager reads historical rounds from all_rounds.jsonl (up to 1500 records) to align state without losing track of current streak lengths."]),
+                ], style={"fontSize": "12px", "paddingLeft": "20px", "lineHeight": "1.6", "marginTop": "8px", "color": subtext_color})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+
+            # Sub-section 2: Metrics Interpretation
+            html.Div([
+                html.H5("📊 2. Reading and Interpreting Live Metrics", style={"fontSize": "14px", "fontWeight": "700", "color": text_color, "marginBottom": "10px"}),
+                html.Div([
+                    html.Div([
+                        html.Strong("🤖 Auto-Bet Status:"),
+                        html.P("Indicates whether automated bet placement is globally enabled or disabled in config_enhanced.yaml. Safe entry requires this to be OFF during general network maintenance.", style={"fontSize": "11px", "color": subtext_color, "marginTop": "4px"})
+                    ], style={"flex": "1", "minWidth": "200px"}),
+                    html.Div([
+                        html.Strong("🧪 Operating Mode:"),
+                        html.P("Switches between 'DRY RUN' (simulated clicks and inputs – excellent for visual testing) and 'LIVE MONEY' (real bet execution inside the SportPesa account).", style={"fontSize": "11px", "color": subtext_color, "marginTop": "4px"})
+                    ], style={"flex": "1", "minWidth": "200px"}),
+                ], style={"display": "flex", "flexWrap": "wrap", "gap": "15px", "marginBottom": "12px"}),
+                html.Div([
+                    html.Div([
+                        html.Strong("🎯 Next Signal / Stake:"),
+                        html.P("Decided by the AGM analyzer. Shows 'BET' when conditions are perfect, accompanied by the calculated stake (doubling on losses, resetting on wins).", style={"fontSize": "11px", "color": subtext_color, "marginTop": "4px"})
+                    ], style={"flex": "1", "minWidth": "200px"}),
+                    html.Div([
+                        html.Strong("🔄 Martingale Step / Limit M:"),
+                        html.P("Shows current active doubling step in the sequence. If the game reaches depth M without a 2.00x+ win, the manager aborts further bets to save the bankroll.", style={"fontSize": "11px", "color": subtext_color, "marginTop": "4px"})
+                    ], style={"flex": "1", "minWidth": "200px"}),
+                ], style={"display": "flex", "flexWrap": "wrap", "gap": "15px"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+
+            # Sub-section 3: Telemetry & Controls
+            html.Div([
+                html.H5("🖥️ 3. Live Bet UI Telemetry Monitor & Control Panels", style={"fontSize": "14px", "fontWeight": "700", "color": text_color, "marginBottom": "10px"}),
+                html.P([
+                    "The ", html.Strong("Live Bet UI Monitor"), " shows the exact state scraped directly from the Spribe Aviator iframe elements in real-time. "
+                    "This lets operators verify that what the physical bot sees matches the internal state variables:"
+                ], style={"fontSize": "12px", "lineHeight": "1.6", "color": text_color, "marginBottom": "10px"}),
+                html.Ol([
+                    html.Li([html.Strong("Active Tab (Bet vs Auto):"), " Verifies if the script successfully switched the UI to the 'Auto' tab. Auto cashout only triggers when the panel is on 'Auto'."]),
+                    html.Li([html.Strong("Auto Cashout Switch:"), " Verifies if 'Auto Cash Out' is active (ON) inside the panel, acting as a critical fail-safe to prevent missed exits."]),
+                    html.Li([html.Strong("Cashout Limit:"), " Tracks the actual text inside the cashout point input box (set to 2.00x for standard geometric play)."]),
+                    html.Li([html.Strong("Current Stake:"), " Validates the cash amount typed into the first control panel spinner."]),
+                    html.Li([html.Strong("Button Live Text:"), " Displays the current textual status of the main action button ('BET', 'CANCEL', or 'CASHOUT')."]),
+                ], style={"fontSize": "12px", "paddingLeft": "20px", "lineHeight": "1.6", "color": subtext_color})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+
+            # Sub-section 4: Diagnostic Logs & Troubleshooting
+            html.Div([
+                html.H5("🚨 4. Error Diagnostics & Playbook Troubleshooting", style={"fontSize": "14px", "fontWeight": "700", "color": text_color, "marginBottom": "10px"}),
+                html.P("In automated execution, latency and DOM mutations present significant challenges. Use the Live Betting Error Log to solve common wagers execution failures:", style={"fontSize": "12px", "lineHeight": "1.5", "marginBottom": "10px"}),
+                html.Table([
+                    html.Thead(html.Tr([
+                        html.Th("Error Code / Type", style={"textAlign": "left", "padding": "6px", "borderBottom": f"2px solid {border_color}", "fontSize": "11px"}),
+                        html.Th("Root Cause Diagnostic", style={"textAlign": "left", "padding": "6px", "borderBottom": f"2px solid {border_color}", "fontSize": "11px"}),
+                        html.Th("Standard Mitigation Procedure", style={"textAlign": "left", "padding": "6px", "borderBottom": f"2px solid {border_color}", "fontSize": "11px"}),
+                    ])),
+                    html.Tbody([
+                        html.Tr([
+                            html.Td("DOM_NOT_FOUND", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontWeight": "bold", "color": down_color}),
+                            html.Td("The scraper could not find the 'app-bet-control' or '.bet-block' containers inside the game frame.", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("Verify the Aviator game is fully loaded and SportPesa server has not redirected you. Refresh the tab if iframe is frozen.", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("SWITCHER_MISSING", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontWeight": "bold", "color": down_color}),
+                            html.Td("The 'Auto Cash Out' toggler element could not be queried or clicked in the located panel.", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("Spribe may have pushed a micro UI layout update. Verify the CSS class names or fallback element handles in find_betting_panels().", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                        html.Tr([
+                            html.Td("STATE_MISMATCH", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px", "fontWeight": "bold", "color": "#ff9800"}),
+                            html.Td("Clicking 'BET' did not successfully transition the button into a pending 'CANCEL' or 'CASHOUT' state.", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                            html.Td("Check if your SportPesa account has sufficient KES balance for the calculated stake, or if the round had already started.", style={"padding": "6px", "borderBottom": f"1px solid {border_color}", "fontSize": "11px"}),
+                        ]),
+                    ])
+                ], style={"width": "100%", "borderCollapse": "collapse", "background": card_bg, "borderRadius": "4px", "overflow": "hidden"})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}", "marginBottom": "16px"}),
+
+            # Sub-section 5: Telegram Remote Control
+            html.Div([
+                html.H5("🤖 5. Telegram Remote Control & Alert Service", style={"fontSize": "14px", "fontWeight": "700", "color": text_color, "marginBottom": "10px"}),
+                html.P([
+                    "The integration of our live-updating Telegram Bot provides a robust remote control and alerts system that operates directly on the main host server. "
+                    "By querying Telegram's API in an isolated background thread, the bot intercepts commands, delivers real-time notifications, and acts as a complete physical remote."
+                ], style={"fontSize": "12px", "lineHeight": "1.6", "color": text_color, "marginBottom": "12px"}),
+                
+                html.Div([
+                    html.Div([
+                        html.Strong("🔔 Hourly & Event Alerts:"),
+                        html.Ul([
+                            html.Li("Hourly general system heartbeat summary containing active modes, streak metrics, current bankroll session profits, and browser telemetry."),
+                            html.Li("Instant notifications when real/simulated bets are successfully placed (detailing stake sizes and current sequence steps)."),
+                            html.Li("Instant settlement reports on round crash end (won/lost outcomes, stake wagers, and updated session profits)."),
+                            html.Li("Early warnings when cold streaks reach target threshold levels or approach critical stop-loss martingale depths.")
+                        ], style={"paddingLeft": "15px", "marginTop": "4px"})
+                    ], style={"flex": "1", "minWidth": "250px", "fontSize": "11px", "color": subtext_color}),
+                    
+                    html.Div([
+                        html.Strong("🎮 Bot Command List:"),
+                        html.Ul([
+                            html.Li([html.Code("/status", style={"fontFamily": "monospace", "background": card_bg}), " - Requests immediate telemetry status report & metrics."]),
+                            html.Li([html.Code("/toggle", style={"fontFamily": "monospace", "background": card_bg}), " - Globally enable/disable automated betting wagers (saves to config)."]),
+                            html.Li([html.Code("/mode", style={"fontFamily": "monospace", "background": card_bg}), " - Toggle operating mode between 'LIVE MONEY' and 'DRY RUN' simulation."]),
+                            html.Li([html.Code("/set_t <value>", style={"fontFamily": "monospace", "background": card_bg}), " - Set base streak threshold T dynamically (1 to 15)."]),
+                            html.Li([html.Code("/set_m <value>", style={"fontFamily": "monospace", "background": card_bg}), " - Set maximum Martingale depth limit M dynamically (1 to 20)."]),
+                            html.Li([html.Code("/set_stake <value>", style={"fontFamily": "monospace", "background": card_bg}), " - Adjust base AGM stake wagers in KES (1.0 to 5,000.0)."]),
+                            html.Li([html.Code("/help", style={"fontFamily": "monospace", "background": card_bg}), " - Dispatches the remote command menu."])
+                        ], style={"paddingLeft": "15px", "marginTop": "4px", "listStyleType": "none"})
+                    ], style={"flex": "1", "minWidth": "250px", "fontSize": "11px", "color": subtext_color}),
+                ], style={"display": "flex", "flexWrap": "wrap", "gap": "20px", "marginBottom": "12px"}),
+                
+                html.P([
+                    html.Strong("🔐 Secure Connection:"),
+                    " The bot executes a strict security handshake on every incoming message. Commands sent from unauthorized Telegram Chat IDs are automatically ignored and logged in telemetry, preventing bad actors from gaining access to your physical system control loops."
+                ], style={"fontSize": "11px", "color": subtext_color})
+            ], style={"background": card_bg, "padding": "16px", "borderRadius": "6px", "border": f"1px solid {border_color}"})
+        ])
+
+        return html.Div([
+            html.H4("🤖 Real-Time Betting Engine Control Room & UI Telemetry", 
+                    style={"fontSize": "16px", "fontWeight": "700", "marginBottom": "16px", "color": up_color}),
+            html.P("This diagnostic panel provides absolute transparency into the automatic bet placement executive. It matches current target 't' and depth 'M' with real-time UI state polling.",
+                   style={"fontSize": "13px", "color": subtext_color, "marginBottom": "20px"}),
+            metrics_grid,
+            panels_table,
+            error_table,
+            manual_section
+        ])
+
+
+@app.callback(
+    Output("status-bar", "children"),
+    [Input("interval", "n_intervals"), Input("theme-store", "data")],
+)
+def update_status(n, theme):
+    t = THEMES[theme]
+    df = refresh_data()
+    if df.empty:
+        return html.Span(f"⏳ Waiting for crash log file at {os.path.basename(JSONL_PATH)}...",
+                          style={"color": t["subtext"], "fontWeight": "bold"})
+    last_seen = _state["last_new_row_time"]
+    idle = (datetime.now() - last_seen).total_seconds() if last_seen else 9e9
+    live = idle < STALE_AFTER_SECONDS
+    badge = html.Span("🟢 ONLINE", style={"color": t["up"], "fontWeight": "700", "fontSize": "13px"}) if live \
+        else html.Span("🟡 ASLEEP", style={"color": t["down"], "fontWeight": "700", "fontSize": "13px"})
+    return html.Span([
+        badge, "  ", f"{len(df)} rounds | ",
+        f"Latest: {df['crash'].iloc[-1]:.2f}x | ",
+        f"Sync: {datetime.now().strftime('%H:%M:%S')}",
+    ], style={"color": t["text"]})
+
+
+@app.callback(
+    Output("counters-row", "children"),
+    [Input("interval", "n_intervals"), Input("theme-store", "data")],
+)
+def update_counters(n, theme):
+    df = refresh_data()
+    last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
+    cache_key = (len(df), last_row_ts, theme)
+
+    with _cache_lock:
+        if "update_counters" in _callback_cache and _callback_cache["update_counters"].get("key") == cache_key:
+            return _callback_cache["update_counters"]["value"]
+
+    t = THEMES[theme]
+    if df.empty:
+        val = html.Div("No logs processed yet.", style={"color": t["subtext"], "padding": "20px", "textAlign": "center"})
+    else:
+        cards = []
+        for thr in THRESHOLDS:
+            cz, co = get_current_streak_fast(df, thr)
+            cards.append(html.Div([
+                html.Div(f"Threshold ≥ {thr}x", style={"fontWeight": "600", "fontSize": "13px", "color": t["subtext"], "marginBottom": "6px"}),
+                html.Div([
+                    html.Span(f"Below: ", style={"fontSize": "12px", "color": t["subtext"]}),
+                    html.Span(f"{cz}", style={"color": t["down"], "fontSize": "18px", "fontWeight": "700", "marginRight": "12px"}),
+                    html.Span(f"Above: ", style={"fontSize": "12px", "color": t["subtext"]}),
+                    html.Span(f"{co}", style={"color": t["up"], "fontSize": "18px", "fontWeight": "700"}),
+                ], style={"display": "flex", "justifyContent": "center", "alignItems": "center", "gap": "4px"}),
+            ], style=theme_card_style(t)))
+        val = cards
+
+    with _cache_lock:
+        _callback_cache["update_counters"] = {"key": cache_key, "value": val}
+    return val
+
+
+@app.callback(
+    Output("crash-graph", "figure"),
+    [Input("interval", "n_intervals"),
+     Input("chart-threshold", "value"),
+     Input("indicator-select", "value"),
+     Input("ma-period", "value"),
+     Input("rsi-period", "value"),
+     Input("bb-period", "value"),
+     Input("bb-std", "value"),
+     Input("vol-ma-period", "value"),
+     Input("players-ma-period", "value"),
+     Input("tracked-ma-period", "value"),
+     Input("points-limit", "value"),
+     Input("theme-store", "data")],
+)
+def update_chart(n, threshold, indicators, ma_period, rsi_period, bb_period, bb_std,
+                  vol_ma_period, players_ma_period, tracked_ma_period, points_limit, theme):
+    df = refresh_data()
+    last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
+    cache_key = (
+        len(df),
+        last_row_ts,
+        threshold,
+        tuple(indicators) if indicators else (),
+        ma_period,
+        rsi_period,
+        bb_period,
+        bb_std,
+        vol_ma_period,
+        players_ma_period,
+        tracked_ma_period,
+        points_limit,
+        theme
+    )
+
+    with _cache_lock:
+        if "update_chart" in _callback_cache and _callback_cache["update_chart"].get("key") == cache_key:
+            return _callback_cache["update_chart"]["value"]
+
+    t = THEMES[theme]
+    try:
+        indicators = indicators or []
+        if df.empty:
+            fig = go.Figure()
+            fig.add_annotation(text="Waiting for active rounds...",
+                                x=0.5, y=0.5, showarrow=False,
+                                font=dict(size=16, color=t["subtext"]))
+            fig.update_layout(template=t["template"], uirevision="keep",
+                               paper_bgcolor=t["panel_bg"], plot_bgcolor=t["panel_bg"])
+            return fig
+
+        show_rsi = "RSI" in indicators
+        show_vol = "VOL" in indicators or "VOL_MA" in indicators
+        show_players = "PLAYERS" in indicators or "PLAYERS_MA" in indicators
+        show_tracked = "TRACKED" in indicators or "TRACKED_MA" in indicators
+
+        panel_rows = ["price"]
+        if show_rsi:
+            panel_rows.append("rsi")
+        if show_vol:
+            panel_rows.append("vol")
+        if show_players:
+            panel_rows.append("players")
+        if show_tracked:
+            panel_rows.append("tracked")
+        n_rows = len(panel_rows)
+        row_of = {name: i + 1 for i, name in enumerate(panel_rows)}
+
+        if n_rows == 1:
+            row_heights = [1.0]
+        else:
+            price_h = 0.5
+            sub_h = (1.0 - price_h) / (n_rows - 1)
+            row_heights = [price_h] + [sub_h] * (n_rows - 1)
+
+        fig = make_subplots(rows=n_rows, cols=1, shared_xaxes=True,
+                             row_heights=row_heights, vertical_spacing=0.04)
+
+        # --- SLICING OPTIMIZATION ---
+        # Instead of doing heavy rolling indicators (MA, RSI, BB) on the entire 20,000 row DataFrame,
+        # we slice the dataframe to only the window of points needed for the visual graph + max period.
+        # This keeps the calculations blazingly fast (under 1ms instead of 50ms+).
+        calc_limit = max(points_limit if (points_limit and points_limit > 0) else 1000, 1000)
+        max_period = max(ma_period or 0, rsi_period or 0, bb_period or 0, vol_ma_period or 0, players_ma_period or 0, tracked_ma_period or 0, 100)
+        slice_len = calc_limit + max_period
+        
+        if len(df) > slice_len:
+            df_calc = df.tail(slice_len).copy()
+        else:
+            df_calc = df.copy()
+
+        if points_limit and points_limit > 0 and len(df_calc) > points_limit:
+            df_display = df_calc.tail(points_limit)
+        else:
+            df_display = df_calc
+
+        price_row = row_of["price"]
+
+        fig.add_trace(go.Scatter(
+            x=df_display["timestamp"], y=df_display["crash"],
+            mode="lines+markers", name="Crash multiplier",
+            line=dict(color=t["accent"], width=1.8),
+            marker=dict(size=5, color=t["accent"]),
+            hovertemplate="%{x}<br>Crash: %{y:.2f}x<extra></extra>",
+        ), row=price_row, col=1)
+
+        fig.add_hline(y=threshold, line=dict(color=t["down"], dash="dash", width=1.5),
+                       annotation_text=f"Target {threshold}x",
+                       annotation_position="top right", row=price_row, col=1)
+
+        if "MA" in indicators and ma_period:
+            ma_full = compute_moving_average(df_calc["crash"], ma_period)
+            fig.add_trace(go.Scatter(
+                x=df_display["timestamp"], y=ma_full.loc[df_display.index],
+                mode="lines", name=f"MA ({ma_period})",
+                line=dict(color="#ff9800", width=2),
+            ), row=price_row, col=1)
+
+        if "BB" in indicators and bb_period:
+            _, upper_full, lower_full = compute_bollinger_bands(df_calc["crash"], bb_period, bb_std)
+            fig.add_trace(go.Scatter(
+                x=df_display["timestamp"], y=upper_full.loc[df_display.index],
+                mode="lines", name=f"BB Upper ({bb_period})",
+                line=dict(color="rgba(8,153,129,0.5)", width=1),
+            ), row=price_row, col=1)
+            fig.add_trace(go.Scatter(
+                x=df_display["timestamp"], y=lower_full.loc[df_display.index],
+                mode="lines", name=f"BB Lower ({bb_period})",
+                line=dict(color="rgba(8,153,129,0.5)", width=1),
+                fill="tonexty", fillcolor="rgba(8,153,129,0.05)",
+            ), row=price_row, col=1)
+
+        fig.add_annotation(
+            text="AVIATOR PRO", x=0.5, y=0.5, xref="x domain", yref="y domain",
+            showarrow=False, font=dict(size=44, color=t["watermark"]),
+            row=price_row, col=1,
+        )
+
+        if show_rsi and rsi_period:
+            rsi_row = row_of["rsi"]
+            rsi_full = compute_rsi(df_calc["crash"], rsi_period)
+            fig.add_trace(go.Scatter(
+                x=df_display["timestamp"], y=rsi_full.loc[df_display.index],
+                mode="lines", name=f"RSI ({rsi_period})",
+                line=dict(color="#ab47bc", width=2),
+            ), row=rsi_row, col=1)
+            fig.add_hline(y=70, line=dict(color=t["down"], dash="dot", width=1), row=rsi_row, col=1)
+            fig.add_hline(y=30, line=dict(color=t["up"], dash="dot", width=1), row=rsi_row, col=1)
+            fig.update_yaxes(title_text="RSI", range=[0, 100], row=rsi_row, col=1,
+                               gridcolor=t["grid"])
+
+        # ── Elegant, solid, and transparent AREA styles for Subplots (Solves invisible bars) ──
+        if show_vol:
+            vol_row = row_of["vol"]
+            vol_series_full = df_calc["total_bets"].astype(float)
+            if "VOL" in indicators:
+                fig.add_trace(go.Bar(
+                    x=df_display["timestamp"], y=df_display["total_bets"],
+                    name="Bets volume",
+                    marker=dict(
+                        color="rgba(41,98,255,0.65)" if theme == "light" else "rgba(77,171,247,0.65)",
+                        line=dict(width=0)
+                    ),
+                    hovertemplate="%{x}<br>Bets: %{y:,.0f}<extra></extra>",
+                ), row=vol_row, col=1)
+            if "VOL_MA" in indicators and vol_ma_period:
+                vol_ma_full = compute_moving_average(vol_series_full, vol_ma_period)
+                fig.add_trace(go.Scatter(
+                    x=df_display["timestamp"], y=vol_ma_full.loc[df_display.index],
+                    mode="lines", name=f"Volume MA ({vol_ma_period})",
+                    line=dict(color=t["up"], width=2),
+                ), row=vol_row, col=1)
+            fig.update_yaxes(title_text="Total Bets", row=vol_row, col=1, gridcolor=t["grid"])
+
+        if show_players:
+            players_row = row_of["players"]
+            players_series_full = df_calc["players"].astype(float)
+            if "PLAYERS" in indicators:
+                fig.add_trace(go.Scatter(
+                    x=df_display["timestamp"], y=df_display["players"],
+                    mode="lines", fill="tozeroy", name="Players online",
+                    line=dict(color=t["up"], width=2),
+                    fillcolor="rgba(8,153,129,0.35)",
+                    hovertemplate="%{x}<br>Players: %{y:,.0f}<extra></extra>",
+                ), row=players_row, col=1)
+            if "PLAYERS_MA" in indicators and players_ma_period:
+                players_ma_full = compute_moving_average(players_series_full, players_ma_period)
+                fig.add_trace(go.Scatter(
+                    x=df_display["timestamp"], y=players_ma_full.loc[df_display.index],
+                    mode="lines", name=f"Players MA ({players_ma_period})",
+                    line=dict(color=t["accent"], width=2),
+                ), row=players_row, col=1)
+            fig.update_yaxes(title_text="Players online", row=players_row, col=1, gridcolor=t["grid"])
+
+        if show_tracked:
+            tracked_row = row_of["tracked"]
+            tracked_df = compute_tracked_numbers(df_calc, threshold)
+            if not tracked_df.empty:
+                if points_limit and points_limit > 0 and len(tracked_df) > points_limit:
+                    tracked_display = tracked_df.tail(points_limit)
+                else:
+                    tracked_display = tracked_df
+
+                if "TRACKED" in indicators:
+                    fig.add_trace(go.Scatter(
+                        x=tracked_display["timestamp"], y=tracked_display["tracked"],
+                        mode="lines+markers", fill="tozeroy", name="Pre-Hit Streak",
+                        line=dict(color=t["accent"], width=2),
+                        marker=dict(size=5),
+                        fillcolor="rgba(41,98,255,0.3)" if theme == "light" else "rgba(77,171,247,0.3)",
+                        hovertemplate="%{x}<br>Streak before hit: %{y}<extra></extra>",
+                    ), row=tracked_row, col=1)
+
+                if "TRACKED_MA" in indicators and tracked_ma_period:
+                    tracked_ma_full = compute_moving_average(
+                        tracked_df["tracked"].astype(float), tracked_ma_period
+                    )
+                    fig.add_trace(go.Scatter(
+                        x=tracked_display["timestamp"],
+                        y=tracked_ma_full.loc[tracked_display.index],
+                        mode="lines", name=f"Streak MA ({tracked_ma_period})",
+                        line=dict(color="#ff9800", width=2),
+                    ), row=tracked_row, col=1)
+            fig.update_yaxes(title_text="Pre-Hit Streak", row=tracked_row, col=1, gridcolor=t["grid"])
+
+        # Update Layouts
+        fig.update_layout(
+            title=dict(text=f"Live Multiplier Activity Feed — Last {len(df_display)} rounds",
+                       font=dict(size=14, color=t["text"], weight="bold")),
+            template=t["template"],
+            paper_bgcolor=t["panel_bg"],
+            plot_bgcolor=t["panel_bg"],
+            font=dict(color=t["text"]),
+            hovermode="x unified",
+            hoverlabel=dict(
+                bgcolor=t["panel_bg"],
+                font=dict(color=t["text"]),
+                bordercolor=t["border"],
+            ),
+            legend=dict(x=0.01, y=0.99, bgcolor="rgba(0,0,0,0)",
+                        font=dict(color=t["text"], size=10),
+                        bordercolor=t["border"], borderwidth=1),
+            margin=dict(l=55, r=20, t=60, b=40),
+            barmode="overlay",
+            uirevision="keep",
+        )
+
+        for r in range(1, n_rows + 1):
+            fig.update_xaxes(
+                showspikes=True, spikemode="across", spikesnap="cursor",
+                spikecolor=t["subtext"], spikethickness=1,
+                gridcolor=t["grid"], zerolinecolor=t["grid"],
+                linecolor=t["border"],
+                tickfont=dict(color=t["text"]),
+                title_font=dict(color=t["text"]),
+                row=r, col=1,
+            )
+            fig.update_yaxes(
+                showspikes=True, spikecolor=t["subtext"], spikethickness=1,
+                gridcolor=t["grid"], zerolinecolor=t["grid"],
+                linecolor=t["border"],
+                tickfont=dict(color=t["text"]),
+                title_font=dict(color=t["text"]),
+                row=r, col=1,
+            )
+
+        fig.update_xaxes(
+            rangeselector=dict(
+                buttons=[
+                    dict(count=15, label="15m", step="minute", stepmode="backward"),
+                    dict(count=1, label="1h", step="hour", stepmode="backward"),
+                    dict(count=4, label="4h", step="hour", stepmode="backward"),
+                    dict(step="all", label="All"),
+                ],
+                bgcolor=t["panel_bg"], activecolor=t["accent"],
+                font=dict(color=t["text"], size=10),
+                bordercolor=t["border"], borderwidth=1,
+            ),
+            row=1, col=1,
+        )
+        fig.update_xaxes(
+            title_text="Timeline", tickformat="%H:%M:%S",
+            tickfont=dict(color=t["text"]), title_font=dict(color=t["text"]),
+            gridcolor=t["grid"], row=n_rows, col=1,
+        )
+        fig.update_yaxes(
+            title_text="Multiplier",
+            title_font=dict(color=t["text"]), tickfont=dict(color=t["text"]),
+            row=price_row, col=1, gridcolor=t["grid"],
+        )
+
+        with _cache_lock:
+            _callback_cache["update_chart"] = {"key": cache_key, "value": fig}
+        return fig
+
+    except Exception:
+        traceback.print_exc()
+        fig = go.Figure()
+        fig.add_annotation(text="Error loading chart. Check console logs.",
+                            x=0.5, y=0.5, showarrow=False, font=dict(color=t["down"]))
+        fig.update_layout(template=t["template"], uirevision="keep",
+                           paper_bgcolor=t["panel_bg"], plot_bgcolor=t["panel_bg"],
+                           font=dict(color=t["text"]))
+        return fig
+
+
+@app.callback(
+    Output("stats-div", "children"),
+    [Input("interval", "n_intervals"), Input("stats-threshold", "value"),
+     Input("theme-store", "data")],
+)
+def update_stats_callback(n, threshold, theme):
+    df = refresh_data()
+    last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
+    cache_key = (len(df), last_row_ts, threshold, theme)
+
+    with _cache_lock:
+        if "update_stats_callback" in _callback_cache and _callback_cache["update_stats_callback"].get("key") == cache_key:
+            return _callback_cache["update_stats_callback"]["value"]
+
+    t = THEMES[theme]
+    if df.empty:
+        val_out = html.Div("Waiting for stats sync...", style={"color": t["subtext"], "padding": "12px", "textAlign": "center"})
+    else:
+        _, zero_streaks, one_streaks = compute_streaks_for_threshold(df, threshold)
+        zstats, ostats = compute_stats(zero_streaks), compute_stats(one_streaks)
+
+        tracked_df = compute_tracked_numbers(df, threshold)
+        tracked_avg = round(float(tracked_df["tracked"].mean()), 2) if not tracked_df.empty else None
+        tracked_n = len(tracked_df)
+
+        cell = {"padding": "10px 14px", "border": f"1px solid {t['border']}", "color": t["text"]}
+        header = {**cell, "background": t["panel_bg"] if theme == "light" else t["bg"],
+                  "fontWeight": "bold"}
+        tracked_cell = {**cell, "fontWeight": "bold", "color": t["accent"]}
+        val_out = html.Table([
+            html.Tr([html.Th("Metric", style=header),
+                     html.Th(f"Below {threshold}", style=header),
+                     html.Th(f"At/Above {threshold}", style=header)]),
+            *[html.Tr([html.Td(k, style=cell), html.Td(zstats[k], style=cell), html.Td(ostats[k], style=cell)])
+              for k in ["Count", "Mean", "Median", "Max", "Min", "Mode"]],
+            html.Tr([
+                html.Td("Avg Pre-Hit Streak", style=tracked_cell),
+                html.Td(tracked_avg if tracked_avg is not None else "—", style=tracked_cell),
+                html.Td(f"n={tracked_n}", style=cell),
+            ]),
+        ], style={"border": f"1px solid {t['border']}", "margin": "auto", "fontSize": "13px",
+                  "borderCollapse": "collapse", "background": t["panel_bg"], "borderRadius": "6px", "overflow": "hidden"})
+
+    with _cache_lock:
+        _callback_cache["update_stats_callback"] = {"key": cache_key, "value": val_out}
+    return val_out
+
+
+@app.callback(
+    Output("binary-div", "children"),
+    [Input("interval", "n_intervals"), Input("binary-threshold", "value"),
+     Input("theme-store", "data")],
+)
+def update_binary_callback(n, threshold, theme):
+    df = refresh_data()
+    last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
+    cache_key = (len(df), last_row_ts, threshold, theme)
+
+    with _cache_lock:
+        if "update_binary_callback" in _callback_cache and _callback_cache["update_binary_callback"].get("key") == cache_key:
+            return _callback_cache["update_binary_callback"]["value"]
+
+    t = THEMES[theme]
+    if df.empty:
+        val_out = html.Div("Waiting for binary sync...", style={"color": t["subtext"], "padding": "12px", "textAlign": "center"})
+    else:
+        binary = (df["crash"] >= threshold).astype(int).tolist()[-50:]
+        spans = [html.Span(str(b), style={"color": t["up"] if b else t["down"],
+                                           "fontWeight": "800", "fontSize": "18px",
+                                           "marginRight": "4px"})
+                 for b in binary]
+
+        tracked_df_zero = compute_tracked_numbers(df, threshold)
+        tracked_df_one = compute_hit_streaks(df, threshold)
+
+        pre_hit_table = build_frequency_table_layout(
+            tracked_df_zero, df,
+            f"Pre-Hit (Miss) Streak Distribution (Below {threshold}x)",
+            "Live zero streak", t
+        )
+        post_hit_table = build_frequency_table_layout(
+            tracked_df_one, df,
+            f"Post-Hit (Hit) Streak Distribution (At/Above {threshold}x)",
+            "Live hit streak", t
+        )
+
+        val_out = html.Div([
+            html.H5(f"Last {len(binary)} rounds (≥ {threshold}x)", style={"color": t["text"], "fontWeight": "600", "fontSize": "13px", "marginBottom": "6px"}),
+            html.Div(spans, style={"padding": "8px", "background": t["panel_bg"], "borderRadius": "6px", "display": "inline-block", "boxShadow": "0 1px 3px rgba(0,0,0,0.05)"}),
+            pre_hit_table,
+            html.Hr(style={"margin": "16px 0", "borderColor": t["border"], "borderStyle": "dashed"}),
+            post_hit_table,
+        ], style={"textAlign": "center"})
+
+    with _cache_lock:
+        _callback_cache["update_binary_callback"] = {"key": cache_key, "value": val_out}
+    return val_out
+
+
+@app.callback(
+    [Output("advisor-div", "children"),
+     Output("transition-matrix-div", "children")],
+    [Input("interval", "n_intervals"),
+     Input("advisor-threshold", "value"),
+     Input("advisor-strategy", "value"),
+     Input("theme-store", "data")],
+)
+def update_advisor_callback(n, threshold, strategy, theme):
+    df = refresh_data()
+    last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
+    cache_key = (len(df), last_row_ts, threshold, strategy, theme)
+
+    with _cache_lock:
+        if "update_advisor_callback" in _callback_cache and _callback_cache["update_advisor_callback"].get("key") == cache_key:
+            res = _callback_cache["update_advisor_callback"]["value"]
+            return res[0], res[1]
+
+    t = THEMES[theme]
+    if df.empty:
+        val0, val1 = html.Div("Waiting for data sync...", style={"color": t["subtext"]}), ""
+    else:
+        binary_full = (df["crash"] >= threshold).astype(int).tolist()
+        runs = st.extract_alternating_runs(binary_full)
+        streaks = st.extract_streak_lengths(binary_full)
+
+        if len(runs) < 2:
+            val0, val1 = html.Div("Insufficient historical runs to analyze gravity flow (need ≥ 2).",
+                            style={"color": t["subtext"]}), ""
+        else:
+            m_zero_to_one, m_one_to_zero = st.build_separated_transition_matrices(runs)
+            
+            # Determine current streak type and length
+            current_type = binary_full[-1]
+            current_streak = runs[-1][1] if runs else 0
+            
+            # Use appropriate matrix for advice
+            if current_type == 0:
+                advice = st.entry_advisor(current_streak, m_zero_to_one, strategy)
+            else:
+                advice = st.entry_advisor(current_streak, m_one_to_zero, strategy)
+                
+            advice_color = t["up"] if advice.startswith("BET") else t["down"]
+
+            # ---- Gravitational & Thermodynamic Calculations ----
+            recent_window = 30
+            last_bin_win = binary_full[-recent_window:] if len(binary_full) >= recent_window else binary_full
+            recent_hits = sum(last_bin_win)
+            
+            p_empirical = sum(binary_full) / len(binary_full) if binary_full else 0.5
+            expected_hits = len(last_bin_win) * p_empirical
+            deviation = recent_hits - expected_hits
+            
+            max_dev = len(last_bin_win) * (p_empirical if p_empirical < 0.5 else 1.0 - p_empirical)
+            max_dev = max_dev if max_dev > 0 else 1.0
+            tension_index = min(100.0, (abs(deviation) / max_dev) * 100.0)
+            
+            if deviation < -1.5:
+                cycle_phase = "❄️ Cold Cycle Deficit"
+                phase_color = t["down"]
+                tension_desc = "Stretched spring pulling UP (high recovery probability)"
+            elif deviation > 1.5:
+                cycle_phase = "🔥 Hot Cycle Surplus"
+                phase_color = t["up"]
+                tension_desc = "Compressed spring pushing DOWN (regression to mean)"
+            else:
+                cycle_phase = "⚖️ Dynamic Equilibrium"
+                phase_color = t["flat"]
+                tension_desc = "Perfect balance on gravitational baseline"
+
+            # Pearson Correlation between Zero streaks and subsequent One streaks
+            plunges = []
+            spikes = []
+            for i in range(len(runs) - 1):
+                curr_type, curr_len = runs[i]
+                next_type, next_len = runs[i+1]
+                if curr_type == 0 and next_type == 1:
+                    plunges.append(curr_len)
+                    spikes.append(next_len)
+                    
+            corr_display = "Insufficient data (need ≥ 5 transitions)"
+            corr_color = t["subtext"]
+            if len(plunges) >= 5:
+                try:
+                    import numpy as np
+                    r = np.corrcoef(plunges, spikes)[0, 1]
+                    if not np.isnan(r):
+                        corr_display = f"{r:+.3f}"
+                        if abs(r) < 0.15:
+                            corr_display += " (Verified Independent / Memoryless 🔌)"
+                            corr_color = t["up"]
+                        else:
+                            corr_color = f"rgba({t['accent'][1:]}, 0.85)" if t['accent'].startswith('#') else t['accent']
+                except Exception:
+                    pass
+
+            # Layout for the Advisor panel
+            advisor_html = html.Div([
+                # Row 1: Markov & Current Streak Info
+                html.Div([
+                    html.Div([
+                        html.Span("Current streak size: ", style={"fontWeight": "500", "color": t["subtext"]}),
+                        html.Span(f"{current_streak} {'Misses' if current_type == 0 else 'Hits'}", 
+                                  style={"fontWeight": "800", "color": t["accent"], "fontSize": "18px"}),
+                    ], style={"flex": "1", "minWidth": "200px"}),
+                    html.Div([
+                        html.Span("Markov Advisor: ", style={"fontWeight": "600", "fontSize": "13px"}),
+                        html.Span(advice, style={"fontWeight": "800", "color": advice_color, "fontSize": "18px"}),
+                    ], style={"flex": "2", "minWidth": "300px"}),
+                ], style={"display": "flex", "flexWrap": "wrap", "gap": "12px", "justifyContent": "center", "marginBottom": "16px"}),
+                
+                # Row 2: Gravitational Flow & Thermodynamics
+                html.Div([
+                    html.Div([
+                        html.H6("⚖️ Gravitational Flow Analyzer", style={"margin": "0 0 8px 0", "fontWeight": "700", "color": t["text"]}),
+                        html.Div([
+                            html.Span("System Phase: ", style={"color": t["subtext"], "fontSize": "12px"}),
+                            html.Span(cycle_phase, style={"fontWeight": "700", "color": phase_color, "fontSize": "13px"}),
+                        ]),
+                        html.Div([
+                            html.Span("Elastic Tension (U): ", style={"color": t["subtext"], "fontSize": "12px"}),
+                            html.Span(f"{tension_index:.1f}%", style={"fontWeight": "700", "color": t["accent"], "fontSize": "13px"}),
+                        ]),
+                        html.Div(tension_desc, style={"fontSize": "11px", "color": t["subtext"], "fontStyle": "italic", "marginTop": "4px"}),
+                    ], style={"flex": "1", "minWidth": "250px", "padding": "12px", "border": f"1px solid {t['border']}", "borderRadius": "6px", "background": t["panel_bg"]}),
+                    
+                    html.Div([
+                        html.H6("🔬 Plunge-to-Spike Correlation", style={"margin": "0 0 8px 0", "fontWeight": "700", "color": t["text"]}),
+                        html.Div([
+                            html.Span("Empirical Correlation (r): ", style={"color": t["subtext"], "fontSize": "12px"}),
+                            html.Span(corr_display, style={"fontWeight": "700", "color": corr_color, "fontSize": "13px"}),
+                        ]),
+                        html.Div("Measures if deeper cold cycles force corresponding spikes.", style={"fontSize": "11px", "color": t["subtext"], "marginTop": "4px"}),
+                        html.Div("r ≈ 0 proves that transition heights are completely memoryless!", style={"fontSize": "10px", "color": t["flat"], "fontStyle": "italic", "marginTop": "2px"}),
+                    ], style={"flex": "1", "minWidth": "250px", "padding": "12px", "border": f"1px solid {t['border']}", "borderRadius": "6px", "background": t["panel_bg"]}),
+                ], style={"display": "flex", "flexWrap": "wrap", "gap": "16px", "justifyContent": "center"}),
+            ], style={"textAlign": "center"})
+
+            # Generate BOTH transition matrix tables
+            def build_matrix_table(prob_matrix, title, row_label, t):
+                common_currents = sorted(list(prob_matrix.keys()))[:10]
+                if not common_currents:
+                    return html.Div(f"No transitions available for {title}", style={"color": t["subtext"], "textAlign": "center", "fontSize": "12px"})
+                    
+                all_next = set()
+                for cur in common_currents:
+                    all_next.update(prob_matrix[cur].keys())
+                sorted_next = sorted(all_next)[:10]
+                
+                header = html.Tr([html.Th(row_label, style={"padding": "6px 8px", "border": f"1px solid {t['border']}",
+                                                            "backgroundColor": t["bg"], "fontWeight": "bold"})] +
+                                 [html.Th(f"→ {nxt}", style={"padding": "6px 8px", "border": f"1px solid {t['border']}",
+                                                             "backgroundColor": t["bg"], "fontWeight": "bold"})
+                                  for nxt in sorted_next])
+                                  
+                rows_list = []
+                for cur in common_currents:
+                    row_cells = [html.Td(str(cur), style={"padding": "6px 8px", "border": f"1px solid {t['border']}",
+                                                          "fontWeight": "bold", "backgroundColor": t["panel_bg"]})]
+                    for nxt in sorted_next:
+                        prob = prob_matrix[cur].get(nxt, 0.0)
+                        if prob > 0:
+                            display = f"{prob*100:.1f}%"
+                            if prob == max(prob_matrix[cur].values()):
+                                display = html.Span(display, style={"fontWeight": "800", "color": t["accent"]})
+                        else:
+                            display = "0.0%"
+                        row_cells.append(html.Td(display, style={"padding": "6px 8px", "border": f"1px solid {t['border']}",
+                                                                 "textAlign": "right", "backgroundColor": t["panel_bg"]}))
+                    rows_list.append(html.Tr(row_cells))
+                    
+                return html.Div([
+                    html.H5(title, style={"textAlign": "center", "color": t["text"], "fontWeight": "700", "fontSize": "13px", "marginBottom": "6px"}),
+                    html.Table([header] + rows_list,
+                               style={"borderCollapse": "collapse", "margin": "auto",
+                                      "fontSize": "11px", "background": t["panel_bg"],
+                                      "width": "100%", "borderRadius": "4px", "overflow": "hidden"})
+                ], style={"flex": "1", "minWidth": "280px", "margin": "6px"})
+
+            table_zero_to_one = build_matrix_table(m_zero_to_one, "Cold-to-Hot (Zero → One) Streak Transition Matrix", "Cold Length", t)
+            table_one_to_zero = build_matrix_table(m_one_to_zero, "Hot-to-Cold (One → Zero) Streak Transition Matrix", "Hot Length", t)
+
+            matrix_container = html.Div([
+                table_zero_to_one,
+                table_one_to_zero
+            ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "gap": "16px"})
+
+            val0, val1 = advisor_html, matrix_container
+
+    with _cache_lock:
+        _callback_cache["update_advisor_callback"] = {"key": cache_key, "value": (val0, val1)}
+    return val0, val1
+
+
+@app.callback(
+    Output("agm-mode-store", "data"),
+    Input("agm-mode-dropdown", "value"),
+)
+def set_agm_mode(v):
+    return v or "auto"
+
+
+@app.callback(
+    Output("hr-agm", "style"),
+    Input("theme-store", "data"),
+)
+def theme_hr_agm(theme):
+    return {"borderColor": THEMES[theme]["border"]}
+
+
+@app.callback(
+    [Output("agm-signal-box",  "children"),
+     Output("agm-signal-box",  "style"),
+     Output("agm-last15",      "children"),
+     Output("agm-status-div",  "children")],
+    [Input("interval",         "n_intervals"),
+     Input("agm-mode-store",   "data"),
+     Input("theme-store",      "data")],
+)
+def update_agm(n, agm_mode, theme):
+    df  = refresh_data()
+
+    if "_processed_len" not in _state:
+        _state["_processed_len"] = 0
+
+    if "_session_anchor" not in _state:
+        _state["_session_anchor"] = 0
+
+    if not df.empty:
+        boundaries = _detect_session_gaps(df)
+        latest_boundary = boundaries[-1] if boundaries else 0
+        if latest_boundary > _state["_session_anchor"]:
+            # Session boundary shift detected - reset AGM state safely
+            _engine.__init__(
+                base_unit=_engine.base_unit, base_T=_engine.base_T,
+                base_M=_engine.base_M, profit_target=_engine.profit_target,
+                stop_loss=_engine.stop_loss,
+            )
+            # Warm start the engine statistics with historical data prior to latest_boundary
+            if latest_boundary > 0:
+                warm_start_len = min(latest_boundary, 1500)
+                crashes_warm = df["crash"].iloc[latest_boundary - warm_start_len : latest_boundary].astype(float).tolist()
+                _engine.warm_start(crashes_warm)
+
+            _state["_processed_len"] = latest_boundary
+            _state["_session_anchor"] = latest_boundary
+            _state["session_boundaries"].append(latest_boundary)
+
+    new_rows = df.iloc[_state["_processed_len"]:]
+    for _, row in new_rows.iterrows():
+        rno = (_state["_processed_len"] - _state["_session_anchor"]) + 1
+        sig, stake, reason = _engine.observe(float(row["crash"]), rno)
+        if agm_mode == "auto":
+            _engine.log_pred(rno)
+            if sig == "BET" and stake > 0:
+                won = float(row["crash"]) >= 2.0
+                _engine.settle(won, stake, rno)
+        _state["_processed_len"] += 1
+
+    last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
+    cache_key = (_state["_processed_len"], last_row_ts, agm_mode, theme)
+
+    with _cache_lock:
+        if "update_agm" in _callback_cache and _callback_cache["update_agm"].get("key") == cache_key:
+            res = _callback_cache["update_agm"]["value"]
+            return res[0], res[1], res[2], res[3]
+
+    t   = THEMES[theme]
+    signal = _engine.last_signal
+    sig_colors = {
+        "BET":  ("#2ea043", "#ffffff"),
+        "WAIT": ("#d29922", "#000000"),
+        "STOP": ("#f85149", "#ffffff"),
+    }
+    bg, fg = sig_colors.get(signal, ("#888888", "#ffffff"))
+    sig_style = {
+        "display": "inline-block", "padding": "6px 14px",
+        "borderRadius": "6px", "fontWeight": "800",
+        "fontSize": "15px", "marginRight": "12px",
+        "backgroundColor": bg, "color": fg,
+        "boxShadow": f"0 2px 6px {bg}44"
+    }
+    sig_text = f"{signal} | T={_engine.current_T} M={_engine.current_M}"
+
+    if df.empty:
+        last15_div = html.Span("No activity logs", style={"color": t["subtext"]})
+    else:
+        vals = df["crash"].tail(15).tolist()
+        last15_div = html.Span([
+            html.Span(f"{v:.2f}x ",
+                      style={"color": t["up"] if v >= 2.0 else t["down"],
+                             "fontWeight": "800", "fontSize": "13px"})
+            for v in vals
+        ])
+
+    # Status Panel
+    p  = _engine.last_prediction
+    ol = p.get("overload", 0)
+    cl = p.get("cluster", 0)
+    sp = p.get("se_pause", 0)
+    chisq_sig = bool(p.get("chisq_sig", 0))
+    chisq_p   = p.get("chisq_p")
+    cs        = _engine.last_chisq
+
+    regime_color = t["down"] if (ol > 0.25 or cl or chisq_sig) else t["up"]
+    if chisq_sig:
+        regime_label = "🔴 REGIME SHIFT (χ² verified)"
+    elif ol > 0.25 or cl:
+        regime_label = "⚠️ HIGH RISK"
+    elif sp:
+        regime_label = "⚠️ NOISY SYSTEM"
+    else:
+        regime_label = "✅ GEOMETRIC NORMAL"
+
+    # Get composite signal metrics
+    recent_list = list(_engine.recent_crashes)
+    comp = _engine.last_composite
+    if comp is None:
+        comp = _engine.composite_regime_signal(recent_list)
+        _engine.last_composite = comp
+
+    eti_res = comp["eti"]
+    chisq_res = comp["chisq"]
+    quadrant = comp["quadrant"]
+    action = comp["action"]
+    stake_mult = comp["stake_mult"]
+    sig_strength = comp["signal_strength"]
+
+    # Calculate multi-timescale ETI trends
+    eti_multi = _engine.eti_multi_window(recent_list)
+
+    # Badges for timescales
+    def make_badge(phase, val):
+        b_color = t["flat"]
+        if phase == "HOT":
+            b_color = t["up"]
+        elif phase == "COLD":
+            b_color = t["down"]
+        return html.Span(f"{val:+.1f}% ({phase})", style={
+            "padding": "2px 6px", "borderRadius": "4px", "fontWeight": "bold",
+            "fontSize": "11px", "backgroundColor": b_color + "18", "color": b_color,
+            "marginRight": "6px", "border": f"1px solid {b_color}33"
+        })
+
+    short_badge  = make_badge(eti_multi["short"]["phase"], eti_multi["short"]["eti"])
+    medium_badge = make_badge(eti_multi["medium"]["phase"], eti_multi["medium"]["eti"])
+    long_badge   = make_badge(eti_multi["long"]["phase"], eti_multi["long"]["eti"])
+
+    # Signal strength visual progress bar
+    strength_pct = min(100, max(1, int(sig_strength * 100)))
+    strength_color = t["accent"]
+    if action == "DEFEND":
+        strength_color = t["down"]
+    elif "EXPLOIT" in action:
+        strength_color = t["up"]
+
+    bar_html = html.Div([
+        html.Div(style={
+            "width": f"{strength_pct}%",
+            "height": "6px",
+            "borderRadius": "3px",
+            "backgroundColor": strength_color,
+            "transition": "width 0.5s ease-in-out"
+        })
+    ], style={
+        "width": "100%",
+        "height": "6px",
+        "borderRadius": "3px",
+        "backgroundColor": t["border"],
+        "marginTop": "4px",
+        "marginBottom": "4px"
+    })
+
+    # Wilson interval and dual curve check
+    p_hat_str = "Waiting for data..."
+    p_hat_color = t["text"]
+    if chisq_res:
+        p_hat_str = f"{chisq_res['p_hat']:.3f} [{chisq_res['p_hat_ci_low']:.3f}, {chisq_res['p_hat_ci_high']:.3f}]"
+        if chisq_res["p_regime"] == "HOT":
+            p_hat_color = t["up"]
+        elif chisq_res["p_regime"] == "COLD":
+            p_hat_color = t["down"]
+
+    # Post-hit renewal check
+    best_k = 1
+    max_ratio = -1.0
+    for k in range(1, 11):
+        exp_hot = _engine.expected_hot_gap(k)
+        live_hot = _engine.live_hot_gap(k)
+        ratio_hot = live_hot / exp_hot if exp_hot > 0 else 0.0
+        if ratio_hot > max_ratio:
+            max_ratio = ratio_hot
+            best_k = k
+
+    lhg = _engine.live_hot_gap(best_k)
+    ehg = _engine.expected_hot_gap(best_k)
+    ratio = max_ratio if max_ratio >= 0 else None
+
+    ratio_color = t["flat"]
+    if ratio is not None:
+        if ratio > 1.15:
+            ratio_color = t["down"]  # Cold hot-streak gaps (less frequent hits)
+        elif ratio < 0.85:
+            ratio_color = t["up"]    # Rich hot-streak gaps (more frequent hits)
+
+    dual_curve_text = "N/A" if ratio is None else f"H{best_k}: {lhg:.1f}r / {ehg:.1f}r ({ratio:.2f}x)"
+
+    chisq_line = (
+        f"Waiting for ≥ 50 historical streaks..."
+        if cs is None else
+        f"χ² = {cs['chi2']} | dof = {cs['dof']} | p = {cs['p_value']:.4f} "
+        f"({'[SIGNIFICANT]' if cs['significant'] else '[STABLE]'}) "
+        f"({cs.get('n_classes_tested', cs.get('n_classes', 0))} bins)"
+    )
+
+    # 3-Column Bento Grid Layout
+    status_div = html.Div([
+        # Header Row
+        html.Div([
+            html.Div([
+                html.Span("Active Signal: ", style={"fontWeight":"500","color":t["subtext"]}),
+                html.Span(signal, style={"fontWeight":"800","color":bg,"fontSize":"18px", "marginRight": "16px"}),
+                html.Span("System Regime: ", style={"fontWeight":"500","color":t["subtext"]}),
+                html.Span(regime_label, style={"fontWeight":"800","color":regime_color}),
+            ], style={"flex": "1"}),
+            html.Div([
+                html.Span(f"Net Profit/Loss: ", style={"fontWeight":"600","color":t["text"]}),
+                html.Span(f"{_engine.profit:+.2f} units",
+                          style={"fontWeight":"800", "color": t["up"] if _engine.profit >= 0 else t["down"]}),
+                html.Span(f"  |  Rounds Processed: {_state['_processed_len']}", style={"color":t["subtext"], "fontSize": "11px", "marginLeft": "12px"}),
+            ], style={"textAlign": "right"})
+        ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "space-between", "alignItems": "center", "borderBottom": f"1px solid {t['border']}", "paddingBottom": "10px", "marginBottom": "12px"}),
+
+        # Bento Grid
+        html.Div([
+            # Column 1: Composite Signal & Action
+            html.Div([
+                html.H6("🧭 Regime x ETI Composite Quadrant", style={"fontWeight": "700", "fontSize": "12px", "color": t["text"], "marginBottom": "8px"}),
+                html.Div([
+                    html.Span("Quadrant: ", style={"color": t["subtext"]}),
+                    html.Span(quadrant.replace('_', ' '), style={"fontWeight": "700", "color": strength_color}),
+                ], style={"marginBottom": "4px"}),
+                html.Div([
+                    html.Span("Target Action: ", style={"color": t["subtext"]}),
+                    html.Span(action, style={"fontWeight": "700", "color": strength_color}),
+                ], style={"marginBottom": "4px"}),
+                html.Div([
+                    html.Span("Stake Modifier: ", style={"color": t["subtext"]}),
+                    html.Span(f"×{stake_mult:.2f}", style={"fontWeight": "700", "color": t["accent"]}),
+                ], style={"marginBottom": "4px"}),
+                html.Div([
+                    html.Span(f"Signal Strength: {strength_pct}%", style={"color": t["subtext"]}),
+                    bar_html
+                ], style={"marginBottom": "6px"}),
+                html.Div(comp["reason"], style={"fontSize": "11px", "color": t["subtext"], "fontStyle": "italic", "lineHeight": "1.3"}),
+            ], style={"flex": "1", "minWidth": "250px", "padding": "12px", "border": f"1px solid {t['border']}", "borderRadius": "6px", "background": t["bg"]}),
+
+            # Column 2: Elastic Tension Index (ETI)
+            html.Div([
+                html.H6("📈 Elastic Tension Index (ETI)", style={"fontWeight": "700", "fontSize": "12px", "color": t["text"], "marginBottom": "8px"}),
+                html.Div([
+                    html.Div([
+                        html.Span(f"{eti_res.get('eti', 0.0):+.1f}%", style={"fontSize": "22px", "fontWeight": "800", "color": t["down"] if eti_res.get("phase") == "COLD" else t["up"]}),
+                        html.Span(f" ({eti_res.get('phase')})", style={"fontSize": "12px", "fontWeight": "600", "color": t["subtext"]})
+                    ], style={"marginBottom": "6px"}),
+                    html.Div([
+                        html.Span("Actual vs Exp Hits: ", style={"color": t["subtext"]}),
+                        html.Span(f"{eti_res.get('actual_hits')} / {eti_res.get('expected')}", style={"fontWeight": "700", "color": t["text"]}),
+                    ], style={"marginBottom": "8px"}),
+                    html.Div("Multi-Timescale ETI: ", style={"color": t["subtext"], "fontSize": "11px", "fontWeight": "600", "marginBottom": "4px"}),
+                    html.Div([short_badge, medium_badge, long_badge], style={"display": "flex", "flexWrap": "wrap", "gap": "4px", "marginBottom": "6px"}),
+                    html.Div([
+                        html.Span("Tension Trend: ", style={"color": t["subtext"]}),
+                        html.Span(eti_multi["trend"].replace('_', ' '), style={"fontWeight": "700", "color": t["accent"]})
+                    ], style={"fontSize": "11px"})
+                ])
+            ], style={"flex": "1", "minWidth": "250px", "padding": "12px", "border": f"1px solid {t['border']}", "borderRadius": "6px", "background": t["bg"]}),
+
+            # Column 3: Goodness-of-Fit & Dual-Curve Renewal Check
+            html.Div([
+                html.H6("🔬 Dual-Curve Renewal & Goodness-of-Fit", style={"fontWeight": "700", "fontSize": "12px", "color": t["text"], "marginBottom": "8px"}),
+                html.Div([
+                    html.Span("MLE p_hat (95% CI): ", style={"color": t["subtext"]}),
+                    html.Span(p_hat_str, style={"fontWeight": "700", "color": p_hat_color}),
+                ], style={"marginBottom": "4px"}),
+                html.Div([
+                    html.Span("Post-Hit Renewal Check: ", style={"color": t["subtext"]}),
+                    html.Span(dual_curve_text, style={"fontWeight": "700", "color": ratio_color}),
+                ], style={"marginBottom": "4px"}),
+                html.Div([
+                    html.Span("Chi-Square Test: ", style={"color": t["subtext"]}),
+                    html.Span(chisq_line, style={"fontSize": "11px", "color": t["text"]}),
+                ], style={"marginBottom": "6px"}),
+                html.Div([
+                    html.Span(f"Current Streak: {_engine.current_streak} | ", style={"color":t["text"], "fontWeight": "600"}),
+                    html.Span(f"T: {_engine.current_T} | ", style={"color":t["text"], "fontWeight": "600"}),
+                    html.Span(f"M: {_engine.current_M}", style={"color":t["text"], "fontWeight": "600"}),
+                ], style={"fontSize": "11px", "marginBottom": "4px"}),
+                html.Div([
+                    html.Span(f"Overload: {ol:+.3f} | ", style={"color":t["subtext"]}),
+                    html.Span(f"Cluster Lock: {bool(cl)} | ", style={"color":t["subtext"]}),
+                    html.Span(f"Cooldown: {_engine.cooldown_remaining if _engine.in_cooldown else 0}r", style={"color":t["subtext"]}),
+                ], style={"fontSize": "11px"}),
+            ], style={"flex": "1", "minWidth": "250px", "padding": "12px", "border": f"1px solid {t['border']}", "borderRadius": "6px", "background": t["bg"]})
+        ], style={"display": "flex", "flexWrap": "wrap", "gap": "12px", "marginBottom": "12px"}),
+
+        # Footer Row / Action Reason
+        html.Div([
+            html.Span("System Advisor Directive: ", style={"fontWeight":"600","color":t["subtext"], "fontSize": "12px"}),
+            html.Span(_engine.last_reason, style={"fontSize":"13px","fontWeight": "600", "color":t["accent"],"fontStyle":"italic"})
+        ], style={"borderTop": f"1px solid {t['border']}", "paddingTop": "10px", "marginTop": "8px"})
+    ], style={"color":t["text"], "background": t["panel_bg"], "border": f"1px solid {t['border']}", "padding": "16px", "borderRadius": "8px", "boxShadow": "0 2px 8px rgba(0,0,0,0.03)"})
+
+    with _cache_lock:
+        _callback_cache["update_agm"] = {"key": cache_key, "value": (sig_text, sig_style, last15_div, status_div)}
+
+    return sig_text, sig_style, last15_div, status_div
+
+
+@app.callback(
+    Output("backtest-results-div", "children"),
+    Input("backtest-run-btn", "n_clicks"),
+    State("theme-store", "data"),
+    prevent_initial_call=True,
+)
+def run_backtest_callback(n_clicks, theme):
+    t = THEMES[theme]
+    crashes = load_crash_sequence_for_backtest()
+    if len(crashes) < 100:
+        return html.Div(
+            f"Not enough historical data to sweep backtest yet "
+            f"({len(crashes)} rounds in current session — need at least 100).",
+            style={"color": t["subtext"], "textAlign": "center", "fontWeight": "500", "padding": "12px"}
+        )
+
+    results = run_backtest_sweep(crashes)
+    if not results:
+        return html.Div("Backtest failed to run.", style={"color": t["subtext"], "textAlign": "center"})
+
+    save_backtest_results(results)
+    top = results[:15]
+
+    cell = {"padding": "8px 12px", "border": f"1px solid {t['border']}",
+            "color": t["text"], "textAlign": "center"}
+    header = {**cell, "background": t["bg"], "fontWeight": "bold"}
+
+    cols = ["base_T", "base_M", "cooldown_factor", "bets", "win_rate",
+            "net_profit", "max_drawdown", "ruined", "risk_adjusted_score"]
+    header_row = html.Tr([html.Th(c.replace("_", " ").title(), style=header) for c in cols])
+    rows = []
+    for i, r in enumerate(top):
+        row_style = {**cell}
+        if i == 0:
+            row_style["backgroundColor"] = t["accent"]
+            row_style["color"] = "#ffffff"
+            row_style["fontWeight"] = "bold"
+        rows.append(html.Tr([html.Td(r[c], style=row_style) for c in cols]))
+
+    table = html.Div(
+        html.Table([header_row] + rows,
+                   style={"borderCollapse": "collapse", "fontSize": "13px",
+                          "margin": "auto", "background": t["panel_bg"], "borderRadius": "6px"}),
+        style={"overflowX": "auto", "maxWidth": "100%", "borderRadius": "6px"}
+    )
+
+    return html.Div([
+        html.Div(
+            f"Successfully swept {len(results)} parameters across {len(crashes)} rounds. "
+            f"Top row highlighted represents the optimal risk-adjusted parameter combination. "
+            f"Full results export saved to backtest_results.csv.",
+            style={"color": t["subtext"], "fontSize": "13px", "marginBottom": "12px",
+                   "textAlign": "center", "fontWeight": "500"}
+        ),
+        table,
+    ])
+
+
+@app.callback(Output("csv-save-sentinel", "children"), Input("interval", "n_intervals"))
+def save_csv(n):
+    df = refresh_data()
+    if df.empty:
+        return ""
+
+    if "_csv_processed_len" not in _state:
+        _state["_csv_processed_len"] = 0
+
+    if len(df) > _state["_csv_processed_len"]:
+        new_df_slice = df.iloc[_state["_csv_processed_len"]:]
+        new_records = []
+        for _, row in new_df_slice.iterrows():
+            new_records.append({
+                "timestamp": row["timestamp"],
+                "crash": row["crash"],
+                "total_bets": row["total_bets"],
+                "players": row["players"],
+                "session_id": row["session_id"]
+            })
+        try:
+            append_per_round_csv(new_records, df)
+            all_streaks = {}
+            for t in THRESHOLDS:
+                binary, zero_s, one_s = compute_streaks_for_threshold(df, t)
+                cz, co = get_current_streak_fast(df, t)
+                all_streaks[t] = {
+                    "stats_zero": compute_stats(zero_s),
+                    "stats_one": compute_stats(one_s),
+                    "current_zero": cz,
+                    "current_one": co,
+                }
+            append_aggregate_csv(df, all_streaks)
+        except Exception as e:
+            print(f"⚠️ CSV save error: {e}")
+        _state["_csv_processed_len"] = len(df)
+    return ""
+
+
+@app.callback(
+    Output("download-script", "data"),
+    Input("download-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def download_script_callback(n_clicks):
+    try:
+        with open(__file__, "r", encoding="utf-8") as f:
+            content = f.read()
+    except Exception:
+        with open("/chartlivepro3.py", "r", encoding="utf-8") as f:
+            content = f.read()
+    return dict(content=content, filename="chartlivepro3.py")
+
+
+@app.callback(
+    [Output("nro-metric-predicted-disparity", "children"),
+     Output("nro-metric-predicted-disparity", "style"),
+     Output("nro-metric-adjustments", "children"),
+     Output("nro-metric-adjustments", "style"),
+     Output("nro-metric-mae", "children"),
+     Output("nro-metric-mae", "style"),
+     Output("nro-metric-bounds", "children"),
+     Output("nro-metric-bounds", "style"),
+     Output("nro-transitions-graph", "figure"),
+     Output("nro-mae-graph", "figure"),
+     Output("hr-nro", "style")],
+    [Input("interval", "n_intervals"),
+     Input("theme-store", "data")]
+)
+def update_nro_dashboard(n, theme):
+    t = THEMES[theme]
+    hr_style = {"borderColor": t["border"], "margin": "24px 0"}
+    
+    # Defaults
+    card_style = theme_card_style(t)
+    
+    no_nro_res = (
+        [html.H5("Regime Disparity", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}), html.Div("N/A", style={"fontSize": "24px", "fontWeight": "800"})],
+        card_style,
+        [html.H5("Target Adjustments", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}), html.Div("N/A", style={"fontSize": "24px", "fontWeight": "800"})],
+        card_style,
+        [html.H5("Network MAE", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}), html.Div("N/A", style={"fontSize": "24px", "fontWeight": "800"})],
+        card_style,
+        [html.H5("Movement Bounds", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}), html.Div("N/A", style={"fontSize": "24px", "fontWeight": "800"})],
+        card_style,
+        go.Figure(),
+        go.Figure(),
+        hr_style
+    )
+
+    if not hasattr(_engine, "neural_optimizer") or _engine.neural_optimizer is None:
+        return no_nro_res
+
+    nro = _engine.neural_optimizer
+    
+    # 1. Predicted Disparity
+    try:
+        t_adj, m_adj, predicted_disparity = nro.get_optimal_adjustment(_engine)
+    except Exception:
+        t_adj, m_adj, predicted_disparity = 0, 0, 0.0
+
+    disp_color = t["flat"]
+    if predicted_disparity > 0.4:
+        disp_color = t["down"] # Cold risk
+    elif predicted_disparity < -0.4:
+        disp_color = t["up"] # Hot advantage
+
+    disp_children = [
+        html.H5("Regime Disparity Prediction", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
+        html.Div(f"{predicted_disparity:+.3f}", style={"fontSize": "24px", "fontWeight": "800", "color": disp_color}),
+        html.Span("Predicted gap discrepancy", style={"fontSize": "10px", "opacity": "0.7"})
+    ]
+
+    # 2. Recommended Adjustments
+    is_active = getattr(_engine, "nro_dynamic_t_m", True)
+    active_status_str = " (Active)" if is_active else " (Inactive)"
+    t_adj_str = f"T: {t_adj:+.0f}" if t_adj != 0 else "T: Flat"
+    m_adj_str = f"M: {m_adj:+.0f}" if m_adj != 0 else "M: Flat"
+    adj_color = t["accent"] if (is_active and (t_adj != 0 or m_adj != 0)) else t["flat"]
+    adj_children = [
+        html.H5("Dynamic Adjustments" + active_status_str, style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
+        html.Div(f"{t_adj_str} | {m_adj_str}", style={"fontSize": "20px", "fontWeight": "800", "color": adj_color}),
+        html.Span("Real-time strategy shifts" if is_active else "NRO de-activated (Fixed T/M)", style={"fontSize": "10px", "opacity": "0.7"})
+    ]
+
+    # 3. Network MAE
+    mae_val = 0.0
+    if nro.mae_history:
+        mae_val = sum(nro.mae_history) / len(nro.mae_history)
+    mae_children = [
+        html.H5("Network MAE Loss", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
+        html.Div(f"{mae_val:.4f}", style={"fontSize": "24px", "fontWeight": "800", "color": t["up"] if mae_val < 0.5 else t["text"]}),
+        html.Span(f"Over {len(nro.mae_history)} historical rounds", style={"fontSize": "10px", "opacity": "0.7"})
+    ]
+
+    # 4. Movement Bounds
+    bounds_children = [
+        html.H5("NRO Movement Bounds", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
+        html.Div(f"T: [{nro.t_min}, {nro.t_max}]", style={"fontSize": "16px", "fontWeight": "800", "color": t["text"]}),
+        html.Div(f"M: [{nro.m_min}, {nro.m_max}]", style={"fontSize": "14px", "fontWeight": "600", "color": t["subtext"]}),
+    ]
+
+    # 5. Transitions Graph
+    fig_transitions = go.Figure()
+    history = list(nro.disparity_history)
+    if history:
+        rounds = [h["round_no"] for h in history]
+        predicted = [h["predicted"] for h in history]
+        actual = [h["actual"] for h in history]
+        
+        fig_transitions.add_trace(go.Scatter(
+            x=rounds, y=actual, mode="markers", name="Actual Disparity",
+            marker=dict(color=t["flat"], size=6, opacity=0.6)
+        ))
+        fig_transitions.add_trace(go.Scatter(
+            x=rounds, y=predicted, mode="lines+markers", name="Predicted Regime",
+            line=dict(color=t["accent"], width=2),
+            marker=dict(size=4)
+        ))
+    else:
+        fig_transitions.add_annotation(text="Neural network warming up...", showarrow=False, font=dict(color=t["subtext"]))
+        
+    fig_transitions.update_layout(
+        title=dict(text="🔄 Regime Transitions (Predicted vs Actual Disparity)", font=dict(size=13, color=t["text"])),
+        xaxis=dict(title=dict(text="Round Number", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
+        yaxis=dict(title=dict(text="Regime Disparity", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=40, r=20, t=40, b=30), height=300,
+        legend=dict(font=dict(color=t["text"], size=10), bgcolor="rgba(0,0,0,0)"),
+        template=t["template"]
+    )
+
+    # 6. MAE Convergence Graph
+    fig_mae = go.Figure()
+    if history:
+        rounds = [h["round_no"] for h in history]
+        abs_errors = [abs(h["predicted"] - h["actual"]) for h in history]
+        rolling_mae = []
+        for idx in range(len(abs_errors)):
+            window = abs_errors[max(0, idx-29):idx+1]
+            rolling_mae.append(sum(window)/len(window))
+            
+        fig_mae.add_trace(go.Scatter(
+            x=rounds, y=abs_errors, mode="markers", name="Absolute Error",
+            marker=dict(color=t["down"], size=4, opacity=0.3)
+        ))
+        fig_mae.add_trace(go.Scatter(
+            x=rounds, y=rolling_mae, mode="lines", name="30-Round MAE Trend",
+            line=dict(color=t["up"], width=2)
+        ))
+    else:
+        fig_mae.add_annotation(text="Awaiting training patterns...", showarrow=False, font=dict(color=t["subtext"]))
+        
+    fig_mae.update_layout(
+        title=dict(text="📉 Neural Mean Absolute Error (MAE) Convergence", font=dict(size=13, color=t["text"])),
+        xaxis=dict(title=dict(text="Round Number", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
+        yaxis=dict(title=dict(text="Absolute Error", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=40, r=20, t=40, b=30), height=300,
+        legend=dict(font=dict(color=t["text"], size=10), bgcolor="rgba(0,0,0,0)"),
+        template=t["template"]
+    )
+
+    return (
+        disp_children, card_style,
+        adj_children, card_style,
+        mae_children, card_style,
+        bounds_children, card_style,
+        fig_transitions,
+        fig_mae,
+        hr_style
+    )
+
+
+# =============================================================================
+# Multiplier Distribution Bins & Statistical Gaps Analysis Logic
+# =============================================================================
+def get_multiplier_bins(preset, custom_str):
+    if preset == "standard":
+        return [
+            (1.0, 1.2, "1.00 - 1.19x"),
+            (1.2, 1.5, "1.20 - 1.49x"),
+            (1.5, 2.0, "1.50 - 1.99x"),
+            (2.0, 3.0, "2.00 - 2.99x"),
+            (3.0, 5.0, "3.00 - 4.99x"),
+            (5.0, 10.0, "5.00 - 9.99x"),
+            (10.0, 20.0, "10.00 - 19.99x"),
+            (20.0, 50.0, "20.00 - 49.99x"),
+            (50.0, 100.0, "50.00 - 99.99x"),
+            (100.0, float("inf"), "100.00x+"),
+        ]
+    elif preset == "decile":
+        return [
+            (1.0, 2.0, "1.0 - 1.9x"),
+            (2.0, 3.0, "2.0 - 2.9x"),
+            (3.0, 4.0, "3.0 - 3.9x"),
+            (4.0, 5.0, "4.0 - 4.9x"),
+            (5.0, 6.0, "5.0 - 5.9x"),
+            (6.0, 7.0, "6.0 - 6.9x"),
+            (7.0, 8.0, "7.0 - 7.9x"),
+            (8.0, 9.0, "8.0 - 8.9x"),
+            (9.0, 10.0, "9.0 - 9.9x"),
+            (10.0, float("inf"), "10.0x+"),
+        ]
+    elif preset == "fibonacci":
+        return [
+            (1.0, 2.0, "1.0 - 1.9x"),
+            (2.0, 3.0, "2.0 - 2.9x"),
+            (3.0, 5.0, "3.0 - 4.9x"),
+            (5.0, 8.0, "5.0 - 7.9x"),
+            (8.0, 13.0, "8.0 - 12.9x"),
+            (13.0, 21.0, "13.0 - 20.9x"),
+            (21.0, 34.0, "21.0 - 33.9x"),
+            (34.0, 55.0, "34.0 - 54.9x"),
+            (55.0, 89.0, "55.0 - 88.9x"),
+            (89.0, float("inf"), "89.0x+"),
+        ]
+    elif preset == "custom":
+        try:
+            vals = sorted([float(x.strip()) for x in custom_str.split(",") if x.strip()])
+            if not vals:
+                raise ValueError()
+            if vals[0] > 1.0:
+                vals.insert(0, 1.0)
+            bins = []
+            for i in range(len(vals) - 1):
+                bins.append((vals[i], vals[i+1], f"{vals[i]:.2f} - {vals[i+1]:.2f}x"))
+            bins.append((vals[-1], float("inf"), f"{vals[-1]:.2f}x+"))
+            return bins
+        except Exception:
+            return [
+                (1.0, 2.0, "1.00 - 1.99x"),
+                (2.0, 5.0, "2.00 - 4.99x"),
+                (5.0, 10.0, "5.00 - 9.99x"),
+                (10.0, float("inf"), "10.00x+"),
+            ]
+    return []
+
+
+def compute_dist_class_gap_stats(df_scoped, bins):
+    if df_scoped.empty:
+        return {}
+    df_ts = df_scoped.sort_values("timestamp")
+    crashes = df_ts["crash"].values
+    
+    result = {}
+    for idx, (L, R, label) in enumerate(bins):
+        mask = (crashes >= L) & (crashes < R)
+        match_indices = np.where(mask)[0]
+        
+        freq = len(match_indices)
+        pct = (freq / len(df_ts) * 100.0) if len(df_ts) > 0 else 0.0
+        
+        if freq >= 2:
+            gaps = np.diff(match_indices)
+            gaps = gaps[gaps > 0]
+        else:
+            gaps = np.array([])
+            
+        if len(gaps) > 0:
+            avg_gap = float(np.mean(gaps))
+            max_gap = int(np.max(gaps))
+            min_gap = int(np.min(gaps))
+            median_gap = float(np.median(gaps))
+            mode_val = Counter(gaps.tolist()).most_common(1)[0][0]
+        else:
+            avg_gap = None
+            max_gap = None
+            min_gap = None
+            median_gap = None
+            mode_val = None
+            
+        p_L = 1.0 if L < 1.01 else (0.97 / L)
+        p_R = 0.0 if np.isinf(R) or R is None else (0.97 / R)
+        p_theory = max(0.0001, p_L - p_R)
+        expected_gap_theory = 1.0 / p_theory
+        
+        if freq > 0:
+            last_match_idx = match_indices[-1]
+            live_gap = len(df_ts) - 1 - last_match_idx
+        else:
+            live_gap = len(df_ts)
+            
+        ratio = live_gap / expected_gap_theory if expected_gap_theory > 0 else 0.0
+        
+        result[idx] = {
+            "label": label,
+            "freq": freq,
+            "pct": pct,
+            "avg": avg_gap,
+            "max": max_gap,
+            "min": min_gap,
+            "median": median_gap,
+            "mode": mode_val,
+            "theory_egap": expected_gap_theory,
+            "live_gap": live_gap,
+            "ratio": ratio
+        }
+    return result
+
+
+@app.callback(
+    Output("dist-custom-bins-container", "style"),
+    Input("dist-bin-preset", "value")
+)
+def toggle_custom_bins_input(preset):
+    if preset == "custom":
+        return {"marginRight": "16px", "marginBottom": "12px", "display": "block"}
+    else:
+        return {"marginRight": "16px", "marginBottom": "12px", "display": "none"}
+
+
+@app.callback(
+    [Output("dist-bar-chart", "figure"),
+     Output("dist-gap-table-container", "children"),
+     Output("dist-summary-cards", "children")],
+    [Input("interval", "n_intervals"),
+     Input("dist-bin-preset", "value"),
+     Input("dist-custom-bins", "value"),
+     Input("dist-scope", "value"),
+     Input("dist-scale-type", "value"),
+     Input("theme-store", "data")]
+)
+def update_multiplier_distribution(n, preset, custom_bins_str, scope, scale_type, theme):
+    t = THEMES[theme]
+    df = refresh_data()
+    
+    if df.empty:
+        fig = go.Figure()
+        fig.add_annotation(text="Awaiting session data...", showarrow=False, font=dict(color=t["subtext"]))
+        fig.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            template=t["template"], font=dict(color=t["text"])
+        )
+        table_div = html.Div("Awaiting session data...", style={"color": t["subtext"], "textAlign": "center", "padding": "20px"})
+        cards_div = html.Div()
+        return fig, table_div, cards_div
+        
+    try:
+        if scope != "all" and scope is not None:
+            scope_val = int(scope)
+            df_scoped = df.tail(scope_val).copy()
+        else:
+            df_scoped = df.copy()
+    except Exception:
+        df_scoped = df.copy()
+        
+    bins = get_multiplier_bins(preset, custom_bins_str)
+    stats_data = compute_dist_class_gap_stats(df_scoped, bins)
+    
+    total_rounds = len(df_scoped)
+    max_multiplier = df_scoped["crash"].max() if not df_scoped.empty else 0.0
+    median_multiplier = df_scoped["crash"].median() if not df_scoped.empty else 0.0
+    
+    under_1_2 = (df_scoped["crash"] < 1.2).mean() * 100.0 if total_rounds > 0 else 0.0
+    above_2 = (df_scoped["crash"] >= 2.0).mean() * 100.0 if total_rounds > 0 else 0.0
+    above_10 = (df_scoped["crash"] >= 10.0).mean() * 100.0 if total_rounds > 0 else 0.0
+    
+    def make_card(title, value, subtitle, border_color=None):
+        card_style = {
+            "background": t["panel_bg"],
+            "border": f"1px solid {border_color if border_color else t['border']}",
+            "borderRadius": "8px",
+            "padding": "12px 16px",
+            "minWidth": "160px",
+            "flex": "1",
+            "textAlign": "center",
+            "boxShadow": "0 2px 4px rgba(0,0,0,0.05)"
+        }
+        return html.Div([
+            html.Div(title, style={"fontSize": "10px", "color": t["subtext"], "textTransform": "uppercase", "fontWeight": "bold", "letterSpacing": "0.5px"}),
+            html.Div(value, style={"fontSize": "20px", "fontWeight": "800", "color": t["text"], "margin": "4px 0"}),
+            html.Div(subtitle, style={"fontSize": "11px", "color": t["flat"]})
+        ], style=card_style)
+        
+    cards = [
+        make_card("Total Analyzed", f"{total_rounds}", "Rounds in scope"),
+        make_card("Median Crash", f"{median_multiplier:.2f}x", "50% percentile point"),
+        make_card("Peak Payout", f"{max_multiplier:.2f}x", "Max crash value"),
+        make_card("Instant Loss (<1.2x)", f"{under_1_2:.1f}%", "Lobby drain rate", border_color="#ef4444" if under_1_2 > 33 else None),
+        make_card("Double+ (≥2.0x)", f"{above_2:.1f}%", "Win-rate potential", border_color="#10b981" if above_2 > 45 else None),
+        make_card("Big Wins (≥10.0x)", f"{above_10:.1f}%", "Streak target rate", border_color="#f59e0b" if above_10 > 8 else None)
+    ]
+    cards_div = html.Div(cards, style={"display": "flex", "flexWrap": "wrap", "gap": "10px", "width": "100%", "justifyContent": "center"})
+    
+    bin_labels = [v["label"] for v in stats_data.values()]
+    bin_counts = [v["freq"] for v in stats_data.values()]
+    bin_pcts = [v["pct"] for v in stats_data.values()]
+    
+    colors = []
+    for (L, R, _) in bins:
+        if L < 1.5:
+            colors.append(t["down"])
+        elif L < 10.0:
+            colors.append(t["accent"])
+        else:
+            colors.append(t["up"])
+            
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=bin_labels,
+        y=bin_counts,
+        text=[f"{pct:.1f}%" for pct in bin_pcts],
+        textposition="auto",
+        marker_color=colors,
+        marker_line_color=t["border"],
+        marker_line_width=1,
+        hovertemplate="Class: %{x}<br>Count: %{y}<br>Percentage: %{text}<extra></extra>"
+    ))
+    
+    fig.update_layout(
+        template=t["template"],
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=40, r=20, t=10, b=40),
+        height=320,
+        font=dict(color=t["text"], size=11),
+        xaxis=dict(
+            gridcolor=t["grid"], 
+            tickfont=dict(color=t["subtext"]),
+            title=dict(text="Multiplier Classes", font=dict(color=t["text"], size=12))
+        ),
+        yaxis=dict(
+            gridcolor=t["grid"], 
+            tickfont=dict(color=t["subtext"]),
+            type="log" if scale_type == "log" else "linear",
+            title=dict(text="Frequency (Log)" if scale_type == "log" else "Frequency (Count)", font=dict(color=t["text"], size=12))
+        ),
+    )
+    
+    c_base = {"padding": "6px 10px", "border": f"1px solid {t['border']}",
+               "color": t["text"], "textAlign": "center", "minWidth": "42px",
+               "whiteSpace": "nowrap"}
+    hdr   = {**c_base, "background": t["bg"] if t.get("bg") else "#f0f0f0", "fontWeight": "bold"}
+    lbl   = {**hdr, "textAlign": "left", "position": "sticky", "left": "0", "minWidth": "165px", "zIndex": "1"}
+    val   = c_base
+    val_h = {**c_base, "fontWeight": "bold", "color": t["accent"]}
+    na_cell = {**c_base, "color": t["subtext"]}
+    
+    col_headers = [html.Th(v["label"], style=hdr) for v in stats_data.values()]
+    
+    freq_row = html.Tr(
+        [html.Td("Frequency (Count)", style={**lbl, "background": t["panel_bg"]})] +
+        [html.Td(f"{v['freq']} ({v['pct']:.1f}%)", style=val_h) for v in stats_data.values()]
+    )
+    
+    def format_val(v, decimals=1):
+        if v is None or np.isnan(v):
+            return html.Td("—", style=na_cell)
+        return html.Td(f"{v:.{decimals}f}" if isinstance(v, float) else str(v), style=val)
+        
+    avg_row = html.Tr(
+        [html.Td("Avg rounds between", style={**lbl, "background": t["panel_bg"]})] +
+        [format_val(v["avg"], 1) for v in stats_data.values()]
+    )
+    max_row = html.Tr(
+        [html.Td("Max rounds between", style={**lbl, "background": t["panel_bg"]})] +
+        [format_val(v["max"], 0) for v in stats_data.values()]
+    )
+    min_row = html.Tr(
+        [html.Td("Min rounds between", style={**lbl, "background": t["panel_bg"]})] +
+        [format_val(v["min"], 0) for v in stats_data.values()]
+    )
+    mode_row = html.Tr(
+        [html.Td("Mode rounds between", style={**lbl, "background": t["panel_bg"]})] +
+        [format_val(v["mode"], 0) for v in stats_data.values()]
+    )
+    median_row = html.Tr(
+        [html.Td("Median rounds between", style={**lbl, "background": t["panel_bg"]})] +
+        [format_val(v["median"], 1) for v in stats_data.values()]
+    )
+    
+    def format_theory_val(egap):
+        if egap == float("inf") or np.isinf(egap) or np.isnan(egap):
+            return html.Td("—", style=na_cell)
+        if egap > 100000:
+            return html.Td(f"{egap:.1e}", style={**val, "fontStyle": "italic", "color": t["flat"]})
+        return html.Td(f"{egap:.1f}", style={**val, "fontStyle": "italic", "color": t["flat"]})
+        
+    exp_row = html.Tr(
+        [html.Td("Theoretical E[gap]", style={**lbl, "background": t["panel_bg"], "fontStyle": "italic"})] +
+        [format_theory_val(v["theory_egap"]) for v in stats_data.values()]
+    )
+    
+    live_streak_row = html.Tr(
+        [html.Td("Live gap (current streak)", style={**lbl, "background": t["panel_bg"]})] +
+        [html.Td(str(v["live_gap"]), style={**val, "fontWeight": "bold", "color": t["accent"]}) for v in stats_data.values()]
+    )
+    
+    ratio_cells = []
+    for v in stats_data.values():
+        ratio = v["ratio"]
+        egap = v["theory_egap"]
+        if egap == float("inf") or np.isinf(egap) or np.isnan(egap):
+            ratio_cells.append(html.Td("—", style=na_cell))
+        else:
+            style_cell = {**val}
+            display_text = f"{ratio:.2f}x"
+            if ratio >= 3.0:
+                style_cell = {**val, "fontWeight": "bold", "color": "#ef4444", "background": "rgba(239, 68, 68, 0.15)", "borderRadius": "4px"}
+                display_text = f"⚠️ {ratio:.2f}x"
+            elif ratio >= 1.5:
+                style_cell = {**val, "fontWeight": "bold", "color": "#f59e0b", "background": "rgba(245, 158, 11, 0.10)"}
+                display_text = f"🟡 {ratio:.2f}x"
+            elif ratio <= 0.5:
+                style_cell = {**val, "color": "#10b981", "background": "rgba(16, 185, 129, 0.05)"}
+            ratio_cells.append(html.Td(display_text, style=style_cell))
+            
+    ratio_row = html.Tr(
+        [html.Td("Live/Expected Ratio", style={**lbl, "background": t["panel_bg"], "fontWeight": "600"})] +
+        ratio_cells
+    )
+    
+    table_element = html.Div(
+        html.Table(
+            [html.Tr([html.Th("Class (multiplier bin)", style=lbl)] + col_headers),
+             freq_row, avg_row, max_row, min_row, mode_row, median_row, exp_row, live_streak_row, ratio_row],
+            style={"borderCollapse": "collapse", "fontSize": "11px", "margin": "0", "background": t["panel_bg"], "tableLayout": "auto", "width": "100%"},
+        ),
+        style={"overflowX": "auto", "maxWidth": "100%", "marginTop": "8px", "borderRadius": "6px"}
+    )
+    
+    return fig, table_element, cards_div
+
+
+# =============================================================================
+# Run application
+# =============================================================================
+if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        print("🔥 Running AGM smoke test (2000 synthetic rounds)...")
+        result = run_smoke_test(2000)
+        import json as _json
+        print(_json.dumps(result, indent=2))
+        print(f"   Bets log   : {os.path.abspath(BETS_LOG_PATH)}")
+        print(f"   Preds log  : {os.path.abspath(PRED_LOG_PATH)}")
+        sys.exit(0)
+
+    if "--backtest" in sys.argv:
+        print("🔬 Running offline backtest sweep against current JSONL history...")
+        crashes = load_crash_sequence_for_backtest()
+        print(f"   Loaded {len(crashes)} rounds from current session ({os.path.abspath(JSONL_PATH)})")
+        if len(crashes) < 100:
+            print("   ⚠️ Need at least 100 rounds for a meaningful sweep. Aborting.")
+            sys.exit(1)
+        results = run_backtest_sweep(crashes)
+        save_backtest_results(results)
+        print(f"   Swept {len(results)} (T, M, cooldown_factor) combinations")
+        print(f"   Results written to: {os.path.abspath('backtest_results.csv')}")
+        print("\n   Top 10 by risk-adjusted score (net_profit / max_drawdown):")
+        print(f"   {'T':>3} {'M':>3} {'cf':>5} {'bets':>5} {'win%':>6} {'profit':>8} {'drawdn':>8} {'ruined':>7} {'score':>7}")
+        for r in results[:10]:
+            print(f"   {r['base_T']:>3} {r['base_M']:>3} {r['cooldown_factor']:>5} "
+                  f"{r['bets']:>5} {r['win_rate']*100:>5.1f}% {r['net_profit']:>8.2f} "
+                  f"{r['max_drawdown']:>8.2f} {str(r['ruined']):>7} {r['risk_adjusted_score']:>7.2f}")
+        sys.exit(0)
+
+    mode_label = "MANUAL" if MANUAL_MODE else "AUTO"
+    print("📈 Streak Dashboard Pro + AGM Engine")
+    print(f"   Mode           : {mode_label}")
+    print(f"   Reading from   : {os.path.abspath(JSONL_PATH)}")
+    if MANUAL_MODE:
+        print(f"   Manual data    : {os.path.abspath(MANUAL_DATA_PATH)}")
+    print(f"   Refresh rate   : {REFRESH_INTERVAL_MS} ms")
+    print(f"   Bets log       : {os.path.abspath(BETS_LOG_PATH)}")
+    print(f"   Preds log      : {os.path.abspath(PRED_LOG_PATH)}")
+    print(f"   Per-round CSV  : {PER_ROUND_CSV_PATH}")
+    print(f"   Aggregate CSV  : {AGG_CSV_PATH}")
+    _port = int(os.environ.get("F35_CHART_LIVE_PORT", "8050"))
+    _host = os.environ.get("F35_DASH_HOST", "127.0.0.1")
+    print(f"   Browser        : http://{_host}:{_port}")
+    app.run(debug=False, host=_host, port=_port, threaded=True, use_reloader=False)
