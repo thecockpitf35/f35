@@ -35,6 +35,7 @@ from security_manager import (
     deactivate_user,
     install_auth,
     list_users,
+    loopback_host,
     provision_user,
     user_count,
 )

@@ -236,13 +236,13 @@ def main() -> int:
             proc, log = _spawn("Live operations", "live_telemetry_dash.py", log_dir, env)
             processes.append(proc); streams.append(log)
             save_manifest()
-            _wait_for_port(host, chart_live_port, proc, "Live operations")
+            _wait_for_port(host, chart_live_port, proc, "Live operations", timeout=60.0)
             urls.append(f"http://{host}:{chart_live_port}")
 
             proc, log = _spawn("AGM analytics", "chartpro995.py", log_dir, env)
             processes.append(proc); streams.append(log)
             save_manifest()
-            _wait_for_port(host, chart_pro_port, proc, "AGM analytics")
+            _wait_for_port(host, chart_pro_port, proc, "AGM analytics", timeout=90.0)
             urls.append(f"http://{host}:{chart_pro_port}")
 
         if args.with_scraper:
