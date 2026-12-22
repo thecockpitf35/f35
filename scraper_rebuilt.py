@@ -96,6 +96,16 @@ except Exception:
     get_chat_rain_claimer = None  # type: ignore
     ChatRainClaimer = None  # type: ignore
 import db_manager
+from round_integrity import (
+    DurableRoundJournal,
+    compute_round_event_id,
+    extract_ws_event,
+    find_payout_gap,
+    is_duplicate_crash_event,
+    normalize_utc_dt,
+    tail_read_jsonl,
+    to_utc_iso as _ri_to_utc_iso,
+)
 
 # Initialize SQLite database and auto-sync historical rounds from JSONL if needed
 db_manager.init_db()
@@ -166,6 +176,8 @@ DATA_DIR = str(data_dir(CFG))
 os.makedirs(DATA_DIR, exist_ok=True)
 JSONL_PATH = str(rounds_path(CFG))
 os.makedirs(os.path.dirname(os.path.abspath(JSONL_PATH)), exist_ok=True)
+RECONCILE_AUDIT_PATH = os.path.join(DATA_DIR, "reconciliation_audit.jsonl")
+_JOURNAL = DurableRoundJournal(JSONL_PATH, RECONCILE_AUDIT_PATH)
 
 def _get_last_recorded_round() -> Optional[dict]:
     if not os.path.exists(JSONL_PATH):
@@ -275,6 +287,57 @@ JS_GET_BETS_COUNTS = r"""() => {
     return el ? el.innerText.trim() : '';
 }"""
 
+# Deduplicated payout-bubble reader: avoids double-counting nested <div class="payout"><app-bubble-multiplier> elements.
+JS_GET_PAYOUTS_DEDUP = r"""() => {
+    const container = document.querySelector(
+        '.payouts-block, app-payouts-block, .payouts-wrapper, .payouts-slider, ' +
+        '.payout-list, .result-history, .payouts, div.payouts, app-stats-widget, .stats-widget'
+    ) || document.querySelector('.bubble-multiplier-wrapper, [class*="payout"]') || document.body;
+    if (!container) return { status: 'no_container', values: [], sig: '' };
+
+    const selectorGroups = [
+        '.payouts-block .payout, app-payouts-block .payout, .payouts-wrapper .payout, .payouts div.payout',
+        'app-bubble-multiplier, .bubble-multiplier',
+        '[class*="payout-item"], [class*="bubble-multiplier"] div, .bubble-multiplier-wrapper div',
+    ];
+    let elList = [];
+    for (const sel of selectorGroups) {
+        const found = Array.from(container.querySelectorAll(sel));
+        if (found.length > 0) {
+            elList = found;
+            break;
+        }
+    }
+    if (elList.length === 0) return { status: 'empty_container', values: [], sig: '' };
+
+    // Drop any descendant whose ancestor is already in elList to prevent double-counting.
+    const elSet = new Set(elList);
+    const topEls = elList.filter((el) => {
+        let p = el.parentElement;
+        while (p && p !== container) {
+            if (elSet.has(p)) return false;
+            p = p.parentElement;
+        }
+        return true;
+    });
+
+    const values = [];
+    for (const el of topEls) {
+        const txt = String(el.innerText || el.textContent || '').replace(/x/gi, '').trim();
+        const m = txt.match(/^\d+(?:\.\d+)?$/);
+        if (!m) continue;
+        const val = parseFloat(m[0]);
+        if (!isNaN(val) && val >= 1.0 && val <= 1000000) {
+            values.push(val);
+        }
+    }
+    return {
+        status: 'success',
+        values: values,
+        sig: values.slice(0, 5).map((v) => v.toFixed(2)).join('|'),
+    };
+}"""
+
 # ---------------------------------------------------------------------------
 # JavaScript MutationObserver Script to Listen for Crash Events inside DOM
 # ---------------------------------------------------------------------------
@@ -301,30 +364,53 @@ JS_INJECT_MUTATION_OBSERVER = r"""() => {
         
         window._crashObserverTarget = target;
         window._lastDetectedPayoutStr = "";
+        window._lastDetectedPayoutEl = null;
+        window._lastDetectedPayoutSig = "";
         
-        const notifyCallback = (valStr) => {
+        const notifyCallback = (valStr, sig) => {
             if (!valStr) return;
             const cb = window.onDomCrashValueDetected || 
                        (window.top && window.top.onDomCrashValueDetected) || 
                        (window.parent && window.parent.onDomCrashValueDetected);
             if (typeof cb === 'function') {
-                try { cb(valStr); } catch (e) {}
+                try { cb(valStr, sig || ''); } catch (e) {}
             }
         };
 
         const observer = new MutationObserver((mutations) => {
             try {
-                const firstPayout = document.querySelector(
+                const nodes = Array.from(document.querySelectorAll(
                     '.payouts-block .payout, app-payouts-block .payout, .payouts-wrapper .payout, ' +
-                    '.bubble-multiplier, app-bubble-multiplier, [class*="payout-item"], [class*="bubble-multiplier"] div, ' +
-                    '.bubble-multiplier-wrapper div, .payouts div.payout, [class*="payout"] .bubble-multiplier'
-                );
-                if (firstPayout) {
-                    const valStr = firstPayout.innerText.trim();
-                    if (valStr && valStr !== window._lastDetectedPayoutStr) {
-                        window._lastDetectedPayoutStr = valStr;
-                        notifyCallback(valStr);
+                    'app-bubble-multiplier, .bubble-multiplier, [class*="payout-item"]'
+                ));
+                if (nodes.length === 0) return;
+                const nodeSet = new Set(nodes);
+                const topNodes = nodes.filter((el) => {
+                    let p = el.parentElement;
+                    while (p) {
+                        if (nodeSet.has(p)) return false;
+                        p = p.parentElement;
                     }
+                    return true;
+                });
+                const firstPayout = topNodes[0];
+                if (!firstPayout) return;
+                const valStr = String(firstPayout.innerText || '').trim();
+                if (!valStr) return;
+                const normVals = topNodes.slice(0, 5).map((n) => {
+                    const t = String(n.innerText || n.textContent || '').replace(/x/gi, '').trim();
+                    const v = parseFloat(t);
+                    return (!isNaN(v) && v >= 1.0 && v <= 1000000) ? v.toFixed(2) : t;
+                });
+                const sig = normVals.join('|');
+                const nodeChanged = (firstPayout !== window._lastDetectedPayoutEl);
+                const valChanged = (valStr !== window._lastDetectedPayoutStr);
+                const sigChanged = (sig !== window._lastDetectedPayoutSig);
+                if (valChanged || nodeChanged || sigChanged) {
+                    window._lastDetectedPayoutStr = valStr;
+                    window._lastDetectedPayoutEl = firstPayout;
+                    window._lastDetectedPayoutSig = sig;
+                    notifyCallback(valStr, sig);
                 }
             } catch (err) {}
         });
@@ -386,19 +472,17 @@ async def safe_frame_eval(frame, js: str, default=None, timeout: float = 3.0):
 # ---------------------------------------------------------------------------
 # Robust Data Persistence Layer
 # ---------------------------------------------------------------------------
-def save_round(record: dict):
+def save_round(record: dict) -> bool:
+    """Persist a round durably (dedup + flush + fsync) to JSONL and non-destructively to SQLite."""
     rnum = record.get("round_number", 0)
     try:
-        with open(JSONL_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
+        written, skip_reason = _JOURNAL.append_round_durable(record)
+        if not written:
+            logger.debug(f"⏭️ Skipped duplicate Round #{rnum} ({skip_reason})")
+            return False
     except Exception as e:
         logger.error(f"Failed to append JSONL: {e}")
-        return
+        return False
 
     try:
         db_manager.insert_round(record)
@@ -406,6 +490,7 @@ def save_round(record: dict):
         logger.error(f"Failed to insert round into SQLite: {e}")
 
     logger.info(f"✅ Round #{rnum} processed successfully → Crash: {record['crash_multiplier']}x | Saved → {JSONL_PATH}")
+    return True
 
 # ---------------------------------------------------------------------------
 # Rebuilt Aviator Scraper (Autonomous Headless-First Mode)
@@ -418,6 +503,7 @@ class AviatorScraper:
         self.playwright : Optional[object] = None
         # expose_function is page-scoped; do not repeat that CDP call on every poll.
         self._dom_callback_page = None
+        self._ws_context_bound = False
 
         # Initialize round number from history if exists to maintain sequential continuity
         last_round = _get_last_recorded_round()
@@ -432,12 +518,22 @@ class AviatorScraper:
 
         self.round_active        = False
         self._cooldown_active    = False
+        self._round_debounce_until : Optional[datetime] = None
         self._round_start_time   : Optional[datetime] = None
         self._round_ended        = False
         self._round_end_inflight = False
         self._round_end_timer    : Optional[asyncio.Task] = None
         self._current_round_id   = 0
         self._active_round_id    = 0
+        self._current_server_round_id = ""
+        self._last_dispatched_mult: Optional[float] = None
+        self._last_dispatched_time: Optional[datetime] = None
+        self._last_dispatched_server_round_id = ""
+        self._last_dispatched_dom_sig = ""
+        self._last_dom_sig_seen = ""
+        self._pending_reconcile_key = ""
+        self._pending_reconcile_hits = 0
+        self._last_reconcile_alert_time: Optional[datetime] = None
 
         self._save_lock          = asyncio.Lock()
         self._recovery_in_progress = False
@@ -468,6 +564,9 @@ class AviatorScraper:
         self._health_task        : Optional[asyncio.Task] = None
         self._live_bets_task     : Optional[asyncio.Task] = None
         self._dom_watchdog_task  : Optional[asyncio.Task] = None
+        self._reconciler_task    : Optional[asyncio.Task] = None
+        self._player_task        : Optional[asyncio.Task] = None
+        self._total_win_task     : Optional[asyncio.Task] = None
         self._heartbeat_task     : Optional[asyncio.Task] = None
         self._background_tasks   : set[asyncio.Task] = set()
 
@@ -523,37 +622,7 @@ class AviatorScraper:
         }
 
     def _decode_multiplier(self, raw) -> Optional[float]:
-        try:
-            if isinstance(raw, (bytes, bytearray)):
-                raw = raw.decode("utf-8", errors="ignore")
-            if not isinstance(raw, str):
-                if hasattr(raw, "data"):
-                    raw = str(raw.data)
-                else:
-                    return None
-            text = raw.strip()
-            if not text:
-                return None
-            patterns = [
-                r'"multiplier"\s*:\s*([\d.]+)',
-                r'"coef"\s*:\s*([\d.]+)',
-                r'"m"\s*:\s*([\d.]+)',
-                r'crash[:\s]+([\d.]+)\s*x?',
-                r'^([\d.]+)\s*x$',
-            ]
-            for pat in patterns:
-                m = re.search(pat, text, flags=re.IGNORECASE)
-                if m:
-                    v = float(m.group(1))
-                    if 1.0 <= v <= 1_000_000:
-                        return v
-            if re.fullmatch(r"\d+(?:\.\d+)?", text):
-                v = float(text)
-                if 1.0 <= v <= 1_000_000:
-                    return v
-        except Exception:
-            pass
-        return None
+        return extract_ws_event(raw).get("multiplier")
 
     def _on_bluebox_ws(self, ws):
         safe_url = _redact_url(getattr(ws, "url", ""))
@@ -594,24 +663,87 @@ class AviatorScraper:
         else:
             logger.debug(f"ℹ️ Auxiliary WebSocket closed: {safe_url}")
 
+    def _in_bounce_guard(self, now: datetime) -> bool:
+        """Short sub-second debounce against duplicate crash callbacks for the SAME round."""
+        until = getattr(self, "_round_debounce_until", None)
+        return until is not None and now < until
+
+    def _capture_round_snapshot(self, crash_val: float, end_time: datetime, server_round_id: str = "") -> dict:
+        """Synchronously snapshot all mutable per-round counters BEFORE any await."""
+        sid = str(server_round_id or self._current_server_round_id or "").strip()
+        snap = {
+            "round_number": int(self.round_number),
+            "round_start_time": self._round_start_time,
+            "round_end_time": end_time,
+            "crash_multiplier": float(crash_val),
+            "server_round_id": sid,
+            "player_count_peak": int(self.player_count_peak or 0),
+            "player_count_min_after_peak": int(self.player_count_min_after_peak if self.player_count_min_after_peak < 999999 else (self.player_count_final or 0)),
+            "player_count_final": int(self.player_count_final or 0),
+            "total_win_peak_kes": float(self.total_win_peak or 0.0),
+            "total_bets_placed": int(self.live_bets_peak or 0),
+            "bets_lost": int(self.live_bets_at_crash or 0),
+            "bets_count_raw_last": str(self.last_raw_bets_string or ""),
+        }
+        # Reset live per-round accumulators immediately so a fast next round cannot corrupt this snapshot.
+        self.player_count_peak = 0
+        self.player_count_min_after_peak = 999999
+        self.peak_reached = False
+        self.player_count_final = 0
+        self.total_win_peak = 0.0
+        self.live_bets_peak = 0
+        self.live_bets_at_crash = 0
+        self.last_raw_bets_string = ""
+        self._current_server_round_id = ""
+        return snap
+
     def _on_bluebox_frame(self, payload, ws=None):
-        self._last_ws_activity = datetime.now()
+        now = datetime.now()
+        self._last_ws_activity = now
         self._verify_manual_reload_live()
-        mult = self._decode_multiplier(payload)
+        ev = extract_ws_event(payload)
+        mult = ev.get("multiplier")
+        srv_id = str(ev.get("server_round_id") or "").strip()
+        is_crash = bool(ev.get("is_crash"))
+
+        if srv_id and not self._current_server_round_id:
+            self._current_server_round_id = srv_id
+
         if mult is None:
             return
         self._diag["ws_frames_received"] += 1
-            
+
         # If this websocket yielded a valid multiplier, it is definitively our active game stream!
         if ws is not None:
             self._active_game_ws = ws
             self.ws_connected = True
-            
+
+        # Fast-path explicit server crash event (only on explicit crash/end keys, never on climb ticks)
+        if is_crash and mult >= 1.0:
+            effective_sid = srv_id or self._current_server_round_id
+            if is_duplicate_crash_event(
+                crash_val=mult,
+                now=now,
+                last_dispatched_mult=self._last_dispatched_mult,
+                last_dispatched_time=self._last_dispatched_time,
+                last_server_round_id=self._last_dispatched_server_round_id,
+                new_server_round_id=effective_sid,
+            ):
+                return
+            _JOURNAL.counters.ws_crash_fastpath += 1
+            if not self.round_active:
+                self._spawn_background(self._salvage_missed_round(mult, server_round_id=effective_sid, source="ws_crash_fastpath"))
+            else:
+                self._dispatch_round_end(mult, source="ws_crash_fastpath", server_round_id=effective_sid)
+            return
+
         tracker = self.ws_tracker
         in_round = bool(tracker.get("in_round", False))
         if mult >= 1.0:
-            if self._cooldown_active:
-                return
+            # Never drop real frames for a new round during slow post-round work; only guard sub-second bounce.
+            if not in_round and self._in_bounce_guard(now):
+                if not srv_id or srv_id == self._last_dispatched_server_round_id:
+                    return
 
             if not in_round:
                 if self._round_end_timer and not self._round_end_timer.done():
@@ -619,27 +751,36 @@ class AviatorScraper:
                     self._round_end_timer = None
                 self._active_round_id += 1
                 self._current_round_id = self._active_round_id
+                self._current_server_round_id = srv_id
                 self._round_ended = False
                 self._round_end_inflight = False
                 self.round_active = True
-                self._round_start_time = datetime.now()
-                
-                # Reset metrics
+                self._round_start_time = now
+
+                # Reset metrics cleanly for the new round
                 self.player_count_peak = 0
                 self.player_count_min_after_peak = 999999
                 self.peak_reached = False
                 self.player_count_final = 0
                 self.total_win_peak = 0.0
-                
+                self.live_bets_peak = 0
+                self.live_bets_at_crash = 0
+                self.last_raw_bets_string = ""
+
                 tracker["in_round"] = True
                 tracker["round_settled"] = False
                 tracker["current_max"] = mult
                 self.round_number += 1
-                logger.info(f"🛫 Round #{self.round_number} initiated. Multiplier starting to climb...")
+                logger.info(
+                    f"🛫 Round #{self.round_number} initiated"
+                    f"{f' (srv={srv_id})' if srv_id else ''}. Multiplier starting to climb..."
+                )
                 self._round_end_timer = asyncio.ensure_future(
                     self._round_end_timeout_handler()
                 )
             else:
+                if srv_id and not self._current_server_round_id:
+                    self._current_server_round_id = srv_id
                 if mult > tracker.get("current_max", 0.0):
                     tracker["current_max"] = mult
             tracker["last_value"] = mult
@@ -649,38 +790,73 @@ class AviatorScraper:
     # ---------------------------------------------------------------------------
     # Exposed DOM Callback – Instantly executed when MutationObserver fires
     # ---------------------------------------------------------------------------
-    def _on_dom_crash_value_detected(self, val_str: str):
+    def _on_dom_crash_value_detected(self, val_str: str, dom_sig: str = ""):
         """Highly responsive callback mapped directly into Chrome's window context."""
         try:
-            val = float(val_str.replace("x", "").strip())
+            val = float(str(val_str).replace("x", "").strip())
             if 1.0 <= val <= 1_000_000:
                 now = datetime.now()
-                # Deduplicate against recently dispatched crash to prevent phantom double-counting
-                if hasattr(self, "_last_dispatched_time") and (now - self._last_dispatched_time).total_seconds() < 3.5:
-                    if hasattr(self, "_last_dispatched_mult") and abs(self._last_dispatched_mult - val) < 0.005:
-                        logger.debug(f"⚡ DOM Crash Event @ {val:.2f}x matches recent dispatch ({self._last_dispatched_mult:.2f}x). Skipping duplicate.")
-                        return
+                sig_str = str(dom_sig or "").strip()
+                dom_sig_changed = bool(sig_str and sig_str != self._last_dispatched_dom_sig)
+                same_mult_back_to_back = (
+                    self._last_dispatched_mult is not None
+                    and abs(self._last_dispatched_mult - val) < 0.005
+                    and dom_sig_changed
+                )
+                if is_duplicate_crash_event(
+                    crash_val=val,
+                    now=now,
+                    last_dispatched_mult=self._last_dispatched_mult,
+                    last_dispatched_time=self._last_dispatched_time,
+                    last_server_round_id=self._last_dispatched_server_round_id,
+                    new_server_round_id=self._current_server_round_id,
+                    dom_sig_changed=dom_sig_changed,
+                    last_dom_sig=self._last_dispatched_dom_sig,
+                    new_dom_sig=sig_str,
+                ):
+                    logger.debug(f"⚡ DOM Crash Event @ {val:.2f}x matches recent dispatch. Skipping duplicate.")
+                    return
 
+                if same_mult_back_to_back:
+                    _JOURNAL.counters.observer_same_mult_caught += 1
+                    logger.info(f"⚡ Caught back-to-back identical crash @ {val:.2f}x via DOM bubble signature shift")
+                self._last_dom_sig_seen = sig_str
                 logger.info(f"💥 DOM Crash Event Intercepted (Fast Path) @ {val:.2f}x")
-                self._last_crash_time = datetime.now()
+                self._last_crash_time = now
                 if not self.round_active:
-                    # Salvage the round if it was somehow skipped by WS
-                    if not self._cooldown_active:
-                        asyncio.ensure_future(self._salvage_missed_round(val))
+                    # Never drop a genuinely new bubble during slow post-round work!
+                    self._spawn_background(
+                        self._salvage_missed_round(val, dom_sig=sig_str, source="dom_salvage")
+                    )
                 else:
-                    self._dispatch_round_end(val, source="dom_observer")
+                    self._dispatch_round_end(val, source="dom_observer", dom_sig=sig_str)
         except Exception as e:
             logger.debug(f"Parsing DOM mutation string failed: {val_str} ({e})")
 
-    def _dispatch_round_end(self, crash_val: float, source: str = "unknown"):
+    def _dispatch_round_end(
+        self,
+        crash_val: float,
+        source: str = "unknown",
+        server_round_id: str = "",
+        dom_sig: str = "",
+    ):
         if self._round_ended or self._round_end_inflight:
             return
         if self.ws_tracker.get("round_settled", False):
             return
+        now = datetime.now()
         self._round_end_inflight = True
         self._diag["crash_events_dispatched"] += 1
-        self._last_dispatched_mult = crash_val
-        self._last_dispatched_time = datetime.now()
+        eff_sid = str(server_round_id or self._current_server_round_id or "").strip()
+        snapshot = self._capture_round_snapshot(crash_val, end_time=now, server_round_id=eff_sid)
+
+        self._last_dispatched_mult = float(crash_val)
+        self._last_dispatched_time = now
+        self._last_dispatched_server_round_id = eff_sid
+        if dom_sig:
+            self._last_dispatched_dom_sig = dom_sig
+        self._round_debounce_until = now + timedelta(milliseconds=350)
+
         if self._round_end_timer and not self._round_end_timer.done():
             self._round_end_timer.cancel()
             self._round_end_timer = None
@@ -689,7 +865,7 @@ class AviatorScraper:
         self.ws_tracker["current_max"] = 0.0
         self.round_active = False
         self._round_ended = True
-        asyncio.ensure_future(self._on_round_end(crash_val, source=source))
+        self._spawn_background(self._on_round_end(crash_val, source=source, snapshot=snapshot))
 
     async def _round_end_timeout_handler(self):
         hard_ceiling = CFG["round_end_timeout"]
@@ -726,43 +902,69 @@ class AviatorScraper:
         entry = {
             "lost_round_number": self.round_number,
             "reason": reason,
-            "timestamp": datetime.now().isoformat(),
-            "round_start_time": self._round_start_time.isoformat() if self._round_start_time else None,
+            "timestamp": _to_utc_iso(datetime.now()),
+            "round_start_time": _to_utc_iso(self._round_start_time) if self._round_start_time else None,
         }
         try:
             with open(self._lost_rounds_log, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                f.flush()
         except Exception:
             pass
+        _JOURNAL.write_audit("LOST_ROUND", entry)
 
-    async def _salvage_missed_round(self, crash_val: float):
-        if self._cooldown_active or self._round_end_inflight:
-            return
+    async def _salvage_missed_round(
+        self,
+        crash_val: float,
+        server_round_id: str = "",
+        dom_sig: str = "",
+        source: str = "dom_salvage",
+    ):
         now = datetime.now()
-        # Deduplicate against recently dispatched crash to prevent phantom double-counting
-        if hasattr(self, "_last_dispatched_time") and (now - self._last_dispatched_time).total_seconds() < 3.5:
-            if hasattr(self, "_last_dispatched_mult") and abs(self._last_dispatched_mult - crash_val) < 0.005:
-                logger.debug(f"⚡ Salvage skipped: {crash_val:.2f}x matches recent dispatch ({self._last_dispatched_mult:.2f}x).")
-                return
+        dom_sig_changed = bool(dom_sig and dom_sig != self._last_dispatched_dom_sig)
+        if is_duplicate_crash_event(
+            crash_val=crash_val,
+            now=now,
+            last_dispatched_mult=self._last_dispatched_mult,
+            last_dispatched_time=self._last_dispatched_time,
+            last_server_round_id=self._last_dispatched_server_round_id,
+            new_server_round_id=server_round_id,
+            dom_sig_changed=dom_sig_changed,
+            last_dom_sig=self._last_dispatched_dom_sig,
+            new_dom_sig=dom_sig,
+        ):
+            logger.debug(f"⚡ Salvage skipped: {crash_val:.2f}x matches recent dispatch.")
+            return
+        if self._round_end_inflight:
+            # Wait briefly for the previous dispatch snapshot to complete rather than dropping this round.
+            for _ in range(10):
+                await asyncio.sleep(0.05)
+                if not self._round_end_inflight:
+                    break
+        if self.round_active:
+            # A live round already claimed the state — dispatch cleanly against it.
+            self._dispatch_round_end(crash_val, source=source, server_round_id=server_round_id, dom_sig=dom_sig)
+            return
         self.round_number += 1
-        self._round_start_time = datetime.now()
+        self._round_start_time = now
+        self._current_server_round_id = str(server_round_id or "").strip()
         self.round_active = True
         self._current_round_id = self._active_round_id + 1
         self._active_round_id = self._current_round_id
         self._round_ended = False
         self._round_end_inflight = False
-        
+
         self.player_count_peak = 0
         self.player_count_min_after_peak = 999999
         self.peak_reached = False
         self.player_count_final = 0
         self.total_win_peak = 0.0
-        
+
         self.ws_tracker["in_round"] = True
         self.ws_tracker["round_settled"] = False
         self.ws_tracker["current_max"] = crash_val
-        logger.warning(f"🔄 Salvaging missed round #{self.round_number} (crash={crash_val:.2f}x) from DOM callback")
-        self._dispatch_round_end(crash_val, source="dom_salvage")
+        logger.warning(f"🔄 Salvaging missed round #{self.round_number} (crash={crash_val:.2f}x, src={source})")
+        self._dispatch_round_end(crash_val, source=source, server_round_id=server_round_id, dom_sig=dom_sig)
 
     async def _recover_missed_rounds(self):
         """
@@ -840,7 +1042,7 @@ class AviatorScraper:
                     return { status: 'success', values: values };
                 }"""
 
-                res = await safe_frame_eval(self.game_frame, JS_GET_PAYOUTS_LIST, default={"status": "eval_failed"})
+                res = await safe_frame_eval(self.game_frame, JS_GET_PAYOUTS_DEDUP, default={"status": "eval_failed"})
 
                 if isinstance(res, dict):
                     status = res.get("status")
@@ -861,7 +1063,6 @@ class AviatorScraper:
                     logger.info("⏳ Missed rounds recovery waiting: DOM query failed or returned invalid type...")
 
                 # Revalidate the frame reference every ~6 seconds.
-                # The iframe may have been rebuilt during recovery.
                 if elapsed - last_frame_revalidate >= 6.0:
                     last_frame_revalidate = elapsed
                     logger.debug("🔬 Recovery: revalidating game frame reference...")
@@ -877,67 +1078,45 @@ class AviatorScraper:
                 logger.warning(f"⚠️ Missed rounds recovery aborted: Timed out waiting {max_wait}s for .payouts-block to be populated.")
                 return
 
-            # 1. Get the last recorded rounds from the JSONL file to form a sequence anchor
-            last_rounds = []
-            if os.path.exists(JSONL_PATH):
-                try:
-                    with open(JSONL_PATH, "r", encoding="utf-8") as f:
-                        lines = f.readlines()
-                        for line in lines[-15:]:
-                            line = line.strip()
-                            if line:
-                                try:
-                                    last_rounds.append(json.loads(line))
-                                except Exception:
-                                    pass
-                except Exception as e:
-                    logger.error(f"Error reading last lines of JSONL for recovery: {e}")
-
+            # 1. Bounded O(1) tail read of JSONL (avoids loading 100MB+ files into RAM!)
+            last_rounds = tail_read_jsonl(JSONL_PATH, max_bytes=512 * 1024, limit=25)
             logger.info(f"📊 DOM historical multipliers (last {len(dom_mults)}): {dom_mults[:10]}...")
 
             missed_mults = []
             match_index = -1
-            
+            now_utc = datetime.now(timezone.utc)
+
             if last_rounds:
-                recorded_mults = [r["crash_multiplier"] for r in last_rounds]
+                recorded_mults = [float(r["crash_multiplier"]) for r in last_rounds if "crash_multiplier" in r]
                 logger.info(f"⚓ Last recorded multipliers: {recorded_mults[-5:]}")
-                
-                # Try to match a sequence of length up to 5, down to 1
-                for seq_len in range(min(5, len(recorded_mults)), 0, -1):
-                    seq_to_match = recorded_mults[-seq_len:]
-                    reversed_seq = list(reversed(seq_to_match))
-                    
-                    for idx in range(len(dom_mults) - seq_len + 1):
-                        sub = dom_mults[idx : idx + seq_len]
-                        match = True
-                        for val_dom, val_rec in zip(sub, reversed_seq):
-                            if abs(val_dom - val_rec) > 0.01:
-                                match = False
-                                break
-                        if match:
-                            match_index = idx
-                            logger.info(f"✅ Anchored sequence match found at DOM index {match_index} with sequence length {seq_len}!")
-                            break
-                    if match_index != -1:
-                        break
-                
-                if match_index != -1:
-                    missed_mults = dom_mults[0 : match_index]
+
+                gap = find_payout_gap(dom_mults, recorded_mults, tol=0.01, max_anchor=6)
+                if gap is not None and gap.get("kind") == "interior_gap":
+                    await self._apply_reconciled_gap(gap, last_rounds, dom_mults)
+                    return
+                if gap is not None and gap.get("kind") == "tail_behind":
+                    match_index = int(gap["dom_idx"])
+                    missed_mults = list(gap["missing"])
+                    logger.info(f"✅ Anchored sequence match found at DOM index {match_index} with anchor length {gap['anchor_len']}!")
                 else:
+                    # Check if tail already matched cleanly (gap is None)
+                    tail_matched = (
+                        len(recorded_mults) >= 1
+                        and len(dom_mults) >= 1
+                        and abs(dom_mults[0] - recorded_mults[-1]) <= 0.01
+                    )
+                    if tail_matched:
+                        logger.info("✨ Recovery check complete: No missed rounds found.")
+                        _JOURNAL.counters.last_integrity_ok_utc = _ri_to_utc_iso(now_utc) or ""
+                        return
+
                     last_rec = last_rounds[-1]
-                    now = datetime.now()
-                    last_end_time = None
-                    if "round_end_time" in last_rec:
-                        try:
-                            last_end_time = datetime.fromisoformat(last_rec["round_end_time"])
-                        except Exception:
-                            pass
-                    
-                    if last_end_time:
-                        gap_sec = (now - last_end_time).total_seconds()
+                    last_end_utc = normalize_utc_dt(last_rec.get("round_end_time") or last_rec.get("timestamp"), default_tz=_NAIROBI_TZ)
+                    if last_end_utc is not None:
+                        gap_sec = (now_utc - last_end_utc).total_seconds()
                         logger.warning(f"⚠️ Gap is {gap_sec:.0f}s. No sequence match found in payouts container.")
                         if gap_sec > 1800:
-                            missed_mults = dom_mults
+                            missed_mults = list(reversed(dom_mults))
                             logger.info(f"🚨 Large gap detected (>30 min). Salvaging all {len(missed_mults)} rounds from payouts block.")
                         else:
                             logger.warning("⚠️ Small gap but no sequence match. Skipping salvage to avoid duplicate contamination.")
@@ -945,80 +1124,63 @@ class AviatorScraper:
                     else:
                         return
             else:
-                missed_mults = dom_mults
+                missed_mults = list(reversed(dom_mults))
                 logger.info(f"🆕 Fresh launch. Seeding database with {len(missed_mults)} historical rounds from payouts block.")
 
             if not missed_mults:
                 logger.info("✨ Recovery check complete: No missed rounds found.")
                 return
 
-            missed_mults.reverse()
             logger.info(f"🛠️ Recovering {len(missed_mults)} missed rounds chronologically: {missed_mults}")
 
-            start_rnum = 1
-            if last_rounds:
-                start_rnum = last_rounds[-1].get("round_number", 0) + 1
+            start_rnum = (int(last_rounds[-1].get("round_number", 0)) + 1) if last_rounds else 1
+            last_end_utc = (
+                normalize_utc_dt(last_rounds[-1].get("round_end_time") or last_rounds[-1].get("timestamp"), default_tz=_NAIROBI_TZ)
+                if last_rounds
+                else None
+            )
 
-            now = datetime.now()
-            last_rec = last_rounds[-1] if last_rounds else None
-            last_end_time = None
-            if last_rec and "round_end_time" in last_rec:
-                try:
-                    last_end_time = datetime.fromisoformat(last_rec["round_end_time"])
-                except Exception:
-                    pass
-
-            # Calculate base estimated durations for each missed round based on its multiplier
             base_grace = 12.5
-            raw_durations = []
-            for mult in missed_mults:
-                flight = 8.0 * math.log(mult) if mult > 1.0 else 0.0
-                raw_durations.append(base_grace + flight)
-            
+            raw_durations = [base_grace + (8.0 * math.log(m) if m > 1.0 else 0.0) for m in missed_mults]
             total_raw = sum(raw_durations)
-            
-            if last_end_time and (now - last_end_time).total_seconds() < 3600:
-                total_gap = (now - last_end_time).total_seconds()
-                if total_raw > 0:
-                    scale = total_gap / total_raw
-                    scale = max(0.4, min(3.0, scale))
-                else:
-                    scale = 1.0
-                
+
+            if last_end_utc is not None and 0 < (now_utc - last_end_utc).total_seconds() < 3600:
+                total_gap = (now_utc - last_end_utc).total_seconds()
+                scale = max(0.4, min(3.0, total_gap / total_raw)) if total_raw > 0 else 1.0
                 estimated_durations = [d * scale for d in raw_durations]
-                
                 estimated_end_times = []
-                current_time = last_end_time
+                cursor = last_end_utc
                 for dur in estimated_durations:
-                    current_time += timedelta(seconds=dur)
-                    estimated_end_times.append(current_time)
+                    cursor = cursor + timedelta(seconds=dur)
+                    estimated_end_times.append(cursor)
             else:
                 estimated_durations = raw_durations
-                estimated_end_times = []
-                current_time = now
                 reversed_times = []
+                cursor = now_utc
                 for dur in reversed(raw_durations):
-                    reversed_times.append(current_time)
-                    current_time -= timedelta(seconds=dur)
+                    reversed_times.append(cursor)
+                    cursor = cursor - timedelta(seconds=dur)
                 estimated_end_times = list(reversed(reversed_times))
 
             async with self._save_lock:
                 for i, mult in enumerate(missed_mults):
                     rnum = start_rnum + i
-                    end_time = estimated_end_times[i]
+                    end_utc = estimated_end_times[i]
                     dur = estimated_durations[i]
-                    start_time = end_time - timedelta(seconds=dur)
-                    
-                    ts_str = end_time.strftime("%Y%m%d_%H%M%S")
-                    
+                    start_utc = end_utc - timedelta(seconds=dur)
+                    ts_str = end_utc.astimezone(_NAIROBI_TZ).strftime("%Y%m%d_%H%M%S")
+                    ev_id = compute_round_event_id(rnum, start_utc, end_utc, mult)
                     record = {
                         "round_number":            rnum,
                         "timestamp":               ts_str,
-                        "round_start_time":        start_time.isoformat(),
-                        "round_end_time":          end_time.isoformat(),
+                        "round_start_time":        _ri_to_utc_iso(start_utc),
+                        "round_end_time":          _ri_to_utc_iso(end_utc),
                         "round_duration_seconds":  round(dur, 2),
-                        "crash_multiplier":        mult,
+                        "crash_multiplier":        float(mult),
                         "crash_detected_source":   "recovery_salvage",
+                        "integrity_status":        "RECONCILED",
+                        "reconciled_gap":          True,
+                        "round_event_id":          ev_id,
                         "player_count_peak":       "",
                         "player_count_at_crash":   "",
                         "player_count_final":      "",
@@ -1032,75 +1194,279 @@ class AviatorScraper:
                         "bets_sample_size":        0,
                     }
                     save_round(record)
-                    
-                self.round_number = start_rnum + len(missed_mults) - 1
+                    _JOURNAL.write_audit("RECOVERY_SALVAGE", {
+                        "round_number": rnum,
+                        "crash_multiplier": float(mult),
+                        "round_end_time": record["round_end_time"],
+                    })
+
+                self.round_number = max(self.round_number, start_rnum + len(missed_mults) - 1)
+                _JOURNAL.counters.reconciled_tail += len(missed_mults)
                 logger.info(f"🔥 Missed rounds recovery complete. Adjusted scraper round number to #{self.round_number}.")
         except Exception as e:
             logger.error(f"❌ Error during missed rounds recovery: {e}", exc_info=True)
         finally:
             self._recovery_in_progress = False
 
-    async def _on_round_end(self, crash_mult: float, source: str = "unknown"):
+    async def _apply_reconciled_gap(self, gap: dict, last_rounds: list, dom_mults: list) -> None:
+        """Persist missing rounds detected by the continuous sequence reconciler with audit logging."""
+        kind = str(gap.get("kind") or "")
+        missing = [float(x) for x in (gap.get("missing") or [])]
+        if not missing:
+            return
+        now_utc = datetime.now(timezone.utc)
+
+        if kind == "interior_gap":
+            left_idx = int(gap["left_rec_idx"])
+            right_idx = int(gap["right_rec_idx"])
+            left_rec = last_rounds[left_idx]
+            right_rec = last_rounds[right_idx]
+            left_dt = normalize_utc_dt(left_rec.get("round_end_time") or left_rec.get("timestamp"), default_tz=_NAIROBI_TZ) or (now_utc - timedelta(seconds=20))
+            right_dt = normalize_utc_dt(right_rec.get("round_end_time") or right_rec.get("timestamp"), default_tz=_NAIROBI_TZ) or now_utc
+            if right_dt <= left_dt:
+                right_dt = left_dt + timedelta(seconds=max(2.0, 2.0 * len(missing)))
+            span = (right_dt - left_dt).total_seconds()
+            fp = f"int|{left_rec.get('round_number', left_idx)}|{right_rec.get('round_number', right_idx)}|{'-'.join(f'{m:.2f}' for m in missing)}"
+            if _JOURNAL.has_fingerprint(fp):
+                return
+            async with self._save_lock:
+                for i, mult in enumerate(missing, start=1):
+                    end_utc = left_dt + timedelta(seconds=span * (i / (len(missing) + 1)))
+                    start_utc = end_utc - timedelta(seconds=min(span / (len(missing) + 1), max(1.5, 4.0 + 3.0 * math.log(max(mult, 1.0)))))
+                    self.round_number += 1
+                    rnum = int(self.round_number)
+                    ev_id = compute_round_event_id(rnum, start_utc, end_utc, mult)
+                    record = {
+                        "round_number":           rnum,
+                        "timestamp":              end_utc.astimezone(_NAIROBI_TZ).strftime("%Y%m%d_%H%M%S"),
+                        "round_start_time":       _ri_to_utc_iso(start_utc),
+                        "round_end_time":         _ri_to_utc_iso(end_utc),
+                        "round_duration_seconds": round((end_utc - start_utc).total_seconds(), 2),
+                        "crash_multiplier":       float(mult),
+                        "crash_detected_source":  "reconciled_interior",
+                        "integrity_status":       "RECONCILED",
+                        "reconciled_gap":         True,
+                        "reconcile_fingerprint":  fp if i == 1 else f"{fp}-{i}",
+                        "anchor_left_mult":       float(gap.get("left_mult", 0.0)),
+                        "anchor_right_mult":      float(gap.get("right_mult", 0.0)),
+                        "round_event_id":         ev_id,
+                        "player_count_peak":      "",
+                        "player_count_at_crash":  "",
+                        "player_count_final":     "",
+                        "total_win_peak_kes":     "",
+                        "total_win_at_crash_kes": "",
+                        "total_bets_placed":      "",
+                        "bets_lost":              "",
+                        "bets_won":               "",
+                        "bets_count_raw_last":    "",
+                        "bets_list_sample":       [],
+                        "bets_sample_size":       0,
+                    }
+                    if save_round(record):
+                        _JOURNAL.counters.reconciled_interior += 1
+                        _JOURNAL.counters.last_miss_utc = _ri_to_utc_iso(now_utc) or ""
+                        _JOURNAL.write_audit("MISS_DETECTED_INTERIOR", {
+                            "reconcile_fingerprint": record["reconcile_fingerprint"],
+                            "missing_multiplier": float(mult),
+                            "anchor_left_mult": record["anchor_left_mult"],
+                            "anchor_right_mult": record["anchor_right_mult"],
+                            "interpolated_end_utc": record["round_end_time"],
+                            "dom_head": dom_mults[:12],
+                        })
+                        logger.warning(
+                            f"🚨 [INTEGRITY:MISS_DETECTED] Backfilled interior missed round {mult:.2f}x "
+                            f"(between {record['anchor_left_mult']:.2f}x and {record['anchor_right_mult']:.2f}x)"
+                        )
+            await self._emit_integrity_alert(f"Interior miss backfilled: {missing} (between {gap.get('left_mult')}x and {gap.get('right_mult')}x)")
+            return
+
+        if kind == "tail_behind":
+            last_rec = last_rounds[-1]
+            last_end_utc = normalize_utc_dt(last_rec.get("round_end_time") or last_rec.get("timestamp"), default_tz=_NAIROBI_TZ) or (now_utc - timedelta(seconds=10 * len(missing)))
+            span = max(2.0 * len(missing), (now_utc - last_end_utc).total_seconds())
+            fp = f"tail|{last_rec.get('round_number', 0)}|{'-'.join(f'{m:.2f}' for m in missing)}"
+            if _JOURNAL.has_fingerprint(fp):
+                return
+            async with self._save_lock:
+                for i, mult in enumerate(missing, start=1):
+                    end_utc = last_end_utc + timedelta(seconds=span * (i / (len(missing) + 1)))
+                    start_utc = end_utc - timedelta(seconds=min(span / (len(missing) + 1), max(1.5, 4.0 + 3.0 * math.log(max(mult, 1.0)))))
+                    self.round_number += 1
+                    rnum = int(self.round_number)
+                    ev_id = compute_round_event_id(rnum, start_utc, end_utc, mult)
+                    record = {
+                        "round_number":           rnum,
+                        "timestamp":              end_utc.astimezone(_NAIROBI_TZ).strftime("%Y%m%d_%H%M%S"),
+                        "round_start_time":       _ri_to_utc_iso(start_utc),
+                        "round_end_time":         _ri_to_utc_iso(end_utc),
+                        "round_duration_seconds": round((end_utc - start_utc).total_seconds(), 2),
+                        "crash_multiplier":       float(mult),
+                        "crash_detected_source":  "reconciled_tail",
+                        "integrity_status":       "RECONCILED",
+                        "reconciled_gap":         True,
+                        "reconcile_fingerprint":  fp if i == 1 else f"{fp}-{i}",
+                        "round_event_id":         ev_id,
+                        "player_count_peak":      "",
+                        "player_count_at_crash":  "",
+                        "player_count_final":     "",
+                        "total_win_peak_kes":     "",
+                        "total_win_at_crash_kes": "",
+                        "total_bets_placed":      "",
+                        "bets_lost":              "",
+                        "bets_won":               "",
+                        "bets_count_raw_last":    "",
+                        "bets_list_sample":       [],
+                        "bets_sample_size":       0,
+                    }
+                    if save_round(record):
+                        _JOURNAL.counters.reconciled_tail += 1
+                        _JOURNAL.counters.last_miss_utc = _ri_to_utc_iso(now_utc) or ""
+                        _JOURNAL.write_audit("MISS_DETECTED_TAIL", {
+                            "reconcile_fingerprint": record["reconcile_fingerprint"],
+                            "missing_multiplier": float(mult),
+                            "interpolated_end_utc": record["round_end_time"],
+                            "dom_head": dom_mults[:12],
+                        })
+                        logger.warning(f"🚨 [INTEGRITY:MISS_DETECTED] Backfilled missed tail round {mult:.2f}x")
+            await self._emit_integrity_alert(f"Missed tail round(s) backfilled: {missing}")
+
+    async def _emit_integrity_alert(self, detail: str) -> None:
+        now = datetime.now()
+        if self._last_reconcile_alert_time and (now - self._last_reconcile_alert_time).total_seconds() < 120.0:
+            return
+        self._last_reconcile_alert_time = now
+        _JOURNAL.counters.alerts_emitted += 1
+        bm = getattr(self, "betting_manager", None)
+        if bm and hasattr(bm, "send_telegram_alert"):
+            try:
+                await bm.send_telegram_alert(f"🛡️ *[ROUND INTEGRITY RECONCILER]*\n{detail}")
+            except Exception:
+                pass
+
+    async def _continuous_sequence_reconciler(self):
+        """
+        Layer 1 continuous read-only reconciler.
+        Compares the deduplicated DOM payout strip against the JSONL tail every 4s.
+        Requires 2 consecutive identical detections before backfilling so in-flight
+        live writes never race into duplicate records.
+        """
+        await asyncio.sleep(8.0)
+        while self._running:
+            try:
+                await asyncio.sleep(4.0)
+                if self._reloading or self._recovery_in_progress:
+                    continue
+                if not self.game_frame or self.game_frame.is_detached():
+                    continue
+                res = await safe_frame_eval(self.game_frame, JS_GET_PAYOUTS_DEDUP, default=None, timeout=2.5)
+                if not isinstance(res, dict) or res.get("status") != "success":
+                    continue
+                dom_mults = res.get("values") or []
+                if len(dom_mults) < 5:
+                    continue
+                last_rounds = tail_read_jsonl(JSONL_PATH, max_bytes=256 * 1024, limit=25)
+                rec_mults = [float(r["crash_multiplier"]) for r in last_rounds if "crash_multiplier" in r]
+                if len(rec_mults) < 4:
+                    continue
+
+                gap = find_payout_gap(dom_mults, rec_mults, tol=0.01, max_anchor=6)
+                if gap is None:
+                    self._pending_reconcile_key = ""
+                    self._pending_reconcile_hits = 0
+                    _JOURNAL.counters.last_integrity_ok_utc = _ri_to_utc_iso(datetime.now(timezone.utc)) or ""
+                    continue
+
+                # Avoid racing a live crash dispatch currently saving
+                if self._round_end_inflight:
+                    continue
+                if gap.get("kind") == "tail_behind" and self._last_dispatched_time:
+                    if (datetime.now() - self._last_dispatched_time).total_seconds() < 4.5:
+                        continue
+
+                key = f"{gap.get('kind')}|{'-'.join(f'{float(m):.2f}' for m in gap.get('missing', []))}|{gap.get('left_mult', '')}|{gap.get('right_mult', '')}"
+                if key == self._pending_reconcile_key:
+                    self._pending_reconcile_hits += 1
+                else:
+                    self._pending_reconcile_key = key
+                    self._pending_reconcile_hits = 1
+                    continue
+
+                if self._pending_reconcile_hits >= 2:
+                    self._pending_reconcile_key = ""
+                    self._pending_reconcile_hits = 0
+                    await self._apply_reconciled_gap(gap, last_rounds, dom_mults)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(f"Sequence reconciler iteration note: {exc}")
+
+    async def _on_round_end(self, crash_mult: float, source: str = "unknown", snapshot: Optional[dict] = None):
+        snap = snapshot if isinstance(snapshot, dict) else self._capture_round_snapshot(crash_mult, end_time=datetime.now())
+        ts_end = snap["round_end_time"]
+        ts_start = snap["round_start_time"]
+        rnum = int(snap["round_number"])
+        srv_id = str(snap.get("server_round_id") or "").strip()
+        ts_str = ts_end.strftime("%Y%m%d_%H%M%S")
+        duration = (ts_end - ts_start).total_seconds() if ts_start else 0.0
+        # Snapshot is captured synchronously before any await — release inflight gate immediately
+        # so the next round can NEVER be blocked or overwritten by slow post-round DOM reads.
+        self._round_end_inflight = False
+        self._cooldown_active = False
+
         try:
-            self._cooldown_active = True
-            ts_end   = datetime.now()
-            ts_str   = ts_end.strftime("%Y%m%d_%H%M%S")
-            duration = (ts_end - self._round_start_time).total_seconds() if self._round_start_time else 0.0
-            
-            # Brief delay to capture final post-round elements
-            await asyncio.sleep(0.5)
-            
-            # Core metric extraction
-            calculated_total_bets = self.live_bets_peak
-            calculated_bets_lost  = self.live_bets_at_crash
-            calculated_bets_won   = max(0, calculated_total_bets - calculated_bets_lost)
-                
-            total_win = await safe_frame_eval(self.game_frame, JS_GET_TOTAL_WIN, default=0.0)
-            bets_list = await safe_frame_eval(self.game_frame, JS_GET_BETS_LIST, default=[])
-            final_pc  = await safe_frame_eval(self.game_frame, JS_GET_PLAYER_COUNT, default=0)
-            
-            if final_pc > 0:
-                self.player_count_final = final_pc
-                
+            # Brief delay to capture final post-round elements ONLY if next round hasn't started.
+            await asyncio.sleep(0.45)
+            total_win = 0.0
+            bets_list = []
+            final_pc = int(snap["player_count_final"] or 0)
+            if not self.round_active:
+                total_win = await safe_frame_eval(self.game_frame, JS_GET_TOTAL_WIN, default=0.0)
+                bets_list = await safe_frame_eval(self.game_frame, JS_GET_BETS_LIST, default=[])
+                eval_pc = await safe_frame_eval(self.game_frame, JS_GET_PLAYER_COUNT, default=0)
+                if eval_pc > 0:
+                    final_pc = int(eval_pc)
+
+            calculated_total_bets = int(snap["total_bets_placed"] or 0)
+            calculated_bets_lost = int(snap["bets_lost"] or 0)
+            calculated_bets_won = max(0, calculated_total_bets - calculated_bets_lost)
+            round_event_id = compute_round_event_id(
+                rnum, ts_start, ts_end, crash_mult, server_round_id=srv_id
+            )
+
             async with self._save_lock:
                 record = {
-                    "round_number":            self.round_number,
+                    "round_number":            rnum,
                     "timestamp":               ts_str,
-                    "round_start_time":        _to_utc_iso(self._round_start_time),
+                    "round_start_time":        _to_utc_iso(ts_start),
                     "round_end_time":          _to_utc_iso(ts_end),
                     "round_duration_seconds":  round(duration, 2),
-                    "crash_multiplier":        crash_mult,
+                    "crash_multiplier":        float(crash_mult),
                     "crash_detected_source":   source,
-                    "player_count_peak":       self.player_count_peak,
-                    "player_count_at_crash":   self.player_count_min_after_peak if self.player_count_min_after_peak < 999999 else self.player_count_final,
-                    "player_count_final":      self.player_count_final,
-                    "total_win_peak_kes":      round(self.total_win_peak, 2),
-                    "total_win_at_crash_kes":  round(total_win, 2),
-                    "total_bets_placed":       calculated_total_bets,  
-                    "bets_lost":               calculated_bets_lost,   
-                    "bets_won":                calculated_bets_won,    
-                    "bets_count_raw_last":     self.last_raw_bets_string,
+                    "integrity_status":        "LIVE",
+                    "server_round_id":         srv_id,
+                    "round_event_id":          round_event_id,
+                    "player_count_peak":       int(snap["player_count_peak"] or 0),
+                    "player_count_at_crash":   int(snap["player_count_min_after_peak"] or final_pc),
+                    "player_count_final":      final_pc,
+                    "total_win_peak_kes":      round(float(snap["total_win_peak_kes"] or 0.0), 2),
+                    "total_win_at_crash_kes":  round(float(total_win or 0.0), 2),
+                    "total_bets_placed":       calculated_total_bets,
+                    "bets_lost":               calculated_bets_lost,
+                    "bets_won":                calculated_bets_won,
+                    "bets_count_raw_last":     snap["bets_count_raw_last"],
                     "bets_list_sample":        bets_list,
                     "bets_sample_size":        len(bets_list),
                 }
-                event_identity = "|".join((
-                    str(self.round_number),
-                    self._round_start_time.isoformat(timespec="microseconds") if self._round_start_time else "",
-                    ts_end.isoformat(timespec="microseconds"),
-                    f"{float(crash_mult):.6f}",
-                ))
-                round_event_id = hashlib.sha256(event_identity.encode("utf-8")).hexdigest()
-                record["round_event_id"] = round_event_id
-                save_round(record)
-                self._diag["rounds_persisted"] += 1
+                if save_round(record):
+                    self._diag["rounds_persisted"] += 1
 
             if self.betting_manager:
                 try:
                     await self.betting_manager.handle_round_end(
                         crash_mult,
-                        self.round_number,
-                        player_count=self.player_count_final,
-                        total_win=self.total_win_peak,
+                        rnum,
+                        player_count=final_pc,
+                        total_win=float(snap["total_win_peak_kes"] or 0.0),
                         round_event_id=round_event_id,
                         round_timestamp=record["round_end_time"],
                     )
@@ -1112,11 +1478,11 @@ class AviatorScraper:
                 await self._maybe_claim_chat_rain()
             except Exception as rain_err:
                 logger.debug(f"Chat rain tick skipped: {rain_err}")
-            
+
             # --- EDGE-WEIGHTED MEMORY FLUSH (STEALTH PRESERVATION) ---
-            if self.round_number >= getattr(self, "_next_flush_round", CFG["memory_flush_interval"]):
+            if rnum >= getattr(self, "_next_flush_round", CFG["memory_flush_interval"]):
                 is_safe_to_flush = True
-                
+
                 if self.betting_manager:
                     eng = self.betting_manager.engine
                     if getattr(eng, "active_bet_sequence", False):
@@ -1133,31 +1499,19 @@ class AviatorScraper:
                     elif getattr(self.betting_manager, "last_signal", "WAIT") == "BET":
                         is_safe_to_flush = False
                         logger.info("🧹 Memory flush deferred: Upcoming round has an active BET signal.")
-                
+
                 if is_safe_to_flush:
-                    logger.info(f"🧹 Edge-Weighted Memory Flush triggered at round #{self.round_number}. Executing proactive browser reload...")
-                    self._next_flush_round = self.round_number + CFG["memory_flush_interval"]
+                    logger.info(f"🧹 Edge-Weighted Memory Flush triggered at round #{rnum}. Executing proactive browser reload...")
+                    self._next_flush_round = rnum + CFG["memory_flush_interval"]
                     asyncio.ensure_future(self._force_reload())
                 else:
-                    self._next_flush_round = self.round_number + 1
+                    self._next_flush_round = rnum + 1
                     logger.info("🧹 Edge-weighted flush deferred to the next round to protect stealth mode and active capital.")
-                
+
         except Exception as e:
             logger.error(f"_on_round_end error: {e}", exc_info=True)
         finally:
-            self._round_end_inflight = False
             self._last_crash_time = datetime.now()
-            # Reset live-bet counters before sleeping so the next round's bets are never wiped.
-            self.live_bets_peak = 0
-            self.live_bets_at_crash = 0
-            self.last_raw_bets_string = ""
-            # Keep cooldown active throughout post_crash_delay to block phantom detections.
-            self._cooldown_active = True
-            try:
-                logger.debug(f"⏳ Post-crash cooldown active ({CFG['post_crash_delay']}s)...")
-                await asyncio.sleep(CFG["post_crash_delay"])
-            finally:
-                self._cooldown_active = False
 
     async def _is_browser_responsive(self) -> bool:
         """Lightweight responsiveness check to avoid aggressive false-positive reloads."""
@@ -1170,23 +1524,23 @@ class AviatorScraper:
             return False
 
     async def _monitor_live_bets_counter(self):
-        """Passively polls the live bets header; adaptive polling to optimize CPU performance."""
-        fast_sleep = 1.0
-        slow_sleep = 2.0
-        while True:
-            if not self.round_active or self._cooldown_active:
-                await asyncio.sleep(slow_sleep)
+        """Passively polls the live bets header; captures fast rounds promptly to avoid VolDrop."""
+        while self._running:
+            if not self.round_active:
+                await asyncio.sleep(0.5)
                 continue
-            await asyncio.sleep(fast_sleep)
+            # Sample quickly at the start of a round so even 1.00x-1.50x crashes retain bets volume.
+            sleep_sec = 0.35 if self.live_bets_peak == 0 else 0.85
+            await asyncio.sleep(sleep_sec)
+            if not self.round_active:
+                continue
             try:
                 raw_text = await safe_frame_eval(self.game_frame, JS_GET_BETS_COUNTS, default="")
                 if raw_text and "/" in raw_text:
                     self.last_raw_bets_string = raw_text
                     numerator = int(raw_text.split("/")[0].replace(",", "").strip())
-                    
                     if numerator > self.live_bets_peak:
                         self.live_bets_peak = numerator
-                    
                     self.live_bets_at_crash = numerator
             except Exception:
                 pass
@@ -1437,10 +1791,12 @@ class AviatorScraper:
                     pass
             self.page = await self.context.new_page()
             await Stealth().apply_stealth_async(self.context)
-            try:
-                self.context.on("websocket", self._on_bluebox_ws)
-            except Exception:
-                pass
+            if not self._ws_context_bound:
+                try:
+                    self.context.on("websocket", self._on_bluebox_ws)
+                    self._ws_context_bound = True
+                except Exception:
+                    pass
             self.page.on("websocket", self._on_bluebox_ws)
             self.page.on("framenavigated", self._on_frame_navigated)
             await self.page.goto(CFG["game_url"], wait_until="domcontentloaded", timeout=60000)
@@ -1547,64 +1903,64 @@ class AviatorScraper:
     async def _poll_dom_payouts_watchdog(self):
         """
         Active DOM Payout Watchdog.
-        Provides a 100% resilient fallback if WebSockets are severed, quiet, or delayed,
-        ensuring the scraper NEVER freezes while the game runs in the browser.
-        When WebSocket is connected and streaming, sleeps quietly to eliminate CDP traffic.
+        Checks fast (0.5s) when WebSocket is silent/disconnected, and gently (2.5s) even
+        when WebSocket is healthy so a missed MutationObserver event never slips by.
         """
-        last_top_multiplier_text = None
+        last_sig = None
         last_observer_recheck = datetime.now()
         consecutive_errors = 0
-        
+
         while self._running:
             try:
                 now = datetime.now()
-                if self.ws_connected and self._last_ws_activity and (now - self._last_ws_activity).total_seconds() < 8.0:
-                    await asyncio.sleep(1.5)
-                    continue
+                ws_healthy = bool(self.ws_connected and self._last_ws_activity and (now - self._last_ws_activity).total_seconds() < 8.0)
+                await asyncio.sleep(2.5 if ws_healthy else 0.5)
 
-                await asyncio.sleep(0.5)
                 if not self.game_frame or self.game_frame.is_detached():
                     await self._find_game_frame()
                     if not self.game_frame or self.game_frame.is_detached():
-                        # Yield during navigation/reconnect rather than spinning at full CPU.
                         await asyncio.sleep(0.5)
                     continue
 
-                top_text = await safe_frame_eval(
-                    self.game_frame,
-                    """() => {
-                        const first = document.querySelector(
-                            '.payouts-block .payout, app-payouts-block .payout, .payouts-wrapper .payout, ' +
-                            '.bubble-multiplier, app-bubble-multiplier, [class*="payout-item"], [class*="bubble-multiplier"] div, ' +
-                            '.bubble-multiplier-wrapper div, .payouts div.payout, [class*="payout"] .bubble-multiplier'
-                        );
-                        return first ? first.innerText.trim() : null;
-                    }""",
-                    default=None
-                )
-
-                if top_text and isinstance(top_text, str):
-                    clean_str = top_text.replace("x", "").strip()
-                    if clean_str != last_top_multiplier_text:
-                        last_top_multiplier_text = clean_str
-                        try:
-                            val = float(clean_str)
-                            if 1.0 <= val <= 1_000_000:
-                                now_check = datetime.now()
-                                if hasattr(self, "_last_dispatched_time") and (now_check - self._last_dispatched_time).total_seconds() < 3.5:
-                                    if hasattr(self, "_last_dispatched_mult") and abs(self._last_dispatched_mult - val) < 0.005:
-                                        continue
-                                self._last_poll_success = datetime.now()
-                                self._last_crash_time = datetime.now()
-                                if not self.round_active:
-                                    time_since_crash = (datetime.now() - (self._last_crash_time or datetime.min)).total_seconds()
-                                    if time_since_crash > 0.8 or not self.ws_connected:
-                                        logger.info(f"⚡ [DOM Watchdog] Detected fresh crash @ {val:.2f}x (WS Connected: {self.ws_connected}). Salvaging round...")
-                                        asyncio.ensure_future(self._salvage_missed_round(val))
-                                else:
-                                    self._dispatch_round_end(val, source="dom_poll_watchdog")
-                        except ValueError:
-                            pass
+                res = await safe_frame_eval(self.game_frame, JS_GET_PAYOUTS_DEDUP, default=None, timeout=2.5)
+                if isinstance(res, dict) and res.get("status") == "success":
+                    vals = res.get("values") or []
+                    sig = str(res.get("sig") or "")
+                    if vals and sig and sig != last_sig:
+                        is_initial = (last_sig is None)
+                        last_sig = sig
+                        if not is_initial:
+                            val = float(vals[0])
+                            now_check = datetime.now()
+                            dom_sig_changed = (sig != self._last_dispatched_dom_sig)
+                            if is_duplicate_crash_event(
+                                crash_val=val,
+                                now=now_check,
+                                last_dispatched_mult=self._last_dispatched_mult,
+                                last_dispatched_time=self._last_dispatched_time,
+                                last_server_round_id=self._last_dispatched_server_round_id,
+                                new_server_round_id=self._current_server_round_id,
+                                dom_sig_changed=dom_sig_changed,
+                                last_dom_sig=self._last_dispatched_dom_sig,
+                                new_dom_sig=sig,
+                            ):
+                                continue
+                            # Save previous crash time BEFORE updating _last_crash_time!
+                            prev_crash_time = self._last_crash_time or datetime.min
+                            time_since_prev_crash = (now_check - prev_crash_time).total_seconds()
+                            self._last_poll_success = now_check
+                            self._last_crash_time = now_check
+                            if not self.round_active:
+                                if time_since_prev_crash > 0.8 or not self.ws_connected or dom_sig_changed:
+                                    logger.info(
+                                        f"⚡ [DOM Watchdog] Detected fresh crash @ {val:.2f}x "
+                                        f"(WS Connected: {self.ws_connected}, prev={time_since_prev_crash:.1f}s). Salvaging round..."
+                                    )
+                                    self._spawn_background(
+                                        self._salvage_missed_round(val, dom_sig=sig, source="dom_poll_watchdog")
+                                    )
+                            else:
+                                self._dispatch_round_end(val, source="dom_poll_watchdog", dom_sig=sig)
 
                 ws_silent = not self.ws_connected or (self._last_ws_activity and (now - self._last_ws_activity).total_seconds() > 30.0)
                 if ws_silent and (now - last_observer_recheck).total_seconds() > 30.0:
@@ -1624,13 +1980,13 @@ class AviatorScraper:
                 await asyncio.sleep(retry_delay)
 
     async def _monitor_player_count(self):
-        while True:
-            await asyncio.sleep(3.0)
-            if not self.round_active or self._cooldown_active:
+        while self._running:
+            await asyncio.sleep(2.0)
+            if not self.round_active:
                 continue
             try:
                 count = await safe_frame_eval(self.game_frame, JS_GET_PLAYER_COUNT, default=0)
-                if count > 0:
+                if count > 0 and self.round_active:
                     if count > self.player_count_peak:
                         self.player_count_peak           = count
                         self.peak_reached                = True
@@ -1642,19 +1998,19 @@ class AviatorScraper:
                 pass
 
     async def _monitor_total_win(self):
-        while True:
-            await asyncio.sleep(3.0)
-            if not self.round_active or self._cooldown_active:
+        while self._running:
+            await asyncio.sleep(2.0)
+            if not self.round_active:
                 continue
             try:
                 val = await safe_frame_eval(self.game_frame, JS_GET_TOTAL_WIN, default=0.0)
-                if val > self.total_win_peak:
+                if self.round_active and val > self.total_win_peak:
                     self.total_win_peak = val
             except Exception:
                 pass
 
     async def _keep_alive(self):
-        while True:
+        while self._running:
             await asyncio.sleep(45)
             try:
                 if self.page:
@@ -1794,6 +2150,7 @@ class AviatorScraper:
 
     def _dump_diagnostics(self, reason: str = "periodic"):
         d = self._diag
+        ic = _JOURNAL.snapshot_counters()
         logger.info(
             f"📊 [DIAG:{reason}] frames={d['frame_selections']} "
             f"validated={d['frame_validations_ok']} "
@@ -1802,6 +2159,10 @@ class AviatorScraper:
             f"ws_frames={d['ws_frames_received']} "
             f"crashes={d['crash_events_dispatched']} "
             f"persisted={d['rounds_persisted']} "
+            f"rec_tail={ic['reconciled_tail']} "
+            f"rec_int={ic['reconciled_interior']} "
+            f"dedup_srv={ic['dedup_blocked_server_id']} "
+            f"same_mult_ok={ic['observer_same_mult_caught']} "
             f"round_active={self.round_active} "
             f"ws_connected={self.ws_connected}"
         )
@@ -2029,6 +2390,8 @@ class AviatorScraper:
             self.playwright = None
 
         self.game_frame = None
+        self._dom_callback_page = None
+        self._ws_context_bound = False
 
         await asyncio.sleep(0.2)
 
@@ -2282,10 +2645,12 @@ class AviatorScraper:
                 logger.error(f"❌ Failed to parse/inject SP_COOKIES_JSON: {e}")
 
         self.page = await self.context.new_page()
-        try:
-            self.context.on("websocket", self._on_bluebox_ws)
-        except Exception:
-            pass
+        if not self._ws_context_bound:
+            try:
+                self.context.on("websocket", self._on_bluebox_ws)
+                self._ws_context_bound = True
+            except Exception:
+                pass
         self.page.on("websocket",       self._on_bluebox_ws)
         self.page.on("framenavigated",  self._on_frame_navigated)
 
@@ -2336,6 +2701,9 @@ class AviatorScraper:
             self._health_task,
             self._live_bets_task,
             self._dom_watchdog_task,
+            self._reconciler_task,
+            self._player_task,
+            self._total_win_task,
             self._heartbeat_task,
             *list(self._background_tasks),
         ]
@@ -2400,12 +2768,13 @@ class AviatorScraper:
                 
                 self._health_task    = asyncio.create_task(self._health_monitor())
                 self._dom_watchdog_task = asyncio.create_task(self._poll_dom_payouts_watchdog())
+                self._reconciler_task = asyncio.create_task(self._continuous_sequence_reconciler())
                 self._keep_alive_task = asyncio.create_task(self._keep_alive())
                 self._live_bets_task = asyncio.create_task(self._monitor_live_bets_counter())
                 self._heartbeat_task  = asyncio.create_task(self._heartbeat_monitor())
                 
-                self._spawn_background(self._monitor_player_count())
-                self._spawn_background(self._monitor_total_win())
+                self._player_task    = asyncio.create_task(self._monitor_player_count())
+                self._total_win_task = asyncio.create_task(self._monitor_total_win())
 
                 if hasattr(self, "betting_manager") and self.betting_manager:
                     try:

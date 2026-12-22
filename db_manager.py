@@ -119,7 +119,10 @@ def rebuild_rounds_from_jsonl(jsonl_paths=None, batch_size=5000) -> int:
                                 rec.get("total_bets_placed"),
                                 rec.get("bets_won"),
                                 rec.get("bets_lost"),
-                                rec.get("crash_detected_source") or rec.get("source") or "JSONL_REBUILD"
+                                rec.get("crash_detected_source") or rec.get("source") or "JSONL_REBUILD",
+                                rec.get("round_event_id") or None,
+                                rec.get("server_round_id") or None,
+                                rec.get("integrity_status") or ("RECONCILED" if rec.get("reconciled_gap") else "LIVE"),
                             ))
                     except Exception:
                         pass
@@ -128,8 +131,8 @@ def rebuild_rounds_from_jsonl(jsonl_paths=None, batch_size=5000) -> int:
                         c.executemany('''INSERT OR IGNORE INTO rounds 
                             (round_number, timestamp, crash_multiplier, round_start_time, round_end_time,
                              duration, player_count_peak, player_count_final, total_bets_placed,
-                             bets_won, bets_lost, source)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', records)
+                             bets_won, bets_lost, source, round_event_id, server_round_id, integrity_status)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', records)
                         conn.commit()
                         imported += len(records)
                         records.clear()
@@ -138,8 +141,8 @@ def rebuild_rounds_from_jsonl(jsonl_paths=None, batch_size=5000) -> int:
                 c.executemany('''INSERT OR IGNORE INTO rounds 
                     (round_number, timestamp, crash_multiplier, round_start_time, round_end_time,
                      duration, player_count_peak, player_count_final, total_bets_placed,
-                     bets_won, bets_lost, source)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', records)
+                     bets_won, bets_lost, source, round_event_id, server_round_id, integrity_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''', records)
                 conn.commit()
                 imported += len(records)
                 records.clear()
@@ -217,8 +220,21 @@ def init_db():
                 total_bets_placed INTEGER,
                 bets_won INTEGER,
                 bets_lost INTEGER,
-                source TEXT
+                source TEXT,
+                round_event_id TEXT,
+                server_round_id TEXT,
+                integrity_status TEXT
             )''')
+
+            # Idempotent migration for existing databases
+            existing_cols = {row[1] for row in c.execute("PRAGMA table_info(rounds)").fetchall()}
+            for col_name, col_type in (
+                ("round_event_id", "TEXT"),
+                ("server_round_id", "TEXT"),
+                ("integrity_status", "TEXT"),
+            ):
+                if col_name not in existing_cols:
+                    c.execute(f"ALTER TABLE rounds ADD COLUMN {col_name} {col_type}")
             
             # Predictions table
             c.execute('''CREATE TABLE IF NOT EXISTS predictions (
@@ -268,6 +284,12 @@ def init_db():
             c.execute('''CREATE INDEX IF NOT EXISTS idx_bets_round ON bets(round_number)''')
             c.execute('''CREATE INDEX IF NOT EXISTS idx_bets_timestamp ON bets(timestamp)''')
             c.execute('''CREATE INDEX IF NOT EXISTS idx_rounds_crash ON rounds(crash_multiplier)''')
+            c.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_rounds_server_round_id
+                         ON rounds(server_round_id)
+                         WHERE server_round_id IS NOT NULL AND server_round_id != '' ''')
+            c.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_rounds_event_id
+                         ON rounds(round_event_id)
+                         WHERE round_event_id IS NOT NULL AND round_event_id != '' ''')
 
             conn.commit()
             logger.info("💾 [SQLite DB] Database initialized successfully (WAL mode enabled) at " + _DB_PATH)
@@ -285,7 +307,7 @@ def init_db():
             logger.error(f"❌ [SQLite DB] Initialization error: {e}")
 
 def insert_round(round_data: dict):
-    """Inserts or updates round details into SQLite with automatic WAL flush."""
+    """Non-destructively inserts a round into SQLite with identity deduplication and WAL flush."""
     global _round_insert_counter
     with _db_lock:
         try:
@@ -295,11 +317,17 @@ def insert_round(round_data: dict):
             mult = round_data.get('crash_multiplier')
             if mult is None:
                 mult = round_data.get('multiplier') or round_data.get('crash')
-            c.execute('''INSERT OR REPLACE INTO rounds 
+            src = round_data.get('crash_detected_source') or round_data.get('source') or 'WS'
+            ev_id = str(round_data.get('round_event_id') or '').strip() or None
+            srv_id = str(round_data.get('server_round_id') or '').strip() or None
+            integrity_status = round_data.get('integrity_status') or (
+                'RECONCILED' if round_data.get('reconciled_gap') or str(src).startswith('reconciled') else 'LIVE'
+            )
+            c.execute('''INSERT OR IGNORE INTO rounds 
                 (round_number, timestamp, crash_multiplier, round_start_time, round_end_time,
                  duration, player_count_peak, player_count_final, total_bets_placed,
-                 bets_won, bets_lost, source)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                 bets_won, bets_lost, source, round_event_id, server_round_id, integrity_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                 (
                     rnum,
                     round_data.get('timestamp') or _utc_now_str(),
@@ -312,7 +340,10 @@ def insert_round(round_data: dict):
                     round_data.get('total_bets_placed'),
                     round_data.get('bets_won'),
                     round_data.get('bets_lost'),
-                    round_data.get('crash_detected_source') or round_data.get('source') or 'WS'
+                    src,
+                    ev_id,
+                    srv_id,
+                    integrity_status,
                 )
             )
             conn.commit()

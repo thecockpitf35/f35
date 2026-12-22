@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from collections import OrderedDict, deque
 from typing import Dict, Any, Generator, List, Optional, Tuple
 
+from dashboard_focus import get_focus_snapshot, mark_active, recommended_poll_interval
 from round_data_store import ROUND_DATA_STORE
 from runtime_paths import PROJECT_ROOT, config_path, rounds_path, status_path
 from security_manager import (
@@ -361,10 +362,106 @@ def check_staleness(sig: dict) -> Tuple[bool, Optional[float]]:
     return age > SIGNAL_STALE_SECONDS, round(age, 2)
 
 
+_STATE_CACHE_LOCK = threading.Lock()
+_STATE_CACHE_SIG: Optional[Tuple[Any, ...]] = None
+_STATE_CACHE_AT: float = 0.0
+_STATE_CACHE_BASE: Optional[Dict[str, Any]] = None
+_STATE_CACHE_MAX_TTL_SEC = 0.8
+
+
+def _file_sig(path: Optional[str]) -> Tuple[Any, int, int]:
+    if not path:
+        return ("", -1, -1)
+    try:
+        st = os.stat(path)
+        return (path, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (path, -1, -1)
+
+
+def _refresh_cached_ages(state: Dict[str, Any], state_path: Optional[str], signal_path: Optional[str]) -> Dict[str, Any]:
+    """Always recompute live signal/status ages so stale BET directives can never appear fresh."""
+    out = dict(state)
+    now_ts = time.time()
+    status_age = None
+    signal_age = None
+    try:
+        if state_path and os.path.isfile(state_path):
+            status_age = round(max(0.0, now_ts - os.path.getmtime(state_path)), 2)
+    except Exception:
+        pass
+    try:
+        if signal_path and os.path.isfile(signal_path):
+            signal_age = round(max(0.0, now_ts - os.path.getmtime(signal_path)), 2)
+    except Exception:
+        pass
+
+    sig = out.get("signal") if isinstance(out.get("signal"), dict) else {}
+    sig_stale, sig_parsed_age = check_staleness(sig)
+    if signal_age is None:
+        signal_age = sig_parsed_age
+    effective_sig_ts = _parse_ts(sig.get("timestamp"))
+    if effective_sig_ts is None and signal_age is not None:
+        effective_sig_ts = now_ts - signal_age
+    sig_fresh = bool(effective_sig_ts is not None and (now_ts - effective_sig_ts) <= SIGNAL_FRESH_SECONDS) if sig else False
+    if not sig_fresh and not sig_stale and effective_sig_ts is None:
+        sig_fresh = bool(out.get("signal_fresh"))
+
+    status_stale = bool(status_age is not None and status_age > 45.0)
+    out["signal_stale"] = sig_stale
+    out["signal_fresh"] = sig_fresh
+    out["signal_age_seconds"] = signal_age
+    out["status_age_seconds"] = status_age
+    out["status_stale"] = status_stale
+    out["timestamp"] = _utc_now_iso(timespec="seconds")
+
+    acct = out.get("account")
+    if isinstance(acct, dict):
+        acct = dict(acct)
+        acct["signal_fresh"] = sig_fresh
+        if status_stale and out.get("data_source") == "live":
+            out["data_source"] = "live_stale"
+            acct["source"] = "live_stale"
+        out["account"] = acct
+    game = out.get("game")
+    if isinstance(game, dict):
+        game = dict(game)
+        game["signal_fresh"] = sig_fresh
+        out["game"] = game
+    return out
+
+
 def build_state() -> Dict[str, Any]:
+    global _STATE_CACHE_SIG, _STATE_CACHE_AT, _STATE_CACHE_BASE
     sim_account.check_midnight_reset()
     state_path = resolve_path(STATE_BASENAME)
     signal_path = resolve_path(SIGNAL_BASENAME)
+    tl_path = resolve_path("tail_lock_alert.json") or resolve_path(os.path.join("analysis_report", "tail_lock_alert.json"))
+    r_path = resolve_path(ROUNDS_REL)
+    sig = (
+        _file_sig(state_path),
+        _file_sig(signal_path),
+        _file_sig(tl_path),
+        _file_sig(r_path),
+    )
+    now_mono = time.monotonic()
+    with _STATE_CACHE_LOCK:
+        if (
+            _STATE_CACHE_BASE is not None
+            and _STATE_CACHE_SIG == sig
+            and (now_mono - _STATE_CACHE_AT) < _STATE_CACHE_MAX_TTL_SEC
+        ):
+            return _refresh_cached_ages(_STATE_CACHE_BASE, state_path, signal_path)
+
+    fresh = _build_state_uncached(state_path, signal_path)
+    with _STATE_CACHE_LOCK:
+        _STATE_CACHE_SIG = sig
+        _STATE_CACHE_AT = time.monotonic()
+        _STATE_CACHE_BASE = fresh
+    return fresh
+
+
+def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str]) -> Dict[str, Any]:
     status = read_json_safe(state_path)
     signal = read_json_safe(signal_path)
     read_err = status.pop("_read_error", None) if isinstance(status, dict) else None
@@ -966,11 +1063,26 @@ def create_app():
                 "count": len(blackbox_buffer),
             })
 
+    @app.route("/api/focus", methods=["GET", "POST"])
+    def api_focus():
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            service = str(data.get("service") or "cockpit").strip().lower()
+            if service not in ("cockpit", "live", "agm"):
+                service = "cockpit"
+            visible = bool(data.get("visible", True))
+            focused = bool(data.get("focused", visible))
+            snap = mark_active(service, visible=visible, focused=focused, force=bool(data.get("force", False)))
+            return jsonify({"ok": True, "focus": snap})
+        return jsonify({"ok": True, "focus": get_focus_snapshot()})
+
     @app.route("/api/events")
     def events_stream():
         def generate() -> Generator[str, None, None]:
             last_sig_time = None
             last_auth_check = 0.0
+            last_emit_mono = 0.0
+            last_push_key = None
             while True:
                 try:
                     now = time.monotonic()
@@ -978,24 +1090,51 @@ def create_app():
                         if not current_user():
                             break
                         last_auth_check = now
-                    payload = _public_telemetry(build_state())
-                    sig = payload.get("signal") or {}
-                    curr_sig_time = sig.get("timestamp")
-                    if curr_sig_time and curr_sig_time != last_sig_time:
-                        last_sig_time = curr_sig_time
-                        record_blackbox_signal(sig)
-                        action = str(sig.get("action") or "").upper()
-                        panel = _i(sig.get("panel"), 1)
-                        event_id = f"{sig.get('round_number', 0)}_{panel}_{curr_sig_time}"
-                        if action == "WIN":
-                            sim_account.process_win(event_id, _f(sig.get("profit"), 0.0), panel=panel)
-                        elif action == "LOSS":
-                            sim_account.process_loss(event_id, _f(sig.get("stake"), 0.0), panel=panel)
-                        payload["sim_account"] = sim_account.to_dict()
-                    yield f"data: {json.dumps(payload)}\n\n"
+                    raw_state = build_state()
+                    last_r = raw_state.get("last_round") or {}
+                    sig_raw = raw_state.get("signal") or {}
+                    push_key = (
+                        raw_state.get("data_source"),
+                        raw_state.get("signal_fresh"),
+                        raw_state.get("signal_stale"),
+                        raw_state.get("status_stale"),
+                        sig_raw.get("timestamp"),
+                        sig_raw.get("action"),
+                        raw_state.get("account", {}).get("last_signal"),
+                        raw_state.get("account", {}).get("last_stake"),
+                        raw_state.get("account", {}).get("balance"),
+                        last_r.get("round_number"),
+                        last_r.get("crash_multiplier"),
+                        raw_state.get("total_rounds"),
+                        bool((raw_state.get("tail_lock") or {}).get("active")),
+                        (raw_state.get("hunter") or {}).get("state"),
+                    )
+                    should_emit = (push_key != last_push_key) or ((now - last_emit_mono) >= 2.0)
+                    if should_emit:
+                        payload = _public_telemetry(raw_state)
+                        sig = payload.get("signal") or {}
+                        curr_sig_time = sig.get("timestamp")
+                        if curr_sig_time and curr_sig_time != last_sig_time:
+                            last_sig_time = curr_sig_time
+                            record_blackbox_signal(sig)
+                            action = str(sig.get("action") or "").upper()
+                            panel = _i(sig.get("panel"), 1)
+                            event_id = f"{sig.get('round_number', 0)}_{panel}_{curr_sig_time}"
+                            if action == "WIN":
+                                sim_account.process_win(event_id, _f(sig.get("profit"), 0.0), panel=panel)
+                            elif action == "LOSS":
+                                sim_account.process_loss(event_id, _f(sig.get("stake"), 0.0), panel=panel)
+                            payload["sim_account"] = sim_account.to_dict()
+                        last_push_key = push_key
+                        last_emit_mono = now
+                        yield f"data: {json.dumps(payload)}\n\n"
+                    else:
+                        # Lightweight SSE comment keepalive avoids unnecessary JSON parsing & React renders
+                        yield ": keepalive\n\n"
                 except Exception as e:
                     yield f"data: {json.dumps({'ok': False, 'error': str(e)})}\n\n"
-                time.sleep(0.5)
+                poll_sleep = recommended_poll_interval("cockpit", 0.35, 1.0, 2.0)
+                time.sleep(poll_sleep)
 
         return Response(stream_with_context(generate()), mimetype="text/event-stream")
 

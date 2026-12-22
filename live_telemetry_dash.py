@@ -7,16 +7,21 @@ import os
 from datetime import datetime
 from typing import Any
 
+import dash
 import plotly.graph_objects as go
-from dash import Dash, Input, Output, dcc, html
+from dash import Dash, Input, Output, State, dcc, html
 
+from dashboard_focus import mark_active, recommended_poll_interval
 from dashboard_server import build_state, read_rounds
+from feed_reliability import local_tz_label, utc_naive_to_local
 from runtime_paths import PROJECT_ROOT
 from security_manager import install_auth, loopback_host
 
 PORT = int(os.environ.get("F35_CHART_LIVE_PORT", "8050"))
 HOST = loopback_host(os.environ.get("F35_DASH_HOST", "127.0.0.1"))
 REFRESH_MS = max(750, int(os.environ.get("F35_LIVE_DASH_REFRESH_MS", "1200")))
+UNFOCUSED_REFRESH_MS = max(REFRESH_MS * 3, 3500)
+_last_render_key: tuple[Any, ...] | None = None
 
 COLORS = {
     "cyan": "#22d3ee",
@@ -74,6 +79,8 @@ install_auth(server, service_name="live-operations", dashboard_port=int(os.envir
 app.layout = html.Div(
     [
         dcc.Interval(id="live-refresh", interval=REFRESH_MS, n_intervals=0),
+        dcc.Store(id="live-visibility-store", data={"visible": True, "focused": True, "seq": 0}),
+        html.Div(id="live-visibility-sink", style={"display": "none"}),
         html.Header(
             [
                 html.Div(
@@ -136,6 +143,50 @@ app.layout = html.Div(
 )
 
 
+app.clientside_callback(
+    f"""
+    function(n) {{
+        var hidden = Boolean(document.hidden);
+        var focused = !hidden && document.hasFocus();
+        if (!window.__f35LiveVisBound) {{
+            window.__f35LiveVisBound = true;
+            window.__f35LiveVisSeq = 0;
+            var notify = function() {{
+                window.__f35LiveVisSeq = (window.__f35LiveVisSeq || 0) + 1;
+                var h = Boolean(document.hidden);
+                var f = !h && document.hasFocus();
+                try {{
+                    var btn = document.getElementById('live-visibility-sink');
+                    if (btn) btn.click();
+                }} catch (e) {{}}
+                return [h, h ? {UNFOCUSED_REFRESH_MS} : (f ? {REFRESH_MS} : {UNFOCUSED_REFRESH_MS})];
+            }};
+            document.addEventListener('visibilitychange', notify);
+            window.addEventListener('focus', notify);
+            window.addEventListener('blur', notify);
+        }}
+        var seq = window.__f35LiveVisSeq || 0;
+        var nextInterval = hidden ? {UNFOCUSED_REFRESH_MS} : (focused ? {REFRESH_MS} : {UNFOCUSED_REFRESH_MS});
+        var prev = window.__f35LiveLastVis || null;
+        var visChanged = !prev || prev.visible !== !hidden || prev.focused !== focused || prev.seq !== seq;
+        var ctrlChanged = !prev || prev.hidden !== hidden || prev.interval !== nextInterval;
+        window.__f35LiveLastVis = {{visible: !hidden, focused: focused, seq: seq, hidden: hidden, interval: nextInterval}};
+        var noUp = window.dash_clientside.no_update;
+        return [
+            ctrlChanged ? hidden : noUp,
+            ctrlChanged ? nextInterval : noUp,
+            visChanged ? {{visible: !hidden, focused: focused, seq: seq}} : noUp,
+        ];
+    }}
+    """,
+    Output("live-refresh", "disabled"),
+    Output("live-refresh", "interval"),
+    Output("live-visibility-store", "data"),
+    Input("live-refresh", "n_intervals"),
+    Input("live-visibility-sink", "n_clicks"),
+)
+
+
 @app.callback(
     Output("feed-status", "children"),
     Output("signal-card", "children"),
@@ -143,8 +194,16 @@ app.layout = html.Div(
     Output("recent-graph", "figure"),
     Output("recent-table", "children"),
     Input("live-refresh", "n_intervals"),
+    Input("live-visibility-store", "data"),
 )
-def refresh_live_view(_n: int):
+def refresh_live_view(_n: int, vis_state: dict[str, Any] | None = None):
+    global _last_render_key
+    vis = vis_state if isinstance(vis_state, dict) else {}
+    is_visible = bool(vis.get("visible", True))
+    is_focused = bool(vis.get("focused", is_visible))
+    mark_active("live", visible=is_visible, focused=is_focused)
+    if not is_visible and _n and _n > 0:
+        return (dash.no_update,) * 5
     try:
         state = build_state()
         account = state.get("account") or {}
@@ -157,8 +216,48 @@ def refresh_live_view(_n: int):
         action_color = COLORS["green"] if action == "BET" else COLORS["amber"] if signal_current else COLORS["red"]
         signal_age = state.get("signal_age_seconds")
         age_text = f"{float(signal_age):.1f}s old" if signal_age is not None else "age unavailable"
+        age_bucket = int(float(signal_age) // 5) if signal_age is not None else -1
         signal_reason = account.get("last_reason") or "No current engine explanation."
         signal_stake = float(account.get("last_stake") or 0.0) if signal_current and action == "BET" else 0.0
+
+        equity = float(account.get("total_equity", account.get("balance", 0.0)) or 0.0)
+        banked = float(account.get("reserved_profits_banked", 0.0) or 0.0)
+        wagerable = float(account.get("wagerable", max(0.0, equity - banked)) or 0.0)
+        profit = float(strategy.get("profit", account.get("daily_profit", 0.0)) or 0.0)
+        mode = "VIRTUAL" if account.get("dry_run", True) else "LIVE"
+        last_round = state.get("last_round") or {}
+        age = state.get("status_age_seconds")
+        status_age_text = f"{float(age):.1f}s" if age is not None else "unknown"
+        warning = state.get("accounting_warning")
+        status_text = f"{state.get('data_source', 'unknown')} · status {status_age_text} · refreshed {datetime.now().strftime('%H:%M:%S')}"
+        if warning:
+            status_text += f" · ACCOUNTING CHECK: {warning}"
+
+        # Skip rebuilding heavy Plotly figure + table DOM when nothing changed.
+        render_key = (
+            action,
+            round(signal_stake, 2),
+            signal_reason,
+            age_bucket if not signal_current else 0,
+            round(equity, 2),
+            round(banked, 2),
+            round(wagerable, 2),
+            round(profit, 2),
+            mode,
+            last_round.get("round_number"),
+            last_round.get("crash_multiplier"),
+            state.get("total_rounds"),
+            state.get("data_source"),
+            warning,
+        )
+        try:
+            trig_id = dash.callback_context.triggered_id
+        except Exception:
+            trig_id = None
+        if _n and _n > 0 and trig_id != "live-visibility-store" and _last_render_key == render_key:
+            return status_text, dash.no_update, dash.no_update, dash.no_update, dash.no_update
+        _last_render_key = render_key
+
         signal_panel = html.Div(
             [
                 html.Div("CURRENT ENGINE DIRECTIVE", style={"fontSize": "11px", "letterSpacing": ".1em", "fontWeight": "700", "color": COLORS["muted"]}),
@@ -174,11 +273,6 @@ def refresh_live_view(_n: int):
             style={"background": COLORS["panel"], "border": f"1px solid {COLORS['border']}", "borderRadius": "12px", "padding": "16px 18px"},
         )
 
-        equity = float(account.get("total_equity", account.get("balance", 0.0)) or 0.0)
-        banked = float(account.get("reserved_profits_banked", 0.0) or 0.0)
-        wagerable = float(account.get("wagerable", max(0.0, equity - banked)) or 0.0)
-        profit = float(strategy.get("profit", account.get("daily_profit", 0.0)) or 0.0)
-        mode = "VIRTUAL" if account.get("dry_run", True) else "LIVE"
         ledger_cards = [
             card(f"{mode} total equity", f"{equity:,.2f} KES", "Includes the banked reserve below", COLORS["green"]),
             card("Banked reserve · subset", f"{banked:,.2f} KES", "Ring-fenced inside total equity", COLORS["amber"]),
@@ -211,26 +305,24 @@ def refresh_live_view(_n: int):
             uirevision="live-round-feed",
         )
 
+        tz_lbl = local_tz_label()
         latest = []
         for record in reversed(rounds[-12:]):
             value = multiplier_value(record)
             if value is None:
                 continue
+            raw_ts = record.get("round_end_time") or record.get("timestamp") or ""
+            local_dt = utc_naive_to_local(raw_ts) if raw_ts else None
+            ts_display = local_dt.strftime("%Y-%m-%d %H:%M:%S") if local_dt is not None else (str(raw_ts) or "—")
             latest.append(html.Tr([
                 html.Td(str(record.get("round_number", "—")), style={"padding": "7px 8px", "borderBottom": f"1px solid {COLORS['border']}"}),
                 html.Td(f"{value:.2f}x", style={"padding": "7px 8px", "borderBottom": f"1px solid {COLORS['border']}", "color": COLORS["green"] if value >= 2 else COLORS["red"]}),
-                html.Td(str(record.get("round_end_time") or record.get("timestamp") or "—"), style={"padding": "7px 8px", "borderBottom": f"1px solid {COLORS['border']}", "fontSize": "10px"}),
+                html.Td(ts_display, style={"padding": "7px 8px", "borderBottom": f"1px solid {COLORS['border']}", "fontSize": "10px"}),
             ]))
         table = html.Table(
-            [html.Thead(html.Tr([html.Th("Round", style={"textAlign": "left"}), html.Th("Result", style={"textAlign": "left"}), html.Th("Time", style={"textAlign": "left"})])), html.Tbody(latest)],
+            [html.Thead(html.Tr([html.Th("Round", style={"textAlign": "left"}), html.Th("Result", style={"textAlign": "left"}), html.Th(f"Time ({tz_lbl})", style={"textAlign": "left"})])), html.Tbody(latest)],
             style={"borderCollapse": "collapse", "width": "100%"},
         )
-        age = state.get("status_age_seconds")
-        status_age_text = f"{float(age):.1f}s" if age is not None else "unknown"
-        warning = state.get("accounting_warning")
-        status_text = f"{state.get('data_source', 'unknown')} · status {status_age_text} · refreshed {datetime.now().strftime('%H:%M:%S')}"
-        if warning:
-            status_text += f" · ACCOUNTING CHECK: {warning}"
         return status_text, signal_panel, ledger_cards, figure, table
     except Exception as exc:
         empty = go.Figure()

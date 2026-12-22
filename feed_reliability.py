@@ -20,7 +20,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 import numpy as np
@@ -195,6 +195,56 @@ class HistoryChunkIndex:
         return pairs
 
 
+def local_tz_label() -> str:
+    """Short local timezone abbreviation (e.g., 'EAT', 'UTC', 'PST')."""
+    try:
+        name = datetime.now().astimezone().tzname()
+        if name:
+            return str(name)
+    except Exception:
+        pass
+    return "local"
+
+
+def utc_naive_to_local(val: Any) -> Optional[datetime]:
+    """
+    Convert a UTC-naive datetime/Timestamp/ISO string (as stored internally by
+    parse_jsonl_record) into a naive local-OS datetime for UI display only.
+    Tz-aware inputs are converted via .astimezone().
+    """
+    if val is None or val == "":
+        return None
+    try:
+        if isinstance(val, pd.Timestamp):
+            dt = val.to_pydatetime()
+        elif isinstance(val, datetime):
+            dt = val
+        else:
+            dt = pd.to_datetime(val).to_pydatetime()
+    except Exception:
+        return None
+    try:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone().replace(tzinfo=None)
+    except Exception:
+        return dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) is not None else dt
+
+
+def utc_naive_to_local_series(series: pd.Series) -> pd.Series:
+    """Vectorized UTC-naive (or tz-aware) pandas Series -> naive local-OS timestamps."""
+    if series is None or series.empty:
+        return series
+    try:
+        local_tz = datetime.now().astimezone().tzinfo
+        ts = pd.to_datetime(series, errors="coerce")
+        if getattr(ts.dt, "tz", None) is None:
+            ts = ts.dt.tz_localize("UTC")
+        return ts.dt.tz_convert(local_tz).dt.tz_localize(None)
+    except Exception:
+        return series
+
+
 def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
     """Fast, fault-tolerant single JSONL line parser."""
     s = line.strip()
@@ -260,7 +310,12 @@ def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
     vol_valid = (raw_bets is not None) and (total_bets_f > 0.0)
     players_valid = (raw_players is not None) and (players_f > 0.0)
 
-    round_id = rec.get("round_id") or rec.get("id")
+    round_id = (
+        rec.get("server_round_id")
+        or rec.get("round_id")
+        or rec.get("id")
+        or rec.get("round_event_id")
+    )
     return {
         "timestamp": dt,
         "ts_ns": int(pd.Timestamp(dt).value),
@@ -348,6 +403,7 @@ class FeedReliabilityEngine:
         stale_after_sec: float = 45.0,
         poll_interval_sec: float = 0.35,
         on_new_records: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
+        poll_interval_provider: Optional[Callable[[], float]] = None,
     ):
         self.jsonl_path = jsonl_path
         self.ring_capacity = max(2000, int(ring_capacity))
@@ -355,6 +411,7 @@ class FeedReliabilityEngine:
         self.stale_after_sec = float(stale_after_sec)
         self.poll_interval_sec = float(poll_interval_sec)
         self.on_new_records = on_new_records
+        self.poll_interval_provider = poll_interval_provider
         self.gap_censor_sec = DEFAULT_GAP_CENSOR_SEC
 
         self.index = HistoryChunkIndex(jsonl_path, chunk_lines=1000)
@@ -374,14 +431,21 @@ class FeedReliabilityEngine:
         self._backoff_sec: float = 0.0
         self._last_error: str = ""
         self._initialized: bool = False
+        self._cached_df: Optional[pd.DataFrame] = None
+        self._cached_df_key: Optional[Tuple[int, int, Optional[int]]] = None
+        self._cached_stats_version: int = -1
+        self._cached_gap_breaks: int = 0
+        self._cached_vol_dropouts: int = 0
 
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        self._wake_event.clear()
         self._thread = threading.Thread(
             target=self._run_loop, name="FeedReliabilityWorker", daemon=True
         )
@@ -389,8 +453,13 @@ class FeedReliabilityEngine:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+
+    def wake(self) -> None:
+        """Interrupt any idle poll sleep so focused tabs read new rounds immediately."""
+        self._wake_event.set()
 
     def _compute_backoff(self, attempt: int) -> float:
         # Exponential backoff with full jitter: [0.5x, 1.0x] of capped exponential delay
@@ -401,18 +470,28 @@ class FeedReliabilityEngine:
 
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
+            # Clear before poll so a wake() arriving mid-poll skips the next sleep.
+            self._wake_event.clear()
             try:
                 self.poll_once()
                 if self._consecutive_errors > 0:
                     self._consecutive_errors = 0
                     self._backoff_sec = 0.0
                     self._last_error = ""
-                self._stop_event.wait(self.poll_interval_sec)
+                wait_sec = self.poll_interval_sec
+                if self.poll_interval_provider is not None:
+                    try:
+                        provided = float(self.poll_interval_provider())
+                        if provided > 0:
+                            wait_sec = provided
+                    except Exception:
+                        wait_sec = self.poll_interval_sec
+                self._wake_event.wait(wait_sec)
             except Exception as exc:
                 self._consecutive_errors += 1
                 self._backoff_sec = self._compute_backoff(self._consecutive_errors)
                 self._last_error = str(exc)
-                self._stop_event.wait(self._backoff_sec)
+                self._wake_event.wait(self._backoff_sec)
 
     def poll_once(self) -> int:
         """
@@ -621,8 +700,10 @@ class FeedReliabilityEngine:
             last_r_idx = int(self._records[-1].get("round_idx", 0)) if recs_len else 0
         except Exception:
             last_r_idx = 0
-        gap_breaks = sum(1 for r in self._records if r.get("is_gap_break")) if recs_len else 0
-        vol_dropouts = sum(1 for r in self._records if not r.get("vol_valid", True)) if recs_len else 0
+        if self._cached_stats_version != self._version:
+            self._cached_gap_breaks = sum(1 for r in self._records if r.get("is_gap_break")) if recs_len else 0
+            self._cached_vol_dropouts = sum(1 for r in self._records if not r.get("vol_valid", True)) if recs_len else 0
+            self._cached_stats_version = self._version
         return FeedHealth(
             state=state,
             total_indexed_rows=self.index.total_lines,
@@ -637,8 +718,8 @@ class FeedReliabilityEngine:
             dedup_dropped=self.dedup.dedup_dropped,
             reordered_count=self.dedup.reordered_count,
             last_error=self._last_error,
-            gap_breaks_in_window=gap_breaks,
-            vol_dropout_count=vol_dropouts,
+            gap_breaks_in_window=self._cached_gap_breaks,
+            vol_dropout_count=self._cached_vol_dropouts,
         )
 
     def get_health(self) -> FeedHealth:
@@ -656,23 +737,29 @@ class FeedReliabilityEngine:
 
     def get_dataframe_snapshot(self, tail_n: Optional[int] = None) -> Tuple[pd.DataFrame, int]:
         """
-        Return a clean, copy-isolated DataFrame snapshot and its state version.
-        Constructs the DataFrame outside `_lock` so background feed polling never stalls UI reads.
+        Return a version-cached DataFrame snapshot and its state version.
+        Reuses the built DataFrame whenever `(version, generation, tail_n)` is unchanged
+        so frequent UI callbacks never rebuild/reparse thousands of rows unnecessarily.
+        Callers must treat the returned DataFrame as read-only.
         """
         with self._lock:
             version = self._version
+            generation = self._generation
             base_idx = self._loaded_start_row
+            cache_key = (version, generation, tail_n)
+            if self._cached_df is not None and self._cached_df_key == cache_key:
+                return self._cached_df, version
             if not self._records:
-                return (
-                    pd.DataFrame(
-                        columns=[
-                            "timestamp", "crash", "total_bets", "players",
-                            "vol_valid", "players_valid", "gap_sec", "is_gap_break",
-                            "session_id", "round_idx",
-                        ]
-                    ),
-                    version,
+                empty_df = pd.DataFrame(
+                    columns=[
+                        "timestamp", "crash", "total_bets", "players",
+                        "vol_valid", "players_valid", "gap_sec", "is_gap_break",
+                        "session_id", "round_idx",
+                    ]
                 )
+                self._cached_df = empty_df
+                self._cached_df_key = cache_key
+                return empty_df, version
             items = list(self._records)
 
         if tail_n is not None and tail_n > 0 and len(items) > tail_n:
@@ -682,4 +769,8 @@ class FeedReliabilityEngine:
         df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
         if "round_idx" not in df.columns:
             df["round_idx"] = np.arange(base_idx + 1, base_idx + 1 + len(df), dtype=np.int64)
+        with self._lock:
+            if self._version == version and self._generation == generation:
+                self._cached_df = df
+                self._cached_df_key = cache_key
         return df, version

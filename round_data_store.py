@@ -169,11 +169,25 @@ class RoundDataStore:
         except OSError as exc:
             self._error = str(exc)
 
+    def _resolve_cached(self, path: str | os.PathLike[str]) -> str:
+        raw = os.fspath(path)
+        cached = getattr(self, "_resolved_cache", None)
+        if cached is None:
+            cached = {}
+            self._resolved_cache = cached
+        resolved = cached.get(raw)
+        if resolved is None:
+            resolved = str(Path(raw).expanduser().resolve())
+            if len(cached) > 32:
+                cached.clear()
+            cached[raw] = resolved
+        return resolved
+
     def snapshot(self, path: str | os.PathLike[str] | None, limit: int = 100) -> dict[str, Any]:
         with self._lock:
             if not path:
                 return {"rounds": [], "total": 0, "total_known": True, "counting": False, "malformed": 0, "error": None}
-            resolved = str(Path(path).expanduser().resolve())
+            resolved = self._resolve_cached(path)
             try:
                 stat = os.stat(resolved)
                 if not os.path.isfile(resolved):
@@ -195,9 +209,15 @@ class RoundDataStore:
                 self._read_appends(resolved, size)
                 self._size, self._mtime_ns = size, mtime_ns
 
-            records = list(self._tail)
-            if limit > 0:
-                records = records[-limit:]
+            tail_len = len(self._tail)
+            if limit > 0 and tail_len > limit:
+                if limit == 1:
+                    records = [self._tail[-1]]
+                else:
+                    # Copy only the requested tail slice instead of all max_tail records.
+                    records = [self._tail[i] for i in range(tail_len - limit, tail_len)]
+            else:
+                records = list(self._tail)
             return {
                 "rounds": records,
                 "total": self._total if self._total_known else None,

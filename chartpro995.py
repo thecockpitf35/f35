@@ -24,7 +24,13 @@ from security_manager import allowed_roles, install_auth, loopback_host
 
 HOST = loopback_host(os.environ.get("F35_DASH_HOST", "127.0.0.1"))
 
-from feed_reliability import FeedReliabilityEngine
+from dashboard_focus import mark_active as _mark_focus_active, recommended_poll_interval as _recommended_poll_interval
+from feed_reliability import (
+    FeedReliabilityEngine,
+    local_tz_label,
+    utc_naive_to_local,
+    utc_naive_to_local_series,
+)
 from chart_indicators import (
     compute_sma,
     compute_ema,
@@ -457,6 +463,20 @@ _state = {
     "_session_anchor_round_idx": 0,
 }
 
+_AGM_REFRESH_MS_BASE = REFRESH_INTERVAL_MS
+_AGM_HEAVY_MS_BASE = HEAVY_REFRESH_MS
+_AGM_REFRESH_MS_UNFOCUSED = max(_AGM_REFRESH_MS_BASE * 3, 4500)
+_AGM_HEAVY_MS_UNFOCUSED = max(_AGM_HEAVY_MS_BASE * 3, 15000)
+
+
+def _agm_poll_interval() -> float:
+    return _recommended_poll_interval("agm", 0.35, 1.25, 2.5)
+
+
+def _view_allows(view_name: Optional[str], allowed: tuple[str, ...]) -> bool:
+    return (view_name or "all") in allowed
+
+
 _drawing_store = DrawingStore(os.path.join(SAVE_DIR, "chart_drawings.json"))
 _feed_engine = FeedReliabilityEngine(
     jsonl_path=JSONL_PATH,
@@ -464,6 +484,7 @@ _feed_engine = FeedReliabilityEngine(
     initial_tail_rows=4000,
     stale_after_sec=STALE_AFTER_SECONDS,
     poll_interval_sec=0.35,
+    poll_interval_provider=_agm_poll_interval,
 )
 _NET_GUARDIAN = (
     NetworkGuardian(
@@ -5367,7 +5388,7 @@ app.layout = html.Div([
             ], style={"margin": "12px", "width": "180px"}),
         ], style={"display": "flex", "flexWrap": "wrap", "justifyContent": "center", "padding": "0 16px", "gap": "10px"}),
 
-        dcc.Graph(id="crash-graph", style={"height": "78vh"},
+        dcc.Graph(id="crash-graph", responsive=True, style={"height": "78vh", "width": "100%"},
                   config={"displayModeBar": True, "scrollZoom": True, "edits": {"shapePosition": True}}),
         html.Hr(id="hr-2", style={"margin": "16px 0"}),
     ], id="sec-chart", style={"display": "block"}),
@@ -5597,6 +5618,8 @@ app.layout = html.Div([
     dcc.Interval(id="splash-interval", interval=400, n_intervals=0, max_intervals=35),
     dcc.Interval(id="interval", interval=REFRESH_INTERVAL_MS, n_intervals=0),
     dcc.Interval(id="interval-heavy", interval=HEAVY_REFRESH_MS, n_intervals=0),
+    dcc.Store(id="agm-visibility-store", data={"visible": True, "focused": True, "seq": 0}),
+    html.Div(id="agm-visibility-sink", style={"display": "none"}),
     dcc.Store(id="tail-lock-store", data={"active": False, "seq": 0}),
     html.Div(
         id="tail-lock-overlay",
@@ -6076,6 +6099,85 @@ def toggle_dashboard_view(view):
         show if v == "agm_nro" else hide,
         show if v == "dist" else hide,
     )
+
+
+app.clientside_callback(
+    f"""
+    function(nFast, nClicks, viewMode) {{
+        var hidden = Boolean(document.hidden);
+        var focused = !hidden && document.hasFocus();
+        if (!window.__f35AgmVisBound) {{
+            window.__f35AgmVisBound = true;
+            window.__f35AgmVisSeq = 0;
+            var notify = function() {{
+                window.__f35AgmVisSeq = (window.__f35AgmVisSeq || 0) + 1;
+                try {{
+                    var btn = document.getElementById('agm-visibility-sink');
+                    if (btn) btn.click();
+                }} catch (e) {{}}
+            }};
+            document.addEventListener('visibilitychange', notify);
+            window.addEventListener('focus', notify);
+            window.addEventListener('blur', notify);
+        }}
+        var seq = window.__f35AgmVisSeq || 0;
+        var prev = window.__f35AgmLastVis || null;
+        var visChanged = !prev || prev.visible !== !hidden || prev.focused !== focused || prev.seq !== seq;
+        var viewChanged = (window.__f35AgmLastView !== undefined) && (window.__f35AgmLastView !== viewMode);
+        window.__f35AgmLastView = viewMode;
+        if (visChanged && !hidden && prev && !prev.visible) {{
+            setTimeout(function() {{ try {{ window.dispatchEvent(new Event('resize')); }} catch (e) {{}} }}, 120);
+        }} else if (viewChanged && !hidden) {{
+            setTimeout(function() {{ try {{ window.dispatchEvent(new Event('resize')); }} catch (e) {{}} }}, 120);
+        }}
+        window.__f35AgmLastVis = {{visible: !hidden, focused: focused, seq: seq}};
+
+        var fastMs = hidden ? {_AGM_REFRESH_MS_UNFOCUSED} : (focused ? {_AGM_REFRESH_MS_BASE} : {_AGM_REFRESH_MS_UNFOCUSED});
+        var heavyMs = hidden ? {_AGM_HEAVY_MS_UNFOCUSED} : (focused ? {_AGM_HEAVY_MS_BASE} : {_AGM_HEAVY_MS_UNFOCUSED});
+        var noUp = window.dash_clientside.no_update;
+        var prevCtrl = window.__f35AgmLastCtrl || null;
+        var ctrlChanged = !prevCtrl || prevCtrl[0] !== hidden || prevCtrl[1] !== fastMs || prevCtrl[2] !== heavyMs;
+        window.__f35AgmLastCtrl = [hidden, fastMs, heavyMs];
+        return [
+            ctrlChanged ? hidden : noUp,
+            ctrlChanged ? hidden : noUp,
+            ctrlChanged ? fastMs : noUp,
+            ctrlChanged ? heavyMs : noUp,
+            visChanged ? {{visible: !hidden, focused: focused, seq: seq}} : noUp,
+        ];
+    }}
+    """,
+    [
+        Output("interval", "disabled"),
+        Output("interval-heavy", "disabled"),
+        Output("interval", "interval"),
+        Output("interval-heavy", "interval"),
+        Output("agm-visibility-store", "data"),
+    ],
+    [
+        Input("interval", "n_intervals"),
+        Input("agm-visibility-sink", "n_clicks"),
+        Input("dashboard-view-select", "value"),
+    ],
+)
+
+
+@app.callback(
+    Output("agm-visibility-sink", "title"),
+    Input("agm-visibility-store", "data"),
+)
+def _report_agm_focus(vis_state):
+    vis = vis_state if isinstance(vis_state, dict) else {}
+    is_visible = bool(vis.get("visible", True))
+    is_focused = bool(vis.get("focused", is_visible))
+    _mark_focus_active("agm", visible=is_visible, focused=is_focused)
+    if is_visible and is_focused:
+        try:
+            _feed_engine.wake()
+            _feed_engine.poll_once()
+        except Exception:
+            pass
+    return dash.no_update
 
 
 @app.callback(
@@ -6577,7 +6679,9 @@ def render_guide_tabs_content(tab_name, theme):
                 ts = err.get("timestamp", "")
                 if ts:
                     try:
-                        ts = datetime.fromisoformat(ts).strftime("%H:%M:%S")
+                        local_err_dt = utc_naive_to_local(ts)
+                        if local_err_dt is not None:
+                            ts = local_err_dt.strftime("%H:%M:%S")
                     except Exception:
                         pass
                 p_idx = err.get("panel_index", "-1")
@@ -6759,13 +6863,14 @@ def render_guide_tabs_content(tab_name, theme):
 
 @app.callback(
     Output("status-bar", "children"),
-    [Input("interval", "n_intervals"), Input("theme-store", "data")],
+    [Input("interval", "n_intervals"), Input("theme-store", "data"), Input("agm-visibility-store", "data")],
 )
-def update_status(n, theme):
+def update_status(n, theme, _vis=None):
     t = _get_theme(theme)
     df = refresh_data()
     h = _feed_engine.get_health_fast()
     now = datetime.now()
+    tz_lbl = local_tz_label()
     if df.empty:
         return html.Span(f"⏳ Waiting for crash log file at {os.path.basename(JSONL_PATH)}...",
                           style={"color": t["subtext"], "fontWeight": "bold"})
@@ -6779,10 +6884,9 @@ def update_status(n, theme):
 
     data_clock = "—"
     try:
-        data_ts = pd.Timestamp(df["timestamp"].iloc[-1]).to_pydatetime()
-        if getattr(data_ts, "tzinfo", None) is not None:
-            data_ts = data_ts.astimezone().replace(tzinfo=None)
-        data_clock = data_ts.strftime("%H:%M:%S")
+        local_data_ts = utc_naive_to_local(df["timestamp"].iloc[-1])
+        if local_data_ts is not None:
+            data_clock = local_data_ts.strftime("%H:%M:%S")
     except Exception:
         pass
     age_txt = f"{h.last_data_age_sec:.0f}s ago" if h.last_data_age_sec >= 0 else "age?"
@@ -6794,8 +6898,8 @@ def update_status(n, theme):
         f"Latest: {float(df['crash'].iloc[-1]):.2f}x | ",
         f"Dedup: {h.dedup_dropped} | ",
         f"Gaps: {gap_cnt} · VolDrop: {vdrop_cnt} | ",
-        f"Data: {data_clock} ({age_txt}) | ",
-        f"UI: {now.strftime('%H:%M:%S')}",
+        f"Data: {data_clock} {tz_lbl} ({age_txt}) | ",
+        f"UI: {now.strftime('%H:%M:%S')} {tz_lbl}",
     ], style={"color": t["text"]})
 
 
@@ -6957,9 +7061,9 @@ def _sync_shtc_and_guardian(df: pd.DataFrame) -> None:
 
 @app.callback(
     Output("counters-row", "children"),
-    [Input("interval", "n_intervals"), Input("theme-store", "data")],
+    [Input("interval", "n_intervals"), Input("theme-store", "data"), Input("agm-visibility-store", "data")],
 )
-def update_counters(n, theme):
+def update_counters(n, theme, _vis=None):
     if not _COUNTERS_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
@@ -6968,8 +7072,15 @@ def update_counters(n, theme):
         last_r_idx = int(df["round_idx"].iloc[-1]) if (not df.empty and "round_idx" in df.columns) else len(df)
         cache_key = (len(df), last_r_idx, last_row_ts, theme)
 
+        try:
+            trig_id = dash.callback_context.triggered_id
+        except Exception:
+            trig_id = None
+
         with _cache_lock:
             if "update_counters" in _callback_cache and _callback_cache["update_counters"].get("key") == cache_key:
+                if n and n > 0 and trig_id != "agm-visibility-store":
+                    return dash.no_update
                 return _callback_cache["update_counters"]["value"]
 
         if not df.empty:
@@ -7004,10 +7115,15 @@ def update_counters(n, theme):
 
 @app.callback(
     Output("shtc-residuals-panel", "children"),
-    [Input("interval-heavy", "n_intervals"), Input("theme-store", "data")],
+    [Input("interval", "n_intervals"),
+     Input("theme-store", "data"),
+     Input("dashboard-view-select", "value"),
+     Input("agm-visibility-store", "data")],
 )
-def update_shtc_residuals(n, theme):
-    """SHTC residual table — canonical round_idx synced with TopCard counters."""
+def update_shtc_residuals(n, theme, view_mode="all", _vis=None):
+    """SHTC residual table — canonical round_idx synced in lockstep with TopCard counters."""
+    if not _view_allows(view_mode, ("all", "chart_focus", "counters_shtc")):
+        return dash.no_update
     if not _HEAVY_CB_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
@@ -7018,6 +7134,18 @@ def update_shtc_residuals(n, theme):
         border = t.get("border", "#333")
 
         df = refresh_data()
+        last_r_idx = int(df["round_idx"].iloc[-1]) if (df is not None and not df.empty and "round_idx" in df.columns) else (len(df) if df is not None else 0)
+        shtc_cache_key = (_feed_engine.get_version(), len(df) if df is not None else 0, last_r_idx, theme)
+        try:
+            trig_id = dash.callback_context.triggered_id
+        except Exception:
+            trig_id = None
+        with _cache_lock:
+            cached_shtc = _callback_cache.get("update_shtc_residuals")
+            if cached_shtc is not None and cached_shtc.get("key") == shtc_cache_key:
+                if n and n > 0 and trig_id not in ("dashboard-view-select", "agm-visibility-store"):
+                    return dash.no_update
+                return cached_shtc["value"]
         if _SHTC is not None and df is not None and not df.empty:
             _sync_shtc_and_guardian(df)
             try:
@@ -7128,7 +7256,10 @@ def update_shtc_residuals(n, theme):
             f"live_dry == TopCard Below.{guard_note}{cal_note}{wave_note}",
             style={"fontSize": "11px", "color": sub, "textAlign": "center", "marginTop": "6px"},
         )
-        return html.Div([table, note])
+        val = html.Div([table, note])
+        with _cache_lock:
+            _callback_cache["update_shtc_residuals"] = {"key": shtc_cache_key, "value": val}
+        return val
     except Exception as exc:
         return html.Div(f"SHTC panel error: {exc}", style={"color": "#f66", "padding": "8px", "fontSize": "12px"})
     finally:
@@ -7218,13 +7349,17 @@ def handle_chart_drawing_interaction(click_data, relayout_data, undo_clicks, cle
      Input("y-scale-mode", "value"),
      Input("vol-compare-mode", "value"),
      Input("drawing-version-store", "data"),
-     Input("theme-store", "data")],
+     Input("theme-store", "data"),
+     Input("dashboard-view-select", "value"),
+     Input("agm-visibility-store", "data")],
     [State("crash-graph", "relayoutData")],
 )
 def update_chart(n, threshold, indicators, ma_period, rsi_period, macd_fast, macd_slow,
                   macd_signal, bb_period, bb_std, vol_ma_period, players_ma_period,
                   tracked_ma_period, points_limit, axis_mode, y_scale_mode,
-                  vol_compare_mode, drawing_ver, theme, relayout_data):
+                  vol_compare_mode, drawing_ver, theme, view_mode, _vis, relayout_data):
+    if not _view_allows(view_mode, ("all", "chart_focus", "chart_only")):
+        return dash.no_update
     if not _CHART_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
@@ -7280,9 +7415,16 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
         theme,
     )
 
+    try:
+        trig_id = dash.callback_context.triggered_id
+    except Exception:
+        trig_id = None
+
     with _cache_lock:
         if "update_chart" in _callback_cache and _callback_cache["update_chart"].get("key") == cache_key:
-            return dash.no_update if n and n > 0 else _callback_cache["update_chart"]["value"]
+            if n and n > 0 and trig_id not in ("dashboard-view-select", "agm-visibility-store"):
+                return dash.no_update
+            return _callback_cache["update_chart"]["value"]
 
     t = _get_theme(theme)
     try:
@@ -7385,10 +7527,12 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
         plot_idx = df_plot.index
 
         use_index_axis = (axis_mode or "index") == "index"
+        local_ts = utc_naive_to_local_series(df_plot["timestamp"])
+        tz_lbl = local_tz_label()
         x_vals = df_plot["round_idx"] if (use_index_axis and "round_idx" in df_plot.columns) else (
-            np.arange(len(df_plot)) if use_index_axis else df_plot["timestamp"]
+            np.arange(len(df_plot)) if use_index_axis else local_ts
         )
-        ts_text = df_plot["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S").tolist()
+        ts_text = local_ts.dt.strftime(f"%Y-%m-%d %H:%M:%S {tz_lbl}").tolist()
 
         price_row = row_of["price"]
         show_markers = len(df_plot) <= 350
@@ -7404,7 +7548,7 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
 
         fig.add_hline(y=threshold, line=dict(color=t["down"], dash="dash", width=1.2),
                        annotation_text=f"Target {threshold}x",
-                       annotation_position="top left", row=price_row, col=1)
+                       annotation_position="top right", row=price_row, col=1)
 
         if ma_full is not None:
             fig.add_trace(go.Scattergl(
@@ -7526,7 +7670,15 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
             tracked_df = compute_tracked_numbers(df_calc, threshold)
             if not tracked_df.empty:
                 tracked_display = tracked_df.tail(min(len(tracked_df), display_limit))
-                tx_vals = tracked_display["timestamp"]
+                if use_index_axis:
+                    if "round_idx" in tracked_display.columns:
+                        tx_vals = tracked_display["round_idx"]
+                    elif "round_idx" in df_calc.columns:
+                        tx_vals = df_calc.loc[tracked_display.index, "round_idx"]
+                    else:
+                        tx_vals = np.arange(len(tracked_display))
+                else:
+                    tx_vals = utc_naive_to_local_series(tracked_display["timestamp"])
                 if "TRACKED" in indicators:
                     fig.add_trace(go.Scatter(
                         x=tx_vals, y=tracked_display["tracked"],
@@ -7588,26 +7740,51 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
         ]
 
         # Highlighted latest value pill on right Y-axis (TradingView style)
+        # Note: Plotly log10 axes expect annotation y-coordinates in log10 units.
+        y_type = "log" if (y_scale_mode or "log") == "log" else "linear"
         last_crash = float(df_plot["crash"].iloc[-1])
         if not math.isfinite(last_crash):
             last_crash = 1.0
         pill_col = t["up"] if last_crash >= threshold else t["down"]
+        pill_y = math.log10(max(last_crash, 1e-6)) if y_type == "log" else last_crash
         draw_annots.append(dict(
-            x=1.0, xref="paper", y=last_crash, yref="y",
+            x=1.0, xref="paper", y=pill_y, yref="y",
             text=f" {last_crash:.2f}x ", showarrow=False, xanchor="left",
             font=dict(size=11, color="#ffffff", family="monospace"),
             bgcolor=pill_col, borderpad=3,
         ))
 
+        # Detect whether user is actively zoomed into a sub-range vs stuck on a stale/wider range.
+        user_zoomed = False
+        stale_range = False
+        if use_index_axis and len(df_plot) >= 2:
+            lo_x = float(x_min_val)
+            hi_x = float(x_max_val)
+            span_x = max(1.0, hi_x - lo_x)
+            pad_x = max(1.0, span_x * 0.01)
+            if isinstance(relayout_data, dict):
+                rx0 = relayout_data.get("xaxis.range[0]")
+                rx1 = relayout_data.get("xaxis.range[1]")
+                if rx0 is not None and rx1 is not None:
+                    try:
+                        fx0, fx1 = float(rx0), float(rx1)
+                        if fx1 > hi_x + max(5.0, span_x * 0.05) or fx0 < lo_x - max(5.0, span_x * 0.05):
+                            stale_range = True
+                        elif (fx1 - fx0) < span_x * 0.98 and fx1 > lo_x and fx0 < hi_x:
+                            user_zoomed = True
+                    except (TypeError, ValueError):
+                        stale_range = False
+
         # Keep uirevision constant across live ticks (preserving cursor-anchored scrollZoom),
-        # while changing when range preset, axis mode, or y-scale toggles explicitly.
-        ui_rev = f"keep-{points_limit}-{axis_mode}-{y_scale_mode}"
+        # while changing when range preset, axis mode, y-scale toggles, or a stale wider range occurs.
+        ui_rev = f"keep-{points_limit}-{axis_mode}-{y_scale_mode}{'-fit' if stale_range else ''}"
 
         fig.update_layout(
             title=dict(
                 text=f"Live Multiplier Feed — {len(df_display):,} rounds (rendered {len(df_plot):,} pts)",
                 font=dict(size=14, color=t["text"]),
             ),
+            autosize=True,
             template=t["template"],
             paper_bgcolor=t["panel_bg"],
             plot_bgcolor=t["panel_bg"],
@@ -7616,7 +7793,7 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
             hoverlabel=dict(bgcolor=t["panel_bg"], font=dict(color=t["text"]), bordercolor=t["border"]),
             legend=dict(x=0.01, y=0.99, bgcolor="rgba(0,0,0,0)", font=dict(color=t["text"], size=10),
                         bordercolor=t["border"], borderwidth=1),
-            margin=dict(l=20, r=72, t=54, b=40),
+            margin=dict(l=20, r=76, t=54, b=40),
             barmode="overlay",
             uirevision=ui_rev,
             shapes=draw_shapes + existing_shapes,
@@ -7654,21 +7831,27 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
                 ),
                 row=1, col=1,
             )
-            fig.update_xaxes(title_text="Timeline", tickformat="%H:%M:%S", row=n_rows, col=1)
+            fig.update_xaxes(title_text=f"Timeline ({tz_lbl})", tickformat="%H:%M:%S", row=n_rows, col=1)
         else:
-            # Show clean timestamp labels mapped onto compressed round indices
+            # Show clean local timestamp labels mapped onto compressed round indices
             n_ticks = min(8, len(df_plot))
+            xaxis_bottom_kwargs: Dict[str, Any] = {
+                "title_text": f"Round Index (Gap-Compressed Timeline · {tz_lbl})",
+                "row": n_rows,
+                "col": 1,
+            }
             if n_ticks >= 2:
                 tick_pos = np.linspace(0, len(df_plot) - 1, n_ticks, dtype=int)
                 tick_vals = [int(x_vals.iloc[i] if hasattr(x_vals, "iloc") else x_vals[i]) for i in tick_pos]
-                tick_text = [df_plot["timestamp"].iloc[i].strftime("%m-%d %H:%M") for i in tick_pos]
-                fig.update_xaxes(
-                    title_text="Round Index (Gap-Compressed Timeline)",
-                    tickmode="array", tickvals=tick_vals, ticktext=tick_text,
-                    row=n_rows, col=1,
-                )
+                tick_text = [local_ts.iloc[i].strftime("%m-%d %H:%M") for i in tick_pos]
+                xaxis_bottom_kwargs.update(tickmode="array", tickvals=tick_vals, ticktext=tick_text)
+                if not user_zoomed:
+                    lo_x = float(x_min_val)
+                    hi_x = float(x_max_val)
+                    pad_x = max(1.0, (hi_x - lo_x) * 0.01)
+                    xaxis_bottom_kwargs.update(range=[lo_x, hi_x + pad_x], autorange=False)
+            fig.update_xaxes(**xaxis_bottom_kwargs)
 
-        y_type = "log" if (y_scale_mode or "log") == "log" else "linear"
         price_yaxis_kwargs = dict(
             title_text="Multiplier", type=y_type, side="right",
             title_font=dict(color=t["text"]), tickfont=dict(color=t["text"]),
@@ -7696,9 +7879,11 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
 @app.callback(
     Output("stats-div", "children"),
     [Input("interval-heavy", "n_intervals"), Input("stats-threshold", "value"),
-     Input("theme-store", "data")],
+     Input("theme-store", "data"), Input("dashboard-view-select", "value")],
 )
-def update_stats_callback(n, threshold, theme):
+def update_stats_callback(n, threshold, theme, view_mode="all"):
+    if not _view_allows(view_mode, ("all", "stats_binary")):
+        return dash.no_update
     if not _STATS_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
@@ -7715,7 +7900,7 @@ def _update_stats_impl(n, threshold, theme):
 
     with _cache_lock:
         if "update_stats_callback" in _callback_cache and _callback_cache["update_stats_callback"].get("key") == cache_key:
-            return _callback_cache["update_stats_callback"]["value"]
+            return dash.no_update if (n and n > 0) else _callback_cache["update_stats_callback"]["value"]
 
     t = _get_theme(theme)
     if df.empty:
@@ -7756,9 +7941,11 @@ def _update_stats_impl(n, threshold, theme):
 @app.callback(
     Output("binary-div", "children"),
     [Input("interval-heavy", "n_intervals"), Input("binary-threshold", "value"),
-     Input("theme-store", "data")],
+     Input("theme-store", "data"), Input("dashboard-view-select", "value")],
 )
-def update_binary_callback(n, threshold, theme):
+def update_binary_callback(n, threshold, theme, view_mode="all"):
+    if not _view_allows(view_mode, ("all", "stats_binary")):
+        return dash.no_update
     if not _BINARY_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
@@ -7775,7 +7962,7 @@ def _update_binary_impl(n, threshold, theme):
 
     with _cache_lock:
         if "update_binary_callback" in _callback_cache and _callback_cache["update_binary_callback"].get("key") == cache_key:
-            return _callback_cache["update_binary_callback"]["value"]
+            return dash.no_update if (n and n > 0) else _callback_cache["update_binary_callback"]["value"]
 
     t = _get_theme(theme)
     if df.empty:
@@ -7820,9 +8007,12 @@ def _update_binary_impl(n, threshold, theme):
     [Input("interval-heavy", "n_intervals"),
      Input("advisor-threshold", "value"),
      Input("advisor-strategy", "value"),
-     Input("theme-store", "data")],
+     Input("theme-store", "data"),
+     Input("dashboard-view-select", "value")],
 )
-def update_advisor_callback(n, threshold, strategy, theme):
+def update_advisor_callback(n, threshold, strategy, theme, view_mode="all"):
+    if not _view_allows(view_mode, ("all", "advisor")):
+        return dash.no_update, dash.no_update
     if not _ADVISOR_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update, dash.no_update
     try:
@@ -7839,6 +8029,8 @@ def _update_advisor_impl(n, threshold, strategy, theme):
 
     with _cache_lock:
         if "update_advisor_callback" in _callback_cache and _callback_cache["update_advisor_callback"].get("key") == cache_key:
+            if n and n > 0:
+                return dash.no_update, dash.no_update
             res = _callback_cache["update_advisor_callback"]["value"]
             return res[0], res[1]
 
@@ -8039,11 +8231,12 @@ def theme_hr_agm(theme):
      Output("agm-signal-box",  "style"),
      Output("agm-last15",      "children"),
      Output("agm-status-div",  "children")],
-    [Input("interval",         "n_intervals"),
-     Input("agm-mode-store",   "data"),
-     Input("theme-store",      "data")],
+    [Input("interval",             "n_intervals"),
+     Input("agm-mode-store",       "data"),
+     Input("theme-store",          "data"),
+     Input("agm-visibility-store", "data")],
 )
-def update_agm(n, agm_mode, theme):
+def update_agm(n, agm_mode, theme, _vis=None):
     if not _AGM_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update, dash.no_update, dash.no_update, dash.no_update
     try:
@@ -8128,8 +8321,15 @@ def _update_agm_impl(n, agm_mode, theme):
     last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
     cache_key = (_state.get("_last_agm_round_idx", 0), last_row_ts, agm_mode, theme)
 
+    try:
+        trig_id = dash.callback_context.triggered_id
+    except Exception:
+        trig_id = None
+
     with _cache_lock:
         if "update_agm" in _callback_cache and _callback_cache["update_agm"].get("key") == cache_key:
+            if n and n > 0 and trig_id != "agm-visibility-store":
+                return dash.no_update, dash.no_update, dash.no_update, dash.no_update
             res = _callback_cache["update_agm"]["value"]
             return res[0], res[1], res[2], res[3]
 
@@ -8479,6 +8679,10 @@ def save_csv(n):
     if not _CSV_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update
     try:
+        cur_ver = _feed_engine.get_version()
+        if n and n > 0 and _state.get("_last_csv_feed_ver") == cur_ver:
+            return dash.no_update
+        _state["_last_csv_feed_ver"] = cur_ver
         df = refresh_data()
         if df.empty:
             return ""
@@ -8564,9 +8768,12 @@ def download_script_callback(n_clicks):
      Output("nro-mae-graph", "figure"),
      Output("hr-nro", "style")],
     [Input("interval-heavy", "n_intervals"),
-     Input("theme-store", "data")]
+     Input("theme-store", "data"),
+     Input("dashboard-view-select", "value")]
 )
-def update_nro_dashboard(n, theme):
+def update_nro_dashboard(n, theme, view_mode="all"):
+    if not _view_allows(view_mode, ("all", "agm_nro")):
+        return (dash.no_update,) * 11
     if not _NRO_INFLIGHT_LOCK.acquire(blocking=False):
         return (dash.no_update,) * 11
     try:
@@ -8601,11 +8808,23 @@ def _update_nro_dashboard_impl(n, theme):
             return no_nro_res
 
         nro = _engine.neural_optimizer
+        is_active = getattr(_engine, "nro_dynamic_t_m", True)
+        nro_cache_key = (
+            _state.get("_last_agm_round_idx", 0),
+            len(nro.mae_history),
+            len(nro.disparity_history),
+            bool(is_active),
+            theme,
+        )
+        with _cache_lock:
+            if "update_nro_dashboard" in _callback_cache and _callback_cache["update_nro_dashboard"].get("key") == nro_cache_key:
+                if n and n > 0:
+                    return (dash.no_update,) * 11
+                return _callback_cache["update_nro_dashboard"]["value"]
         try:
             t_adj, m_adj, predicted_disparity = nro.get_optimal_adjustment(_engine)
         except Exception:
             t_adj, m_adj, predicted_disparity = 0, 0, 0.0
-        is_active = getattr(_engine, "nro_dynamic_t_m", True)
         mae_hist_copy = list(nro.mae_history)
         history = list(nro.disparity_history)
         t_min, t_max = nro.t_min, nro.t_max
@@ -8711,7 +8930,7 @@ def _update_nro_dashboard_impl(n, theme):
         template=t["template"]
     )
 
-    return (
+    nro_result = (
         disp_children, card_style,
         adj_children, card_style,
         mae_children, card_style,
@@ -8720,6 +8939,9 @@ def _update_nro_dashboard_impl(n, theme):
         fig_mae,
         hr_style
     )
+    with _cache_lock:
+        _callback_cache["update_nro_dashboard"] = {"key": nro_cache_key, "value": nro_result}
+    return nro_result
 
 
 # =============================================================================
@@ -8869,9 +9091,12 @@ def toggle_custom_bins_input(preset):
      Input("dist-custom-bins", "value"),
      Input("dist-scope", "value"),
      Input("dist-scale-type", "value"),
-     Input("theme-store", "data")]
+     Input("theme-store", "data"),
+     Input("dashboard-view-select", "value")]
 )
-def update_multiplier_distribution(n, preset, custom_bins_str, scope, scale_type, theme):
+def update_multiplier_distribution(n, preset, custom_bins_str, scope, scale_type, theme, view_mode="all"):
+    if not _view_allows(view_mode, ("all", "dist")):
+        return dash.no_update, dash.no_update, dash.no_update
     if not _DIST_INFLIGHT_LOCK.acquire(blocking=False):
         return dash.no_update, dash.no_update, dash.no_update
     try:
@@ -8883,6 +9108,12 @@ def update_multiplier_distribution(n, preset, custom_bins_str, scope, scale_type
 def _update_multiplier_distribution_impl(n, preset, custom_bins_str, scope, scale_type, theme):
     t = _get_theme(theme)
     df = refresh_data()
+    dist_cache_key = (_feed_engine.get_version(), len(df), preset, custom_bins_str, scope, scale_type, theme)
+    with _cache_lock:
+        if "update_multiplier_distribution" in _callback_cache and _callback_cache["update_multiplier_distribution"].get("key") == dist_cache_key:
+            if n and n > 0:
+                return dash.no_update, dash.no_update, dash.no_update
+            return _callback_cache["update_multiplier_distribution"]["value"]
     
     if df.empty:
         fig = go.Figure()
@@ -9079,7 +9310,10 @@ def _update_multiplier_distribution_impl(n, preset, custom_bins_str, scope, scal
         style={"overflowX": "auto", "maxWidth": "100%", "marginTop": "8px", "borderRadius": "6px"}
     )
     
-    return fig, table_element, cards_div
+    dist_result = (fig, table_element, cards_div)
+    with _cache_lock:
+        _callback_cache["update_multiplier_distribution"] = {"key": dist_cache_key, "value": dist_result}
+    return dist_result
 
 
 # =============================================================================
@@ -9109,6 +9343,10 @@ def update_tail_lock_overlay(n, prev):
     gap = data.get("gap")
     shadow = bool(data.get("shadow", True))
     reason = str(data.get("reason") or "")
+    tl_key = (active, round(target, 3), round(z_max, 3), theta, gap, shadow, reason[:120])
+    with _cache_lock:
+        if "update_tail_lock_overlay" in _callback_cache and _callback_cache["update_tail_lock_overlay"].get("key") == tl_key and n and n > 0:
+            return dash.no_update, dash.no_update, dash.no_update, dash.no_update
     mode = "SHADOW" if shadow else "LIVE"
     banner = f"⚠ TAIL LOCK — RENEWAL {mode}  |  TARGET {target:.2f}x"
     detail = f"z_max={z_max:.2f}  θ≥{theta}  gap={gap}  |  {reason[:120]}"
@@ -9127,6 +9365,8 @@ def update_tail_lock_overlay(n, prev):
     else:
         style = {**base_style, "display": "none"}
         store = {"active": False, "seq": int(prev.get("seq", 0) or 0), "target": target}
+    with _cache_lock:
+        _callback_cache["update_tail_lock_overlay"] = {"key": tl_key, "value": None}
     return style, banner, detail, store
 
 
@@ -9191,12 +9431,24 @@ def _update_hunter_banner(n):
     try:
         path = os.path.join(os.getcwd(), "signal_state.json")
         if not os.path.isfile(path):
+            h_missing_key = ("missing",)
+            with _cache_lock:
+                if "hunter_banner" in _callback_cache and _callback_cache["hunter_banner"].get("key") == h_missing_key and n and n > 0:
+                    return dash.no_update, dash.no_update, dash.no_update
+                _callback_cache["hunter_banner"] = {"key": h_missing_key}
             return base_style, "—", "no signal_state.json"
+        st_sig = os.stat(path)
+        h_sig_key = (int(st_sig.st_mtime_ns), int(st_sig.st_size))
+        with _cache_lock:
+            if "hunter_banner" in _callback_cache and _callback_cache["hunter_banner"].get("key") == h_sig_key and n and n > 0:
+                return dash.no_update, dash.no_update, dash.no_update
         with open(path, "r", encoding="utf-8") as f:
             import json as _json
             sig = _json.load(f)
         h = sig.get("hunter") if isinstance(sig.get("hunter"), dict) else {}
         if not h:
+            with _cache_lock:
+                _callback_cache["hunter_banner"] = {"key": h_sig_key}
             return base_style, "—", "hunter idle"
         act = str(h.get("action") or h.get("state") or "IDLE").upper()
         state = str(h.get("state") or act)
@@ -9218,7 +9470,8 @@ def _update_hunter_banner(n):
         mode = "SHADOW" if shadow else "LIVE"
         line1 = f"{mode} {tier} · {state}/{act} · {stake:.2f} → {target:.2f}x · score {score:.3f}"
         line2 = f"trans={trans or '—'} · {clock or '—'} · {reason}"
-        # Always show when armed/bet; keep visible briefly for STANDBY after arm by hot check
+        with _cache_lock:
+            _callback_cache["hunter_banner"] = {"key": h_sig_key}
         if not hot and style["display"] == "none":
             return style, line1, line2
         style["display"] = "block"

@@ -632,7 +632,31 @@ export function F35CockpitDashboard() {
       }
     };
 
+    let fallbackInterval: ReturnType<typeof setInterval> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectDelay = 1500;
+    let lastFocusPing = 0;
+
+    const pingFocus = (visible: boolean, focused: boolean, force = false) => {
+      const now = Date.now();
+      if (!force && now - lastFocusPing < 1500) return;
+      lastFocusPing = now;
+      fetch('/api/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'cockpit', visible, focused, force }),
+      }).catch(() => {});
+    };
+
+    const stopFallback = () => {
+      if (fallbackInterval) {
+        clearInterval(fallbackInterval);
+        fallbackInterval = null;
+      }
+    };
+
     const fetchLiveState = async () => {
+      if (!isMounted || document.hidden) return;
       try {
         const res = await fetch('/api/state');
         if (!res.ok) return;
@@ -643,18 +667,29 @@ export function F35CockpitDashboard() {
       }
     };
 
-    fetchLiveState();
-    const interval = setInterval(fetchLiveState, 1500);
+    const startFallback = () => {
+      if (fallbackInterval || !isMounted || document.hidden) return;
+      fallbackInterval = setInterval(fetchLiveState, 2000);
+    };
 
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let reconnectDelay = 1500;
+    const closeSse = () => {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+    };
 
     const connectSse = () => {
-      if (!isMounted) return;
+      if (!isMounted || document.hidden || eventSource) return;
       try {
         eventSource = new EventSource('/api/events');
         eventSource.onopen = () => {
           reconnectDelay = 1500;
+          stopFallback();
         };
         eventSource.onmessage = (e) => {
           try {
@@ -667,7 +702,9 @@ export function F35CockpitDashboard() {
             eventSource.close();
             eventSource = null;
           }
-          if (isMounted && !reconnectTimer) {
+          if (!isMounted || document.hidden) return;
+          startFallback();
+          if (!reconnectTimer) {
             const delay = reconnectDelay;
             reconnectDelay = Math.min(5000, Math.round(reconnectDelay * 1.5));
             reconnectTimer = setTimeout(() => {
@@ -676,16 +713,49 @@ export function F35CockpitDashboard() {
             }, delay);
           }
         };
-      } catch {}
+      } catch {
+        startFallback();
+      }
     };
 
-    connectSse();
+    const syncVisibilityState = (forcePing = false) => {
+      const hidden = Boolean(document.hidden);
+      const focused = !hidden && document.hasFocus();
+      pingFocus(!hidden, focused, forcePing);
+      if (hidden) {
+        closeSse();
+        stopFallback();
+        return;
+      }
+      // Mark awaiting fresh check briefly on wake so outdated directives never look current.
+      setLastHeartbeat('syncing...');
+      fetchLiveState();
+      connectSse();
+    };
+
+    const handleVisibilityChange = () => syncVisibilityState(true);
+    const handleFocus = () => syncVisibilityState(true);
+    const handleBlur = () => pingFocus(!document.hidden, false, true);
+
+    syncVisibilityState(true);
+    const focusHeartbeat = setInterval(() => {
+      if (!document.hidden) {
+        pingFocus(true, document.hasFocus(), false);
+      }
+    }, 4000);
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('blur', handleBlur);
 
     return () => {
       isMounted = false;
-      clearInterval(interval);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (eventSource) eventSource.close();
+      clearInterval(focusHeartbeat);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('blur', handleBlur);
+      stopFallback();
+      closeSse();
     };
   }, []);
 

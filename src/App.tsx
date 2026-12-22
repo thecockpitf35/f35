@@ -107,8 +107,18 @@ export default function App() {
       } catch { if (active) { accessRoleRef.current = 'user'; setAccessRole('user'); } }
     };
     refreshIdentity();
-    const timer = window.setInterval(refreshIdentity, 15000);
-    return () => { active = false; window.clearInterval(timer); };
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshIdentity();
+    }, 15000);
+    const onVisible = () => {
+      if (!document.hidden) refreshIdentity();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, []);
 
   // Config State
@@ -397,13 +407,42 @@ export default function App() {
       }
     };
 
-    fetchLiveFeed();
-    const interval = setInterval(fetchLiveFeed, 1500);
+    const pollMs = activeTab === 'f35' ? 5000 : 1500;
+    const pingFocus = (visible: boolean, focused: boolean, force = false) => {
+      fetch('/api/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ service: 'cockpit', visible, focused, force }),
+      }).catch(() => {});
+    };
+
+    if (!document.hidden) {
+      fetchLiveFeed();
+    }
+    const interval = setInterval(() => {
+      if (!document.hidden) {
+        fetchLiveFeed();
+      }
+    }, pollMs);
+
+    const onVisibilityOrFocus = () => {
+      const visible = !document.hidden;
+      const focused = visible && document.hasFocus();
+      pingFocus(visible, focused, true);
+      if (visible) {
+        fetchLiveFeed();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('focus', onVisibilityOrFocus);
+
     return () => {
       isMounted = false;
       clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('focus', onVisibilityOrFocus);
     };
-  }, [isLiveFeedActive]);
+  }, [isLiveFeedActive, activeTab]);
 
   const handleToggleDryRun = async () => {
     try {

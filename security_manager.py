@@ -42,6 +42,9 @@ LOGIN_LOCK_SECONDS = 15 * 60
 _db_lock = threading.RLock()
 _login_failures: dict[str, tuple[int, float]] = {}
 _schema_ready = False
+_USER_CACHE_TTL_SECONDS = float(os.environ.get("F35_USER_CACHE_TTL_SEC", "2.0"))
+_user_cache_lock = threading.Lock()
+_user_cache: dict[str, tuple[str, str, str, float]] = {}
 
 
 def loopback_host(value: str) -> str:
@@ -147,6 +150,8 @@ def provision_user(username: str, password: str, role: str) -> None:
             role=excluded.role, password_salt=excluded.password_salt,
             password_hash=excluded.password_hash, active=1, updated_at=excluded.updated_at""",
             (normalized, role, salt, digest, now, now))
+    with _user_cache_lock:
+        _user_cache.pop(normalized.casefold(), None)
     audit_event(normalized, role, "account_provisioned", {"role": role})
 
 
@@ -168,6 +173,8 @@ def deactivate_user(username: str) -> None:
             if active_ceos <= 1:
                 raise ValueError("At least one active CEO account must remain.")
         db.execute("UPDATE users SET active=0, updated_at=? WHERE username=?", (_now(), username))
+    with _user_cache_lock:
+        _user_cache.pop(username.strip().casefold(), None)
     audit_event(username, row["role"], "account_disabled", {})
 
 
@@ -208,12 +215,31 @@ def current_user() -> dict[str, str] | None:
     username = str(identity.get("username") or "")
     if not username:
         return None
+    cache_key = username.casefold()
+    now_mono = time.monotonic()
+    cached_row = None
+    if _USER_CACHE_TTL_SECONDS > 0:
+        with _user_cache_lock:
+            entry = _user_cache.get(cache_key)
+            if entry is not None and entry[3] > now_mono:
+                cached_row = entry
+    if cached_row is not None:
+        c_username, c_role, c_updated_at, _ = cached_row
+        if identity.get("updated_at") != c_updated_at:
+            session.clear()
+            return None
+        return {"username": c_username, "role": c_role}
     initialize()
     with _database() as db:
         row = db.execute("SELECT username, role, updated_at FROM users WHERE username=? AND active=1", (username,)).fetchone()
     if not row:
+        with _user_cache_lock:
+            _user_cache.pop(cache_key, None)
         session.clear()
         return None
+    if _USER_CACHE_TTL_SECONDS > 0:
+        with _user_cache_lock:
+            _user_cache[cache_key] = (row["username"], row["role"], row["updated_at"], now_mono + _USER_CACHE_TTL_SECONDS)
     if identity.get("updated_at") != row["updated_at"]:
         session.clear()
         return None
