@@ -117,6 +117,7 @@ class FusionResult:
     observed_through_round: Optional[int] = None
     target_event: str = "crash>=2.0x"
     calibration_status: str = "uncalibrated_sigmoid_heuristic"
+    probability_semantics: str = "uncalibrated_sigmoid_heuristic"
     manifest: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
     critical_missing: bool = False
 
@@ -133,6 +134,8 @@ class FusionResult:
             "shadow_mode": bool(self.shadow_mode),
             "enabled": not bool(self.shadow_mode),
             "mode": "SHADOW" if self.shadow_mode else "ACTIVE",
+            "probability_semantics": self.probability_semantics,
+            "calibration_status": self.calibration_status,
             "round_no": self.round_no,
             "observed_through_round": self.observed_through_round,
             "target_event": self.target_event,
@@ -228,11 +231,12 @@ class ModuleFusion:
         max_staleness_rounds: int = 1,
         policy: Optional[Any] = None,
         require_critical: bool = False,
+        require_fresh_metadata: bool = False,
     ) -> FusionResult:
         """
         evidences: list of ModuleEvidence or dicts with module_id/score/confidence/reason
         Returns FusionResult with explicit manifest (accepted/missing/stale/rejected/shadow_only/disabled).
-        Non-finite, malformed, or stale evidence is REJECTED instead of silently coerced.
+        Non-finite, malformed, future, stale, or (when require_fresh_metadata=True) undated evidence is REJECTED.
         """
         reasons: List[str] = []
         contribs: List[Dict[str, Any]] = []
@@ -322,9 +326,16 @@ class ModuleFusion:
                 manifest["rejected"].append({"module_id": mid, "reason": f"confidence_out_of_range:{raw_c}"})
                 continue
 
-            # Freshness check when round numbers are provided
+            # Freshness check: reject missing watermark when required, future, or stale
             spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
             staleness_lim = spec.max_staleness_rounds if spec is not None else max_staleness_rounds
+            if require_fresh_metadata and ev.round_no is None:
+                manifest["rejected"].append({
+                    "module_id": mid,
+                    "round_no": None,
+                    "reason": "missing_observation_watermark",
+                })
+                continue
             if round_no is not None and ev.round_no is not None:
                 age = int(round_no) - int(ev.round_no)
                 if age < 0:
@@ -458,6 +469,7 @@ class ModuleFusion:
             observed_through_round=round_no,
             target_event="crash>=2.0x",
             calibration_status="uncalibrated_sigmoid_heuristic",
+            probability_semantics="uncalibrated_sigmoid_heuristic",
             manifest=manifest,
             critical_missing=critical_missing,
         )
@@ -485,13 +497,29 @@ class ModuleFusion:
     # ---- helpers to build evidence from existing system objects ----
 
     @staticmethod
+    def _extract_watermark(pkt: Dict[str, Any]) -> Optional[int]:
+        for key in ("round_no", "observed_through_round", "observed_round", "last_round"):
+            val = pkt.get(key)
+            if val is not None and not isinstance(val, bool):
+                try:
+                    return int(val)
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    @staticmethod
     def evidence_from_spell(spell_packet: Dict[str, Any]) -> ModuleEvidence:
+        stats = spell_packet.get("stats") if isinstance(spell_packet.get("stats"), dict) else {}
+        wm = ModuleFusion._extract_watermark(spell_packet)
+        if wm is None and stats:
+            wm = ModuleFusion._extract_watermark(stats)
         return ModuleEvidence(
             module_id="A1_SPELL",
             score=float(spell_packet.get("score", 0.0) or 0.0),
             confidence=float(spell_packet.get("confidence", 0.0) or 0.0),
             reason=str(spell_packet.get("reason") or "[A1] spell"),
             tags=list(spell_packet.get("tags") or []),
+            round_no=wm,
             extra={k: spell_packet.get(k) for k in (
                 "would_inject", "would_lower_t", "suggested_t_floor", "inject_urgency", "stats"
             ) if k in spell_packet},
@@ -516,6 +544,7 @@ class ModuleFusion:
             confidence=0.7 if level != "NORMAL" else 0.3,
             reason=f"[A4] hazard={level} cov={cov:.2f}",
             tags=[level],
+            round_no=ModuleFusion._extract_watermark(hazard),
         )
 
     @staticmethod
@@ -531,6 +560,7 @@ class ModuleFusion:
             confidence=0.55,
             reason=f"[A5] trajectory={state} risk={risk:.2f}",
             tags=[state],
+            round_no=ModuleFusion._extract_watermark(traj),
         )
 
     @staticmethod
@@ -567,6 +597,7 @@ class ModuleFusion:
             confidence=0.6 if abs(score) > 0.3 else 0.25,
             reason=f"[A7] overload={val:.2f} thr={thr:.2f} cluster={cluster}",
             tags=["CLUSTER"] if cluster else [],
+            round_no=ModuleFusion._extract_watermark(overload),
         )
 
     @staticmethod
@@ -582,6 +613,7 @@ class ModuleFusion:
             confidence=conf,
             reason=f"[A3] NRO p_ge_2x={p:.3f} mae={mae:.4f}",
             tags=[str(nro.get("class", "NRO"))],
+            round_no=ModuleFusion._extract_watermark(nro),
         )
 
     @staticmethod

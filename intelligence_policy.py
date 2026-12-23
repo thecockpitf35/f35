@@ -223,79 +223,115 @@ def _finite_float(val: Any, default: Optional[float] = None) -> Optional[float]:
     return fv if math.isfinite(fv) else default
 
 
+def validate_evidence(
+    evidence: Mapping[str, Any],
+    *,
+    target_sequence: int,
+    max_age: int,
+    watermark_key: str = "observed_through_sequence",
+) -> Tuple[bool, str]:
+    """Fail-closed freshness check enforced at every evidence boundary (R01, R07)."""
+    if not isinstance(evidence, Mapping):
+        return False, "invalid_evidence_type"
+    raw_sequence = evidence.get(watermark_key)
+    if raw_sequence is None:
+        return False, "missing_observation_watermark"
+    if isinstance(raw_sequence, bool):
+        return False, "invalid_observation_watermark"
+    try:
+        observed = int(raw_sequence)
+        target = int(target_sequence)
+    except (TypeError, ValueError):
+        return False, "invalid_observation_watermark"
+    if observed >= target:
+        return False, "future_or_target_round_evidence"
+    age = target - observed
+    if age > max(0, int(max_age)):
+        return False, "stale_evidence"
+    return True, "accepted"
+
+
+def _neutral_fusion_packet(reason: str, *, mode: str = ModuleMode.ACTIVE.value) -> Dict[str, Any]:
+    return {
+        "enabled": False,
+        "mode": mode,
+        "action_score": 0.0,
+        "veto": False,
+        "veto_reason": "",
+        "p_hat": None,
+        "probability_semantics": "none",
+        "contributions": [],
+        "reason": str(reason),
+    }
+
+
 def decision_fusion_packet(
     fusion: Optional[Mapping[str, Any]],
     policy: IntelligencePolicy,
     *,
     expected_round: Optional[int] = None,
+    target_round: Optional[int] = None,
     max_staleness_rounds: int = 1,
+    require_calibrated_probability: bool = False,
 ) -> Dict[str, Any]:
     """
     Boundary gate admitting fusion output into live decision / CRA / soft-knob paths.
-    Shadow, disabled, stale, malformed, or non-finite packets are neutralized to zero effect.
+    Rejects shadow, disabled, missing-watermark, invalid, future-dated, target-leaking,
+    stale, non-finite, and (when required) uncalibrated packets BEFORE any decision effect.
     """
     if not policy.fusion_live_enabled:
-        return {
-            "enabled": False,
-            "mode": ModuleMode.SHADOW.value,
-            "action_score": 0.0,
-            "veto": False,
-            "veto_reason": "",
-            "p_hat": None,
-            "contributions": [],
-            "reason": "fusion_shadow_only",
-        }
+        return _neutral_fusion_packet("fusion_shadow_only", mode=ModuleMode.SHADOW.value)
     if not isinstance(fusion, Mapping) or not fusion:
-        return {
-            "enabled": False,
-            "mode": ModuleMode.ACTIVE.value,
-            "action_score": 0.0,
-            "veto": False,
-            "veto_reason": "",
-            "p_hat": None,
-            "contributions": [],
-            "reason": "fusion_unavailable",
-        }
-    if expected_round is not None:
-        f_round = fusion.get("observed_through_round", fusion.get("round_no"))
-        if f_round is not None:
+        return _neutral_fusion_packet("fusion_unavailable")
+
+    # Explicit ordering & missing-watermark check BEFORE staleness math (issues2.txt P1)
+    if expected_round is not None or target_round is not None:
+        raw_round = fusion.get("observed_through_round")
+        if raw_round is None:
+            raw_round = fusion.get("round_no")
+        if raw_round is None:
+            return _neutral_fusion_packet("fusion_missing_round_metadata")
+        if isinstance(raw_round, bool):
+            return _neutral_fusion_packet("fusion_invalid_round")
+        try:
+            evidence_round = int(raw_round)
+        except (TypeError, ValueError):
+            return _neutral_fusion_packet("fusion_invalid_round")
+
+        if target_round is not None:
+            if isinstance(target_round, bool):
+                return _neutral_fusion_packet("fusion_invalid_round")
             try:
-                if int(expected_round) - int(f_round) > max(0, int(max_staleness_rounds)):
-                    return {
-                        "enabled": False,
-                        "mode": ModuleMode.ACTIVE.value,
-                        "action_score": 0.0,
-                        "veto": False,
-                        "veto_reason": "",
-                        "p_hat": None,
-                        "contributions": [],
-                        "reason": f"fusion_stale(round={f_round},expected={expected_round})",
-                    }
+                tgt = int(target_round)
             except (TypeError, ValueError):
-                return {
-                    "enabled": False,
-                    "mode": ModuleMode.ACTIVE.value,
-                    "action_score": 0.0,
-                    "veto": False,
-                    "veto_reason": "",
-                    "p_hat": None,
-                    "contributions": [],
-                    "reason": "fusion_invalid_round",
-                }
+                return _neutral_fusion_packet("fusion_invalid_round")
+            if evidence_round >= tgt:
+                return _neutral_fusion_packet(f"fusion_target_or_future_round(ev={evidence_round}>=tgt={tgt})")
+
+        if expected_round is not None:
+            if isinstance(expected_round, bool):
+                return _neutral_fusion_packet("fusion_invalid_round")
+            try:
+                expected = int(expected_round)
+            except (TypeError, ValueError):
+                return _neutral_fusion_packet("fusion_invalid_round")
+            if evidence_round > expected:
+                return _neutral_fusion_packet(f"fusion_future_round(ev={evidence_round}>exp={expected})")
+            if expected - evidence_round > max(0, int(max_staleness_rounds)):
+                return _neutral_fusion_packet(f"fusion_stale(round={evidence_round},expected={expected})")
 
     score = _finite_float(fusion.get("action_score"))
     p_hat = _finite_float(fusion.get("p_hat"))
     if score is None or (p_hat is not None and not (0.0 <= p_hat <= 1.0)):
-        return {
-            "enabled": False,
-            "mode": ModuleMode.ACTIVE.value,
-            "action_score": 0.0,
-            "veto": False,
-            "veto_reason": "",
-            "p_hat": None,
-            "contributions": [],
-            "reason": "fusion_non_finite_or_invalid_prob",
-        }
+        return _neutral_fusion_packet("fusion_non_finite_or_invalid_prob")
+
+    prob_sem = str(
+        fusion.get("probability_semantics")
+        or fusion.get("calibration_status")
+        or "uncalibrated_sigmoid_heuristic"
+    )
+    if require_calibrated_probability and prob_sem != "calibrated":
+        return _neutral_fusion_packet("not_a_calibrated_probability")
 
     return {
         "enabled": True,
@@ -304,6 +340,8 @@ def decision_fusion_packet(
         "veto": bool(fusion.get("veto", False)),
         "veto_reason": str(fusion.get("veto_reason", "") or ""),
         "p_hat": p_hat,
+        "probability_semantics": prob_sem,
+        "observed_through_round": fusion.get("observed_through_round", fusion.get("round_no")),
         "contributions": list(fusion.get("contributions") or []),
         "manifest": dict(fusion.get("manifest") or {}) if isinstance(fusion.get("manifest"), Mapping) else {},
         "reason": "fusion_promoted",
@@ -521,3 +559,95 @@ def validate_precedence_order(executed_stages: List[str]) -> Tuple[bool, str]:
     if missing:
         return False, f"missing_stages:{','.join(missing)}"
     return True, "ok"
+
+
+class EvaluationMode(str, Enum):
+    DIAGNOSTIC = "diagnostic"
+    VALIDATION = "validation"
+    FINAL_OOS = "final_oos"
+
+
+@dataclass(frozen=True)
+class EvaluationReport:
+    """Explicit evaluation gate contract separating diagnostic, validation, and final OOS runs (R10, R25, R26, R29)."""
+    mode: EvaluationMode
+    candidate_frozen: bool = False
+    baseline_matched: bool = False
+    temporal_integrity_passed: bool = False
+    data_provenance_verified: bool = False
+    minimum_sample_requirements_met: bool = False
+    uncertainty_criteria_passed: bool = False
+    risk_constraints_passed: bool = False
+    holdout_untouched: bool = False
+    sample_count: int = 0
+    dataset_sha256: str = ""
+    config_hash: str = ""
+    notes: Tuple[str, ...] = field(default_factory=tuple)
+
+
+def promotion_eligible(report: EvaluationReport) -> Tuple[bool, List[str]]:
+    """Compute promotion eligibility strictly from verified report fields; returns (ok, blocking_reasons)."""
+    blockers: List[str] = []
+    if report.mode != EvaluationMode.FINAL_OOS:
+        blockers.append(f"mode_not_final_oos:{report.mode.value}")
+    if not report.candidate_frozen:
+        blockers.append("candidate_not_frozen")
+    if not report.baseline_matched:
+        blockers.append("baseline_not_matched")
+    if not report.temporal_integrity_passed:
+        blockers.append("temporal_integrity_failed")
+    if not report.data_provenance_verified:
+        blockers.append("data_provenance_unverified")
+    if not report.minimum_sample_requirements_met:
+        blockers.append("minimum_sample_requirements_not_met")
+    if not report.uncertainty_criteria_passed:
+        blockers.append("uncertainty_criteria_not_passed")
+    if not report.risk_constraints_passed:
+        blockers.append("risk_constraints_not_passed")
+    if not report.holdout_untouched:
+        blockers.append("final_holdout_not_untouched")
+    return (len(blockers) == 0), blockers
+
+
+def startup_gate(
+    config: Mapping[str, Any],
+    validator_fn: Any,
+    policy: Optional[IntelligencePolicy] = None,
+    *,
+    source_path: str = "<runtime>",
+    block_on_errors: bool = True,
+) -> Dict[str, Any]:
+    """
+    Runtime configuration startup gate (R14, R16, R18).
+    Validates config via validator_fn, enforces shadow isolation and CRA authority invariants,
+    and raises RuntimeError when block_on_errors=True and ERROR findings exist.
+    """
+    report = validator_fn(dict(config), source_path=source_path)
+    errors = [f for f in getattr(report, "findings", []) if getattr(f, "severity", "") == "ERROR"]
+    eff_policy = policy if policy is not None else IntelligencePolicy.from_config(config)
+
+    # Verify shadow modules cannot actuate through policy object
+    intel = config.get("intelligence") if isinstance(config.get("intelligence"), Mapping) else {}
+    spell = intel.get("spell") if isinstance(intel.get("spell"), Mapping) else {}
+    fusion = intel.get("fusion") if isinstance(intel.get("fusion"), Mapping) else {}
+    if spell.get("shadow_mode", True) and eff_policy.spell_live_enabled:
+        raise RuntimeError("Shadow isolation violation: spell_live_enabled=True while spell.shadow_mode=True")
+    if fusion.get("shadow_mode", True) and eff_policy.fusion_live_enabled:
+        raise RuntimeError("Shadow isolation violation: fusion_live_enabled=True while fusion.shadow_mode=True")
+
+    cra = config.get("capital_risk_authority") if isinstance(config.get("capital_risk_authority"), Mapping) else {}
+    if cra.get("abort_active_on_high") is True:
+        raise RuntimeError("CRA sequence-lock violation: capital_risk_authority.abort_active_on_high must be False")
+
+    if block_on_errors and errors:
+        msg = "; ".join(f"{e.finding_id}: {e.observed}" for e in errors)
+        raise RuntimeError(f"Unsafe configuration blocked at startup: {msg}")
+
+    return {
+        "valid": bool(getattr(report, "valid", len(errors) == 0)),
+        "effective_config_hash": str(getattr(report, "effective_config_hash", "")),
+        "error_count": len(errors),
+        "warn_count": sum(1 for f in getattr(report, "findings", []) if getattr(f, "severity", "") == "WARN"),
+        "policy": eff_policy,
+    }
+

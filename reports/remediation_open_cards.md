@@ -1,120 +1,61 @@
-# TheCockpit_f35 — Remediation Status & Open Cards (Issues 1–29)
+# TheCockpit_f35 — Remediation Certification & Open Cards (Issues 1–29 & `issues2.txt`)
 
-> **Scope & Honesty Note:** Real 210k+ scraped history (`aviator_data.db` / `round_data/all_rounds.jsonl`) and `flask`/`yaml` runtime packages are **not** present in this container. All edits were verified with `python3 -m py_compile`, `config_validator.py`, and the pure-stdlib deterministic integration suite `test_remediation_suite.py`. No live profitability or real-data replay numbers are fabricated here. `research/phase1b/` was left completely untouched (holdout looks = `0`).
+> **Scope & Honesty Note:** This container runs pure Python 3.11 stdlib only (`flask`, `yaml`, `numpy`, `pandas`, `pytest` are absent) and does **not** contain the production 210k+ history (`aviator_data.db` / `round_data/all_rounds.jsonl`) or a remote GitHub Actions runner. All code-level changes were verified offline with `python3 -m py_compile`, `config_validator.py`, and the 21-test pure-stdlib regression suite `test_remediation_suite.py` (**21/21 PASS, 0.491s**, zero vacuous assertions). No live profitability, real-data replay, or remote CI claims are fabricated. `/research/phase1b/` (holdout looks = `0`) and `/config_enhanced.yaml` were left untouched.
 
 ## Active Specialist Roles Used
-- **Temporal Systems Architect** (Issues #1, #2, #6, #16, #24)
-- **Boundary & Security Engineer** (Issues #3, #18, #19, #20)
-- **ML Integrity Engineer** (Issues #4, #9, #10, #11, #12, #22, #23, #29)
-- **Ledger & Replay Engineer** (Issues #5, #21, #25, #26)
-- **Configuration & Integration Engineer** (Issues #7, #8, #14, #15, #17, #27, #28)
+- **Temporal Systems Architect** (R01, R02, R06, R16, R24)
+- **Ledger & Persistence Engineer** (R05, R09, R20, R21, R22, R24)
+- **Boundary & Security Engineer** (R03, R07, R14, R18, R19)
+- **ML Integrity & Calibration Engineer** (R04, R09, R10, R11, R12, R22, R23, R29)
+- **Verification & CI Engineer** (R25, R26, R27, R28)
 
 ---
 
-## Issues 1–29 Matrix
+## 16-Item Remediation Tracker (`issues2.txt` Fixes A–H)
 
-| # | Priority | Issue | Status | Notes / Files |
+| # | Phase | Item | Status | Verification / File Evidence |
 |---|---|---|---|---|
-| 1 | P0 | Outcome leakage in online intelligence calibration | **CONFIRMED & FIXED** | `prediction_ledger.py` + `betting_manager.py`: immutable round-keyed `PredictionRecord` frozen before outcome; `_intel_observe_settlement` consumes strictly via `consume_for_settlement()`, zero fallback to `_last_fusion`. |
-| 2 | P0 | Replay/backtest lookahead (`backtest_governor.py`, `frozen_opportunity_tournament.py`) | **CONFIRMED & FIXED** | `backtest_governor.py` uses `prior_p1_streak` & removes current `crash` from P2 `market_state`. `frozen_opportunity_tournament.py` refactored to 4-phase causal loop; `[PROVENANCE] POST_FIX_CAUSAL_REPLAY` banner added. Real-data rankings must be regenerated on Windows. |
-| 3 | P0 | Fusion shadow mode can affect CRA / soft knobs | **CONFIRMED & FIXED** | `intelligence_policy.py` (`IntelligencePolicy`, `decision_fusion_packet`), `module_fusion.py`, `capital_risk_authority.py`, `betting_manager.py`: shadow always beats `apply_*` flags; raw fusion isolated from CRA & `_compute_soft_knobs`. |
-| 4 | P0 | Unverified wiring of 284+ feature NRO | **CONFIRMED & FIXED (NEEDS LIVE RUNTIME TRACE)** | `betting_manager.py` previously read nonexistent `engine.last_nro` / `self.nro.last_output`. Rewired to `neural_optimizer.last_output` (fresh & unquarantined only). `chartpro995.py` reordered `record_state()` before `update_moving_averages()`. |
-| 5 | P0 | Realized performance accounting vs settlement | **CONFIRMED & FIXED** | `backtest_harness.py`: authoritative `settlement_ledger` records `bankroll_before`, `delta`, `bankroll_after`, `discrepancy`; metrics derived directly from `round_pnl`. `frozen_opportunity_tournament.py`: missing `total_extracted` now fails invariant check. |
-| 6 | P0 | NRO threshold heads mutable `_last_feature_for_heads` | **CONFIRMED & FIXED** | `neural_optimizer.py`: replaced with round-keyed `pending_head_rounds`, `settled_head_rounds`, `record_head_outcome()` with duplicate guard; `chartpro995.py` passes `round_no` and avoids double `build_features()`. |
-| 7 | P0 | Fusion evidence completeness & freshness | **CONFIRMED & FIXED** | `module_fusion.py`: rejects `NaN`/`Inf` before clamping, checks freshness & rejects future lookahead, emits `manifest` (`accepted`, `missing`, `stale`, `rejected`, `shadow_only`, `disabled`). |
-| 8 | P1 | Configured fusion modules not all proven to contribute | **CONFIRMED & FIXED** | `intelligence_policy.py`: `CANONICAL_EVIDENCE_SCHEMA` maps all 11 IDs. `A6_WHALE`, `A9_P2_QUALITY`, `A10_EV` marked `wired_in_live_manager=False` / `DISABLED`. |
-| 9 | P1 | Fusion probability `p_hat` not proven calibrated | **OPEN CARD (CODE HARDENED)** | `module_fusion.py` explicitly labels `calibration_status="uncalibrated_sigmoid_heuristic"`. `online_calibrator.py` now computes Brier, log loss, and reliability bins. Requires untouched 210k+ chronological data evaluation. |
-| 10 | P1 | Online calibration & auto-promotion safeguards | **CONFIRMED & FIXED** | Fixed inverted `or len(recent) < self.promote_min_rounds` bug in `online_calibrator.py`; added `min_total_samples`, round dedup, finite `p_hat` check, frozen OOS candidate gate, `shadow_mode` + `auto_promote=False` guard, bounded simplex projection, rollback backup, and atomic writes. |
-| 11 | P1 | NRO feature integrity & runtime schema | **CONFIRMED & FIXED** | `neural_optimizer.py`: order-sensitive SHA-256 hash, tracks `last_non_finite_count`, refuses locking schema when non-finite values are present. |
-| 12 | P1 | NRO separate outputs downstream authority | **FIXED (DOC + STRUCTURED OUTPUT)** | `neural_optimizer.py` exposes structured `last_output` with `t_adj`, `m_adj`, `p_ge_2x`, `schema_hash`, `model_version`, `fresh`, `quarantined`. |
-| 13 | P1 | Module influence & duplicate evidence measurement | **OPEN CARD** | Needs pairwise correlation and module ablation run on the real 210k+ history (unavailable in container). |
-| 14 | P1 | Configuration precedence & contradictions | **OPEN CARD (VALIDATOR BUILT)** | Built `config_validator.py` (stdlib, non-destructive). Detects `CFG-TM-001/002`, `CFG-UNIT-001`, `CFG-SIZE-001/002`, `CFG-SHAD-001`, `CFG-FUS-001/002/003`, `CFG-SEC-001`. Requires explicit user sign-off before editing `config_enhanced.yaml`. |
-| 15 | P1 | Positive EV not enforced as universal entry rule | **CONFIRMED & FIXED (EXPLICIT LABELING)** | `opportunity_engine.py`: every decision tags `ev_authorizing_rule` (`positive_ev` vs `negative_ev_policy_exception_gt_-0.06` vs `hold`), `ev_payout_basis`, `ev_estimate`, `ev_uncertainty`, `ev_calibrated=False`. Also fixed 3 `opp.score` -> `opp.opportunity_score` typo bugs in `betting_manager.py`. |
-| 16 | P1 | Final decision precedence formal contract | **CONFIRMED & FIXED** | `intelligence_policy.py`: `PRECEDENCE_STAGES` (7-step contract) + `validate_precedence_order()`. |
-| 17 | P1 | T/M adjustments & ladder coverage consistency | **CONFIRMED & FIXED** | `intelligence_policy.py`: `AuthoritativeTMPolicy` reconciles proposals, enforces full cover, forbids mid-sequence `M` shrinkage. |
-| 18 | P1 | CRA independence from predictive confidence | **CONFIRMED & FIXED** | `capital_risk_authority.py`: `_safe_finite()` fails closed on `NaN`/`Inf` critical inputs; clamps `max_stake` to `[0, ceiling]`; shadow fusion neutralized. |
-| 19 | P1 | Recovery & secondary-panel combined risk accounting | **CONFIRMED & FIXED (CRA LEVEL)** | `capital_risk_authority.py` checks `combined_proposed_stake` against `absolute_balance_ceiling` and enforces `reserve_floor`. |
-| 20 | P1 | Synthetic fallback contaminating real-history analysis | **CONFIRMED & FIXED** | `run_analysis.py` fails closed (`FileNotFoundError`) unless `--synthetic` is passed; emits provenance, SHA-256 hash, duplicate/invalid counts, and aligns synthetic comment (`0.03`). `frozen_opportunity_tournament.py` similarly gated on `force_synthetic=True`. |
-| 21 | P1 | Round identity & full-history reconciliation | **OPEN CARD (AUDITOR BUILT)** | Built read-only `full_history_audit.py`. Must be run on Windows against actual `round_data/all_rounds.jsonl` / `aviator_data.db`. |
-| 22 | P1 | Model persistence & restart recovery | **CONFIRMED & FIXED** | Added atomic `save()`/`load()` on `PredictionLedger`, atomic `save_checkpoint()`/`load_checkpoint()` with schema checks on `neural_optimizer.py`, and atomic writes in `module_fusion.py` and `online_calibrator.py`. |
-| 23 | P1 | Training health monitoring & quarantine policy | **CONFIRMED & FIXED** | `neural_optimizer.py`: `quarantined`, `quarantine_reason`, `_quarantine()`, `_capture_last_good_checkpoint()`, `restore_last_good_checkpoint()`. Halts updates/inference on quarantine or non-finite state. |
-| 24 | P1 | Unified live decision audit trail | **CONFIRMED & FIXED** | `betting_manager.py`: `_persist_decision_trace` upgraded to `schema_version: 2` with `trace_id`, `feature_schema_hash`, `model_version`, `proposed_stake`, `fusion_shadow_telemetry`, and `fusion_decision_packet`. |
-| 25 | P1 | Candidate selection overfitting / repeated testing | **OPEN CARD** | Requires chronological train/validation/untouched-holdout execution on the real 210k+ dataset (aligned with Phase 1B holdout discipline; holdout looks currently = `0`). |
-| 26 | P1 | Signal diagnostics mistaken for full performance | **CONFIRMED & FIXED** | `analyze_entry_signals.py` emits `"diagnostic_only": true`, `"not_for_promotion": true`, and explicit `excludes`. |
-| 27 | P1 | Automated integration tests | **CONFIRMED & FIXED** | `test_remediation_suite.py` (pure stdlib) exercises all remediated contracts deterministically. |
-| 28 | P1 | Runtime performance & failure isolation | **OPEN CARD (MICRO-BENCHMARKED)** | `test_remediation_suite.py` benchmarks `fusion + ledger + cra` over 200 rounds. Full Flask/live-manager load latency, disk I/O contention, and queue bounds must be measured on Windows runtime. |
-| 29 | P1 | Online learning promotion gating | **CONFIRMED & FIXED** | `online_calibrator.py` separates online observation from promotion (`auto_promote=False` default, frozen OOS candidate, rollback checkpoint). |
+| 1 | P1 | Canonical temporal identity (`RoundContext`, `PredictionKey(panel, event_id)`) | **PASS_OFFLINE** | `prediction_ledger.py` keyed on `(panel, event_id)`; provider ID resets (`100,101,1,2,1,2`) verified zero-collision (`test_03`). |
+| 2 | P1 | Future & missing-watermark rejection before staleness math | **PASS_OFFLINE** | `intelligence_policy.py` (`validate_evidence`, `decision_fusion_packet`); rejects missing metadata, `ev >= target_round`, and `ev > expected_round` (`test_01`, `test_02`). |
+| 3 | P1 | Producer watermark preservation (spell/hazard/trajectory/overload/nro) | **PASS_OFFLINE** | `module_fusion.py` (`_extract_watermark`, `require_fresh_metadata=True`); `betting_manager.py` stops stamping `round_no` onto cached dicts (`test_02`). |
+| 4 | P1 | Durable `PredictionLedger` restart persistence & checksum validation | **CODE_READY / PASS_OFFLINE** | `prediction_ledger.py` (`SCHEMA_VERSION=2`, SHA-256 `checksum`, atomic commit); wired into `betting_manager.py` `__init__`, freeze, score, settlement, `stop()` (`test_07`). Live Flask restart trace pending Windows runtime. |
+| 5 | P1 | Strict idempotent freeze/settlement vs hard conflict errors | **PASS_OFFLINE** | `freeze_once()` & `consume_and_settle_atomically()` distinguish identical retry from conflicting payload (`ValueError` + mismatch log) (`test_04`, `test_05`). |
+| 6 | P1 | Decouple all-round prediction scoring from wager settlement | **CODE_READY / PASS_OFFLINE** | `prediction_ledger.py` (`consume_for_scoring` independent stream); `betting_manager.py` (`_intel_score_prediction` runs for HOLD/no-bet rounds before `_intel_tick`, `_intel_observe_settlement` for actual wagers only) (`test_06`). |
+| 7 | P2 | Shadow-mode isolation & uncalibrated `p_hat` boundary | **PASS_OFFLINE** | `module_fusion.py` emits `probability_semantics="uncalibrated_sigmoid_heuristic"`; `decision_fusion_packet(..., require_calibrated_probability=True)` blocks uncalibrated probabilities (`test_09`, `test_uncalibrated_p_hat_rejected_when_required`). |
+| 8 | P2 | Startup-blocking config validator gate | **PASS_OFFLINE** | `intelligence_policy.py:startup_gate()`; wired into `betting_manager.py:validate_startup_config()` (blocks live mode on ERROR findings). Confirmed raises `RuntimeError` on current `config_enhanced.yaml` (`test_10`). |
+| 9 | P2 | Central `AuthoritativeTMPolicy` routing in manager | **CODE_READY (PY_COMPILE)** | `betting_manager.py:_apply_authoritative_tm()` routes spell `T` floor, Governor `M`, AGM bypass `M`, Cold Monitor `T`, and Auto-backtest `T/M`. Full manager unit execution pending Flask env on Windows. |
+| 10 | P2 | Canonical ordered 284-feature manifest & full SHA-256 hash | **PASS_OFFLINE** | `neural_optimizer.py` (`build_feature_manifest`, `canonical_schema_hash`); 284 slots match `build_features()` (`cls_Z_w20_freq_ratio`..`cls_P_w100_dec`), full 64-char SHA-256 (`test_08`). |
+| 11 | P2 | Fail-closed checkpoint integrity (checksum, head names, no partial load) | **PASS_OFFLINE** | `neural_optimizer.py` (`checkpoint_version=2`, `output_head_names`, `checkpoint_checksum`, atomic commit after full validation). Rejects bad checksum, mismatched live schema, mismatched head names, and corrupt JSON with zero partial mutation (`test_08`). |
+| 12 | P3 | Real rollback check (vacuous `or True` removed) | **PASS_OFFLINE** | `test_remediation_suite.py` (`test_08`) asserts exact restoration of weights, biases, running means/stds, `schema_hash`, `output_head_names`, and `quarantined is False` after NaN injection, plus `False` when no snapshot exists. |
+| 13 | P3 | History ingestion conflict vs exact-duplicate quarantine | **PASS_OFFLINE** | `run_analysis.py` keys round IDs by `(source_id, round_number)` with canonical SHA-256 fingerprint; separates `exact_duplicate_count` from `conflict_count` and quarantines conflicts (no silent last-write-wins) (`test_12`). |
+| 14 | P3 | Explicit evaluation mode & promotion gate | **PASS_OFFLINE** | `intelligence_policy.py` (`EvaluationMode`: `DIAGNOSTIC`/`VALIDATION`/`FINAL_OOS`, `EvaluationReport`, `promotion_eligible()`); rejects non-OOS or incomplete reports (`test_14`). |
+| 15 | P4 | 15-case deterministic regression matrix & perf/memory benchmark | **PASS_OFFLINE** | `test_remediation_suite.py`: 21/21 PASS in `0.491s`. Benchmark (`fusion + ledger + cra`, 200 rounds with `tracemalloc`): `mean=1.605ms`, `p95=2.823ms`, `peak_mem=77.6KiB`. |
+| 16 | P4 | Offline deterministic GitHub Actions CI workflow | **CODE_READY / PENDING_REMOTE_CI** | `.github/workflows/ci.yml` created (Python 3.11 & 3.12, `compileall`, `test_remediation_suite`, informational `config_validator`). Remote execution pending push to GitHub. |
 
 ---
 
-## Open Cards
+## Release Gates 1–5
 
-### OC-09 — Fusion Probability Calibration
-- **ID:** `OC-09`
-- **File/Symbol:** `module_fusion.py:FusionResult.p_hat`, `online_calibrator.py:OnlineCalibrator.calibration_metrics`
-- **Observed:** `p_hat` is produced by a sigmoid over weighted module scores (`uncalibrated_sigmoid_heuristic`).
-- **Unknown:** Out-of-sample Brier skill score, log loss, and reliability curve on the real 210k+ rounds.
-- **Risk:** Treating an uncalibrated score as a true probability biases EV and stake/entry gating.
-- **Safe Fail-Closed Default:** Keep `intelligence.fusion.shadow_mode: true` and `ev_calibrated: false`.
-
-### OC-13 — Signal Correlation & Ablation
-- **ID:** `OC-13`
-- **File/Symbol:** `module_fusion.py` (`A1_SPELL`, `A3_NRO`, `A4_HAZARD`, `A5_TRAJECTORY`, `A7_OVERLOAD`, `A11_GAP_OVERDUE`, `A12_MARKOV`, `A13_TAIL_RENEWAL`)
-- **Observed:** Multiple modules summarize related streak/gap/cold-risk features.
-- **Unknown:** Pairwise correlation matrix and incremental out-of-sample lift per module.
-- **Risk:** Correlated modules can double-count the same streak information.
-- **Safe Fail-Closed Default:** Keep fusion in shadow mode; exclude unwired modules (`A6_WHALE`, `A9_P2_QUALITY`, `A10_EV`).
-
-### OC-14 — Config Policy Contradictions Requiring User Decision
-- **ID:** `OC-14`
-- **File/Symbol:** `config_enhanced.yaml` (validated by `config_validator.py`)
-- **Observed:**
-  - `strategy.M: 10` vs `strategy.base_M: 11` vs `M_cover_rule: "max(6, hist_max_cold - T + 1)"` (yields `11` at `T=5`, header comment `15-T` yields `10`).
-  - `bot.start_bet_amount: 11.0` & `strategy.base_stake: 11.0` vs `strategy.base_unit: 1.0`.
-  - `precision_intelligence.allow_upsize: true` with `max_multiplier: 1.0` and dampen-only header lock.
-  - `intelligence.precision.size_mult_max: 1.05` and `whale_size_mult: 1.04` (> 1.0 despite dampen-only lock).
-  - `intelligence.spell.shadow_mode: true` alongside `apply_to_injector: true` & `apply_t_floor_hint: true`.
-  - `intelligence.fusion.weights` sum to `1.03`, include unwired `A6_WHALE`/`A9_P2_QUALITY`/`A10_EV`, and omit `A13_TAIL_RENEWAL`.
-  - `secondary_telegram.open_registration: true` (security blocker before any Turbo command).
-- **Unknown:** Which side of each contradiction reflects intended live policy.
-- **Risk:** Silent runtime drift between comments, YAML settings, and operator expectations.
-- **Safe Fail-Closed Default:** Do not mutate `config_enhanced.yaml` silently; `IntelligencePolicy` enforces shadow-beats-apply, and `AuthoritativeTMPolicy` enforces full cover and sequence lock.
-
-### OC-21 — Full-History Production Data Audit
-- **ID:** `OC-21`
-- **File/Symbol:** `full_history_audit.py`
-- **Observed:** Real `aviator_data.db` / `round_data/all_rounds.jsonl` is absent from this workspace.
-- **Unknown:** Exact row count, duplicate rate, gap segments, order rewinds, parse failures, and dataset SHA-256.
-- **Risk:** Replaying unaudited duplicates/gaps distorts streak frequencies and cold-depth tails.
-- **Safe Fail-Closed Default:** Run `python full_history_audit.py --input round_data/all_rounds.jsonl --output reports/history_audit.json` locally before any live tuning.
-
-### OC-25 — Multiple-Testing & Holdout Discipline
-- **ID:** `OC-25`
-- **File/Symbol:** `frozen_opportunity_tournament.py`, `run_analysis.py`
-- **Observed:** Lookahead is fixed, but repeated parameter sweeps on the same history still risk selection bias.
-- **Unknown:** Untouched holdout results across all candidate strategies.
-- **Risk:** Overfit T/M or signal threshold selection.
-- **Safe Fail-Closed Default:** Keep Phase 1B holdout untouched (`holdout looks = 0`) until `run_phase1b.ps1` completes; log candidate counts and use chronological splits.
-
-### OC-28 — Live Runtime Latency & Failure Isolation
-- **ID:** `OC-28`
-- **File/Symbol:** `betting_manager.py` (full runtime with Flask/Playwright/disk I/O)
-- **Observed:** Pure-logic `fusion + ledger + cra` micro-benchmark measured in `test_remediation_suite.py`.
-- **Unknown:** End-to-end live tick latency including 284-feature NRO build, disk writes, locks, and browser polling.
-- **Risk:** Blocking I/O or slow diagnostics delaying execution near round start.
-- **Safe Fail-Closed Default:** Profile live Windows runtime under representative load before promoting any module out of shadow.
+| Gate | Requirement | Status | Blocking Item(s) |
+|---|---|---|---|
+| **Gate 1: Offline Integrity** | `py_compile`, canonical identity, ledger conflict/restart checks, NRO manifest/checksum/head checks, shadow isolation, config contradiction detection, 15-case regression suite (zero vacuous tests) | **PASS** | None (21/21 tests pass offline). |
+| **Gate 2: Config Authority** | Resolve `config_enhanced.yaml` contradictions (`CFG-TM-002` ERROR, `CFG-SHAD-001` ERROR, `CFG-SEC-001` `open_registration: true`, `CFG-SIZE-001/002`, `CFG-FUS-001/002`) | **BLOCKED (USER DECISION)** | User must choose intended policy in `config_enhanced.yaml` before live startup gate passes. |
+| **Gate 3: Full-History Data Audit** | Run `full_history_audit.py` read-only on production 210k+ dataset and record checksum, gaps, rewinds, conflicts | **PENDING_LIVE_DATA** | Real `aviator_data.db` / `round_data/all_rounds.jsonl` absent from container. |
+| **Gate 4: Live Runtime Trace & OOS Evaluation** | Windows Flask runtime trace of `BettingManager` (`_intel_tick`, `_intel_score_prediction`, restart recovery, 284-feature NRO build latency) + untouched chronological `FINAL_OOS` evaluation (`OC-09`, `OC-13`, `OC-25`, `OC-28`) | **PENDING_WINDOWS_RUNTIME** | Requires local `.venv` with Flask + real dataset. |
+| **Gate 5: Remote CI Green** | `.github/workflows/ci.yml` passing on GitHub Actions (`3.11` & `3.12`) | **PENDING_REMOTE_CI** | Requires pushing commits to remote repository. |
 
 ---
 
-## Definition of Done (10/10 Tracking Checklist)
+## Open Cards Retained (Unchanged Fail-Closed Defaults)
 
-- [x] **1. Round lifecycle:** Pre-round immutable `PredictionRecord` enforced (`prediction_ledger.py`, `betting_manager.py`, `backtest_governor.py`, `frozen_opportunity_tournament.py`). *(Re-verify on full Windows runtime.)*
-- [x] **2. Learning alignment:** Round-keyed settlement pairing & threshold-head ledger (`prediction_ledger.py`, `neural_optimizer.py`, `online_calibrator.py`).
-- [ ] **3. Neural integrity:** Code-level wiring & schema hash fixed (`CODE_READY / PENDING_LIVE_RUNTIME_TRACE` — requires Flask/live engine run).
-- [x] **4. Fusion integrity:** `CANONICAL_EVIDENCE_SCHEMA` + `manifest` (`accepted`/`missing`/`stale`/`rejected`/`shadow_only`/`disabled`) enforced.
-- [x] **5. Shadow isolation:** Verified via `test_remediation_suite.py` (`IntelligencePolicy` + `decision_fusion_packet` + `CapitalRiskAuthority`).
-- [x] **6. Risk invariants:** Finite-input fail-closed checks, combined exposure ceiling, reserve floor, and mid-sequence lock verified.
-- [x] **7. Accounting:** `BacktestHarness` authoritative settlement ledger reconciles `start + sum(deltas) == end`.
-- [ ] **8. Replay validity:** Code lookahead removed (`CODE_READY / PENDING_REAL_DATA_RUN` — must regenerate reports on real 210k+ DB).
-- [x] **9. Model promotion:** `OnlineCalibrator` defaults to `auto_promote=False`, enforces sample minimums, frozen OOS eval, and rollback backup.
-- [x] **10. Recovery:** NRO quarantine + last-good checkpoint + atomic JSON persistence implemented and tested.
+- **`OC-09` — Fusion Probability Calibration:** `p_hat` remains explicitly labeled `uncalibrated_sigmoid_heuristic`. Keep `intelligence.fusion.shadow_mode: true` and `require_calibrated_probability=True` on any EV/calibration boundary until validated OOS on real 210k+ rounds.
+- **`OC-13` — Signal Correlation & Ablation:** Pairwise correlation and module ablation require real 210k+ rounds. Unwired modules (`A6_WHALE`, `A9_P2_QUALITY`, `A10_EV`) remain disabled.
+- **`OC-14` — `config_enhanced.yaml` Contradictions:** Still intentionally unedited pending operator confirmation (`CFG-TM-002` ERROR `M=10 < 11`, `CFG-SHAD-001` ERROR `shadow_mode=True` with `apply_*=True`, `CFG-SEC-001` `open_registration=True`, `CFG-UNIT-001`, `CFG-SIZE-001/002`, `CFG-FUS-001/002/003`).
+- **`OC-21` — Full-History Production Data Audit:** Run `python full_history_audit.py --input round_data/all_rounds.jsonl --output reports/history_audit.json` locally on Windows before real-data replay.
+- **`OC-25` — Multiple-Testing & Holdout Discipline:** Phase 1B holdout remains untouched (`holdout looks = 0`).
+- **`OC-28` — Full Live Runtime Latency:** Pure-logic `fusion + ledger + cra` micro-benchmark is `p95=2.823ms` / `77.6KiB` (with `tracemalloc`). End-to-end Flask + Playwright + disk I/O latency must be profiled on Windows.
+
+## Verification Log (Offline Container)
+- `python3 -m py_compile prediction_ledger.py intelligence_policy.py module_fusion.py betting_manager.py neural_optimizer.py run_analysis.py config_validator.py full_history_audit.py test_remediation_suite.py` -> **exit 0**
+- `python3 -m unittest test_remediation_suite -v` -> **Ran 21 tests in 0.491s — OK** (`[BENCHMARK #28] mean=1.605ms p95=2.823ms peak_mem=77.6KiB`)
+- `python3 config_validator.py --config config_enhanced.yaml` -> **Valid: False** (expected: 2 `ERROR`, 9 `WARN`, 1 `INFO`; hash `24acf5a2510cba92`)

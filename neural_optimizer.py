@@ -63,6 +63,116 @@ CALENDAR_FEATURE_INDICES = {
     23: 1.0,   # composite_weight → no calendar multiplier
 }
 
+DEFAULT_CLASS_LABELS = "ZABCDEFGHIJKLMNOP"
+DEFAULT_CLASS_WINDOWS = (20, 50, 100)
+DEFAULT_CLASS_METRICS = ("freq_ratio", "mean", "std", "inc", "dec")
+DEFAULT_OUTPUT_HEAD_NAMES = tuple(f"{float(t):.1f}" for t in NestedThresholdHeads.THRESHOLDS)
+
+
+def build_feature_manifest(
+    *,
+    prefix_names: Optional[List[str]] = None,
+    classes: str = DEFAULT_CLASS_LABELS,
+    windows: Tuple[int, ...] = DEFAULT_CLASS_WINDOWS,
+    metrics: Tuple[str, ...] = DEFAULT_CLASS_METRICS,
+    dampen_calendar: bool = True,
+    target_dim: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Canonical ordered feature manifest matching RealTimeNeuralOptimizer.build_features().
+    Every slot records name, dtype, transform, missing policy, source, window, and causality boundary.
+    """
+    prefix = list(prefix_names) if prefix_names is not None else list(PREFIX_FEATURE_NAMES)
+    entries: List[Dict[str, Any]] = []
+    idx = 0
+    for name in prefix:
+        if target_dim is not None and idx >= target_dim:
+            break
+        source = "engine"
+        window = "live"
+        if name in ("player_count_ma", "total_win_ma"):
+            source = "nro_moving_avg"
+            window = "20"
+        elif name == "recent_crash_ma":
+            source = "nro_moving_avg"
+            window = "50"
+        elif name in ("z_1_5", "z_2_0", "z_3_0", "net_activation_sum", "entropy_divergence"):
+            source = "threshold_neurons"
+            window = "32"
+        elif name.startswith("markov_"):
+            source = "markov_classifier"
+            window = "120"
+        elif name == "garch_vol":
+            source = "garch11"
+            window = "recursive"
+        elif name in ("dawn_night_factor", "composite_weight"):
+            source = "calendar_clock"
+            window = "point_in_time"
+        elif name == "player_count_ratio":
+            source = "nro_moving_avg"
+            window = "20"
+        transform = "neutralized_constant" if (dampen_calendar and idx in CALENDAR_FEATURE_INDICES) else "zscore_online"
+        entries.append({
+            "index": idx,
+            "name": str(name),
+            "dtype": "float64",
+            "transform": transform,
+            "missing_policy": "fail_closed_nan_or_reject",
+            "source": source,
+            "window": window,
+            "available_through": "t-1",
+        })
+        idx += 1
+
+    if target_dim is None or idx < target_dim:
+        for cls in classes:
+            for w in windows:
+                for m in metrics:
+                    if target_dim is not None and idx >= target_dim:
+                        break
+                    entries.append({
+                        "index": idx,
+                        "name": f"cls_{cls}_w{w}_{m}",
+                        "dtype": "float64",
+                        "transform": "zscore_online",
+                        "missing_policy": "default_zero_if_empty_window",
+                        "source": "engine_class_stats",
+                        "window": str(w),
+                        "available_through": "t-1",
+                    })
+                    idx += 1
+                if target_dim is not None and idx >= target_dim:
+                    break
+            if target_dim is not None and idx >= target_dim:
+                break
+
+    if target_dim is not None:
+        while idx < target_dim:
+            entries.append({
+                "index": idx,
+                "name": f"extra_feature_{idx}",
+                "dtype": "float64",
+                "transform": "zscore_online",
+                "missing_policy": "fail_closed_nan_or_reject",
+                "source": "custom",
+                "window": "unknown",
+                "available_through": "t-1",
+            })
+            idx += 1
+    return entries
+
+
+def canonical_schema_hash(manifest: List[Dict[str, Any]], *, schema_version: str = SCHEMA_VERSION, output_head_names: Tuple[str, ...] = DEFAULT_OUTPUT_HEAD_NAMES) -> str:
+    """Full-length SHA-256 over canonical order-preserving JSON manifest (NaN/Inf disallowed)."""
+    payload = {
+        "schema_version": str(schema_version),
+        "dim": len(manifest),
+        "output_head_names": list(output_head_names),
+        "features": manifest,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
 
 class MLPNetwork:
     """
@@ -270,6 +380,8 @@ class RealTimeNeuralOptimizer:
         self.diagnostics_path = DIAGNOSTICS_PATH
         self.snapshot_path = SNAPSHOT_PATH
         self.prefix_feature_names = list(PREFIX_FEATURE_NAMES)
+        self.output_head_names: Tuple[str, ...] = DEFAULT_OUTPUT_HEAD_NAMES
+        self.feature_manifest: Optional[List[Dict[str, Any]]] = None
         self._promo_baseline_mae = None
         self.threshold_heads = None  # lazy init at first feature dim
         self._last_feature_for_heads = None  # deprecated: kept only for legacy attribute readers
@@ -371,11 +483,17 @@ class RealTimeNeuralOptimizer:
         dim = len(features)
         if self.schema_dim is None:
             self.schema_dim = dim
-            # Order-sensitive deterministic schema hash covering version, dim, and named prefix contract.
-            names_sig = ",".join(self.prefix_feature_names)
-            payload = f"{self.schema_version}|dim={dim}|prefix={names_sig}|classes=ZABCDEFGHIJKLMNOP:20,50,100"
-            self.schema_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-            logger.info(f"🧠 [NRO] Schema locked dim={dim} hash={self.schema_hash}")
+            self.feature_manifest = build_feature_manifest(
+                prefix_names=self.prefix_feature_names,
+                dampen_calendar=bool(getattr(self, "dampen_calendar_features", True)),
+                target_dim=dim,
+            )
+            self.schema_hash = canonical_schema_hash(
+                self.feature_manifest,
+                schema_version=self.schema_version,
+                output_head_names=self.output_head_names,
+            )
+            logger.info(f"🧠 [NRO] Schema locked dim={dim} hash={self.schema_hash[:16]}...")
 
     def _quarantine(self, reason: str) -> None:
         self.quarantined = True
@@ -402,6 +520,11 @@ class RealTimeNeuralOptimizer:
             "feature_means": list(self.feature_means),
             "feature_stds": list(self.feature_stds),
             "n_samples_seen": int(self.n_samples_seen),
+            "schema_hash": self.schema_hash,
+            "schema_dim": self.schema_dim,
+            "output_head_names": tuple(self.output_head_names),
+            "feature_manifest": list(self.feature_manifest) if self.feature_manifest is not None else None,
+            "threshold_heads": json.loads(json.dumps(self.threshold_heads.to_state())) if self.threshold_heads else None,
         }
 
     def restore_last_good_checkpoint(self) -> bool:
@@ -413,6 +536,18 @@ class RealTimeNeuralOptimizer:
         self.feature_means = list(ckpt["feature_means"])
         self.feature_stds = list(ckpt["feature_stds"])
         self.n_samples_seen = int(ckpt["n_samples_seen"])
+        if ckpt.get("schema_hash") is not None:
+            self.schema_hash = ckpt["schema_hash"]
+        if ckpt.get("schema_dim") is not None:
+            self.schema_dim = int(ckpt["schema_dim"])
+        if ckpt.get("output_head_names") is not None:
+            self.output_head_names = tuple(ckpt["output_head_names"])
+        if ckpt.get("feature_manifest") is not None:
+            self.feature_manifest = list(ckpt["feature_manifest"])
+        if ckpt.get("threshold_heads") is not None:
+            heads_state = ckpt["threshold_heads"]
+            self._ensure_threshold_heads(int(heads_state.get("dim") or self.schema_dim or DEFAULT_EXPECTED_DIM))
+            self.threshold_heads.load_state(heads_state)
         self.quarantined = False
         self.quarantine_reason = ""
         logger.info("♻️ [NRO] Restored last known-good checkpoint")
@@ -1261,14 +1396,35 @@ class RealTimeNeuralOptimizer:
             logger.debug(f"load_threshold_heads: {e}")
             return False
 
+    def _checkpoint_checksum(self, payload: Dict[str, Any]) -> str:
+        body = {k: v for k, v in payload.items() if k != "checkpoint_checksum"}
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
     def save_checkpoint(self, path: str = "logs/nro_checkpoint.json") -> bool:
-        """Atomic versioned checkpoint for restart recovery (Issue #22)."""
+        """Atomic versioned checkpoint with manifest and SHA-256 integrity checksum (Issue #22)."""
         try:
-            payload = {
-                "checkpoint_version": 1,
+            manifest = self.feature_manifest
+            if manifest is None and self.schema_dim is not None:
+                manifest = build_feature_manifest(
+                    prefix_names=self.prefix_feature_names,
+                    dampen_calendar=bool(getattr(self, "dampen_calendar_features", True)),
+                    target_dim=int(self.schema_dim),
+                )
+            schema_hash = self.schema_hash
+            if schema_hash is None and manifest is not None:
+                schema_hash = canonical_schema_hash(
+                    manifest,
+                    schema_version=self.schema_version,
+                    output_head_names=self.output_head_names,
+                )
+            payload: Dict[str, Any] = {
+                "checkpoint_version": 2,
                 "schema_version": self.schema_version,
-                "schema_hash": self.schema_hash,
+                "schema_hash": schema_hash,
                 "schema_dim": self.schema_dim,
+                "output_head_names": list(self.output_head_names),
+                "feature_manifest": manifest,
                 "saved_at": time.time(),
                 "n_samples_seen": int(self.n_samples_seen),
                 "feature_means": list(self.feature_means or []),
@@ -1291,6 +1447,7 @@ class RealTimeNeuralOptimizer:
                 "settled_head_rounds": list(self._settled_head_order),
                 "unsettled_rounds": {str(k): v for k, v in self.unsettled_rounds.items()},
             }
+            payload["checkpoint_checksum"] = self._checkpoint_checksum(payload)
             self._atomic_write_json(path, payload)
             return True
         except Exception as e:
@@ -1298,48 +1455,123 @@ class RealTimeNeuralOptimizer:
             return False
 
     def load_checkpoint(self, path: str = "logs/nro_checkpoint.json") -> bool:
-        """Validated restore from versioned checkpoint; rejects incompatible or non-finite state (Issues #22, #23)."""
+        """
+        Fail-closed atomic checkpoint restore (Issues #22, #23).
+        Validates checksum, version, schema hash/manifest, output heads, dimensions,
+        and finiteness BEFORE mutating any attribute on self.
+        """
         if not path or not os.path.isfile(path):
             return False
         try:
             with open(path, "r", encoding="utf-8") as f:
                 payload = json.load(f)
-            if payload.get("checkpoint_version") != 1:
+            if not isinstance(payload, dict):
+                return False
+            if payload.get("checkpoint_version") != 2:
+                logger.warning("🧠 [NRO] Checkpoint version mismatch — refusing load")
+                return False
+            saved_checksum = payload.get("checkpoint_checksum")
+            if not isinstance(saved_checksum, str) or not saved_checksum:
+                logger.warning("🧠 [NRO] Checkpoint missing integrity checksum — refusing load")
+                return False
+            if saved_checksum != self._checkpoint_checksum(payload):
+                logger.warning("🧠 [NRO] Checkpoint checksum mismatch — refusing load")
                 return False
             if payload.get("schema_version") != self.schema_version:
                 logger.warning("🧠 [NRO] Checkpoint schema_version mismatch — refusing load")
                 return False
-            if self.schema_hash and payload.get("schema_hash") and payload["schema_hash"] != self.schema_hash:
-                logger.warning("🧠 [NRO] Checkpoint schema_hash mismatch — refusing load")
+
+            saved_heads = tuple(str(x) for x in (payload.get("output_head_names") or ()))
+            if saved_heads != tuple(self.output_head_names):
+                logger.warning(
+                    f"🧠 [NRO] Checkpoint output_head_names mismatch (saved={saved_heads}, live={self.output_head_names}) — refusing load"
+                )
                 return False
 
+            saved_manifest = payload.get("feature_manifest")
+            saved_hash = payload.get("schema_hash")
+            saved_dim = payload.get("schema_dim")
+            if saved_manifest is not None:
+                if not isinstance(saved_manifest, list) or not saved_manifest:
+                    logger.warning("🧠 [NRO] Checkpoint feature_manifest invalid — refusing load")
+                    return False
+                recomputed = canonical_schema_hash(
+                    saved_manifest,
+                    schema_version=self.schema_version,
+                    output_head_names=saved_heads,
+                )
+                if saved_hash != recomputed:
+                    logger.warning("🧠 [NRO] Checkpoint manifest hash mismatch — refusing load")
+                    return False
+                if saved_dim is not None and int(saved_dim) != len(saved_manifest):
+                    logger.warning("🧠 [NRO] Checkpoint schema_dim/manifest length mismatch — refusing load")
+                    return False
+
+            if self.schema_hash and saved_hash != self.schema_hash:
+                logger.warning("🧠 [NRO] Checkpoint schema_hash mismatch against live schema — refusing load")
+                return False
+
+            # Validate network payload completely before assigning
+            new_net = None
+            new_dim = int(saved_dim) if saved_dim is not None else self.schema_dim
             net_data = payload.get("net")
             if net_data is not None:
                 dim = int(net_data["input_dim"])
+                if new_dim is not None and dim != new_dim:
+                    logger.warning("🧠 [NRO] Checkpoint net.input_dim != schema_dim — refusing load")
+                    return False
                 hidden = list(net_data.get("hidden_dims") or [32, 16])
                 lr = float(net_data.get("lr", self.base_lr))
-                net = MLPNetwork(input_dim=dim, hidden_dims=hidden, learning_rate=lr)
-                net.weights = net_data["weights"]
-                net.biases = net_data["biases"]
-                if not net.weights_finite():
+                if not math.isfinite(lr) or lr <= 0:
+                    return False
+                cand_net = MLPNetwork(input_dim=dim, hidden_dims=hidden, learning_rate=lr)
+                cand_net.weights = net_data["weights"]
+                cand_net.biases = net_data["biases"]
+                if not cand_net.weights_finite():
                     self._quarantine("checkpoint_contains_non_finite_weights")
                     return False
-                self.net = net
-                self.schema_dim = dim
-            self.schema_hash = payload.get("schema_hash") or self.schema_hash
-            self.feature_means = list(payload.get("feature_means") or [])
-            self.feature_stds = list(payload.get("feature_stds") or [])
-            if self.feature_means and not all(math.isfinite(x) for x in self.feature_means):
+                new_net = cand_net
+                new_dim = dim
+
+            # Validate running stats before assigning
+            new_means = list(payload.get("feature_means") or [])
+            new_stds = list(payload.get("feature_stds") or [])
+            if new_means and not all(isinstance(x, (int, float)) and math.isfinite(x) for x in new_means):
                 self._quarantine("checkpoint_non_finite_means")
                 return False
-            if self.feature_stds and not all(math.isfinite(x) and x > 0 for x in self.feature_stds):
+            if new_stds and not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0 for x in new_stds):
                 self._quarantine("checkpoint_invalid_stds")
                 return False
-            self.n_samples_seen = int(payload.get("n_samples_seen", 0))
+            if new_dim is not None:
+                if new_means and len(new_means) != new_dim:
+                    return False
+                if new_stds and len(new_stds) != new_dim:
+                    return False
+
+            # Validate threshold heads before assigning
             heads_data = payload.get("threshold_heads")
-            if heads_data:
-                self._ensure_threshold_heads(int(heads_data.get("dim") or self.schema_dim or DEFAULT_EXPECTED_DIM))
-                self.threshold_heads.load_state(heads_data)
+            new_heads = None
+            if heads_data is not None:
+                h_dim = int(heads_data.get("dim") or new_dim or DEFAULT_EXPECTED_DIM)
+                if new_dim is not None and h_dim != new_dim:
+                    logger.warning("🧠 [NRO] Checkpoint threshold_heads.dim != schema_dim — refusing load")
+                    return False
+                cand_heads = NestedThresholdHeads(dim=h_dim, lr=0.01)
+                cand_heads.load_state(heads_data)
+                new_heads = cand_heads
+
+            # Commit atomically only after full validation succeeds
+            if new_net is not None:
+                self.net = new_net
+            self.schema_dim = new_dim
+            self.schema_hash = saved_hash or self.schema_hash
+            self.feature_manifest = list(saved_manifest) if saved_manifest is not None else self.feature_manifest
+            self.output_head_names = saved_heads
+            self.feature_means = new_means
+            self.feature_stds = new_stds
+            self.n_samples_seen = int(payload.get("n_samples_seen", 0))
+            if new_heads is not None:
+                self.threshold_heads = new_heads
             self.pending_head_rounds = {int(k): list(v) for k, v in (payload.get("pending_head_rounds") or {}).items()}
             self._settled_head_order = deque(int(x) for x in (payload.get("settled_head_rounds") or []))
             self.settled_head_rounds = set(self._settled_head_order)
@@ -1378,6 +1610,8 @@ class RealTimeNeuralOptimizer:
             "schema_version": self.schema_version,
             "schema_hash": self.schema_hash,
             "schema_dim": self.schema_dim,
+            "output_head_names": list(self.output_head_names),
+            "feature_manifest_len": len(self.feature_manifest) if self.feature_manifest is not None else 0,
             "prefix_feature_names": list(self.prefix_feature_names),
             "calendar_indices_dampened": list(CALENDAR_FEATURE_INDICES.keys())
             if getattr(self, "dampen_calendar_features", True)

@@ -50,11 +50,87 @@ def load_crashes_with_provenance(
     Fails closed (raises FileNotFoundError) if no valid real history is found
     and allow_synthetic is False.
     """
-    def _load_file(fpath: str) -> Tuple[List[float], int, int]:
+    def _extract_mult(obj: Dict[str, Any]) -> Optional[float]:
+        for k in ("crash", "crash_point", "multiplier", "crash_multiplier"):
+            if k in obj and obj[k] is not None:
+                try:
+                    return float(obj[k])
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    def _extract_rid(obj: Dict[str, Any]) -> Optional[Any]:
+        for k in ("round_number", "round_id", "round_no"):
+            if k in obj and obj[k] is not None:
+                return obj[k]
+        return None
+
+    def _canonical_rec_fp(source_id: str, rid: Any, ts: Any, val: float) -> str:
+        raw = json.dumps(
+            {"source_id": source_id, "round_number": rid, "timestamp": ts, "crash": round(val, 6)},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _load_file(fpath: str) -> Tuple[List[float], int, int, int, List[Dict[str, Any]]]:
         crashes: List[float] = []
-        dup_count = 0
+        exact_dup_count = 0
+        conflict_count = 0
         invalid_count = 0
-        seen_ids = set()
+        quarantine_sample: List[Dict[str, Any]] = []
+        seen_exact: Dict[Tuple[str, Any], str] = {}
+        # Map (source_id, round_number) -> (canonical_fp, first_val, first_ts)
+        seen_round_ids: Dict[Tuple[str, Any], Tuple[str, float, Any]] = {}
+        default_source = os.path.basename(fpath)
+
+        def _quarantine(entry: Dict[str, Any]) -> None:
+            if len(quarantine_sample) < 50:
+                quarantine_sample.append(entry)
+
+        def _ingest_dict(obj: Dict[str, Any], row_idx: int) -> None:
+            nonlocal exact_dup_count, conflict_count, invalid_count
+            val = _extract_mult(obj)
+            if val is None or val < 1.0:
+                invalid_count += 1
+                _quarantine({"row": row_idx, "reason": "invalid_multiplier", "round_number": _extract_rid(obj)})
+                return
+            source_id = str(obj.get("source_id") or obj.get("provider") or default_source)
+            rid = _extract_rid(obj)
+            ts = obj.get("timestamp")
+            fp = _canonical_rec_fp(source_id, rid, ts, val)
+            if rid is not None:
+                key = (source_id, rid)
+                prev = seen_round_ids.get(key)
+                if prev is not None:
+                    prev_fp, prev_val, prev_ts = prev
+                    if fp == prev_fp:
+                        exact_dup_count += 1
+                        _quarantine({"row": row_idx, "reason": "exact_duplicate", "source_id": source_id, "round_number": rid})
+                        return
+                    conflict_count += 1
+                    _quarantine({
+                        "row": row_idx,
+                        "reason": "conflicting_round_id",
+                        "source_id": source_id,
+                        "round_number": rid,
+                        "first_value": prev_val,
+                        "conflict_value": val,
+                        "first_ts": prev_ts,
+                        "conflict_ts": ts,
+                    })
+                    return
+                seen_round_ids[key] = (fp, val, ts)
+            else:
+                # No round_number: still deduplicate identical (source_id, timestamp, crash) records
+                if ts is not None:
+                    ek = (source_id, ts)
+                    if seen_exact.get(ek) == fp:
+                        exact_dup_count += 1
+                        _quarantine({"row": row_idx, "reason": "exact_duplicate_no_id", "source_id": source_id, "timestamp": ts})
+                        return
+                    seen_exact[ek] = fp
+            crashes.append(val)
 
         if fpath.endswith((".json", ".jsonl")):
             with open(fpath, "r", encoding="utf-8") as f:
@@ -68,35 +144,22 @@ def load_crashes_with_provenance(
                 except Exception:
                     parsed_list = None
             if parsed_list is not None:
-                for item in parsed_list:
+                for idx, item in enumerate(parsed_list, 1):
                     if isinstance(item, (int, float)):
                         val = float(item)
                         if val >= 1.0:
                             crashes.append(val)
                         else:
                             invalid_count += 1
+                            _quarantine({"row": idx, "reason": "invalid_multiplier"})
                     elif isinstance(item, dict):
-                        val = None
-                        for k in ("crash", "crash_point", "multiplier", "crash_multiplier"):
-                            if k in item:
-                                try:
-                                    val = float(item[k])
-                                except (TypeError, ValueError):
-                                    val = None
-                                break
-                        if val is None or val < 1.0:
-                            invalid_count += 1
-                            continue
-                        rid = (item.get("round_number"), item.get("timestamp"), val)
-                        if item.get("round_number") is not None and rid in seen_ids:
-                            dup_count += 1
-                            continue
-                        if item.get("round_number") is not None:
-                            seen_ids.add(rid)
-                        crashes.append(val)
+                        _ingest_dict(item, idx)
+                    else:
+                        invalid_count += 1
+                        _quarantine({"row": idx, "reason": "invalid_row_type"})
             else:
                 with open(fpath, "r", encoding="utf-8") as f:
-                    for line in f:
+                    for idx, line in enumerate(f, 1):
                         line = line.strip()
                         if not line:
                             continue
@@ -104,29 +167,14 @@ def load_crashes_with_provenance(
                             obj = json.loads(line)
                         except Exception:
                             invalid_count += 1
+                            _quarantine({"row": idx, "reason": "json_parse_error"})
                             continue
                         if not isinstance(obj, dict):
                             invalid_count += 1
+                            _quarantine({"row": idx, "reason": "non_object_row"})
                             continue
-                        val = None
-                        for k in ("crash", "crash_point", "multiplier", "crash_multiplier"):
-                            if k in obj:
-                                try:
-                                    val = float(obj[k])
-                                except (TypeError, ValueError):
-                                    val = None
-                                break
-                        if val is None or val < 1.0:
-                            invalid_count += 1
-                            continue
-                        rid = (obj.get("round_number"), obj.get("timestamp"), val)
-                        if obj.get("round_number") is not None and rid in seen_ids:
-                            dup_count += 1
-                            continue
-                        if obj.get("round_number") is not None:
-                            seen_ids.add(rid)
-                        crashes.append(val)
-            return crashes, dup_count, invalid_count
+                        _ingest_dict(obj, idx)
+            return crashes, exact_dup_count, conflict_count, invalid_count, quarantine_sample
 
         if fpath.endswith((".db", ".sqlite", ".sqlite3")):
             import sqlite3
@@ -135,34 +183,34 @@ def load_crashes_with_provenance(
                 cur = con.cursor()
                 col_info = [c[1] for c in cur.execute("PRAGMA table_info(rounds);").fetchall()]
                 mult_col = "crash_multiplier" if "crash_multiplier" in col_info else ("crash" if "crash" in col_info else None)
-                id_col = "round_number" if "round_number" in col_info else None
+                id_col = "round_number" if "round_number" in col_info else ("round_id" if "round_id" in col_info else None)
+                ts_col = "timestamp" if "timestamp" in col_info else None
+                src_col = "source_id" if "source_id" in col_info else None
                 if mult_col:
-                    sel = f"{id_col}, {mult_col}" if id_col else mult_col
+                    sel = ", ".join([
+                        id_col if id_col else "NULL",
+                        ts_col if ts_col else "NULL",
+                        src_col if src_col else "NULL",
+                        mult_col,
+                    ])
                     rows = cur.execute(f"SELECT {sel} FROM rounds ORDER BY rowid ASC;").fetchall()
-                    for r in rows:
-                        if id_col:
-                            rid, raw_v = r[0], r[1]
-                        else:
-                            rid, raw_v = None, r[0]
+                    for idx, r in enumerate(rows, 1):
+                        rid, ts, src, raw_v = r[0], r[1], r[2], r[3]
                         if raw_v is None:
                             invalid_count += 1
+                            _quarantine({"row": idx, "reason": "invalid_multiplier", "round_number": rid})
                             continue
-                        val = float(raw_v)
-                        if val < 1.0:
-                            invalid_count += 1
-                            continue
-                        if rid is not None:
-                            key = (rid, val)
-                            if key in seen_ids:
-                                dup_count += 1
-                                continue
-                            seen_ids.add(key)
-                        crashes.append(val)
+                        _ingest_dict({
+                            "source_id": src or default_source,
+                            "round_number": rid,
+                            "timestamp": ts,
+                            "crash_multiplier": raw_v,
+                        }, idx)
             finally:
                 con.close()
-            return crashes, dup_count, invalid_count
+            return crashes, exact_dup_count, conflict_count, invalid_count, quarantine_sample
 
-        return [], 0, 0
+        return [], 0, 0, 0, []
 
     def _try_path(p: str) -> Optional[Tuple[List[float], Dict[str, Any]]]:
         if os.path.isdir(p):
@@ -172,33 +220,45 @@ def load_crashes_with_provenance(
                 if res is not None:
                     return res
             all_crashes: List[float] = []
-            dups = 0
+            exact_dups = 0
+            conflicts = 0
             invalids = 0
+            q_sample: List[Dict[str, Any]] = []
             for fname in sorted(os.listdir(p)):
                 if not (fname.startswith("round_") and fname.endswith(".json")):
                     continue
                 subpath = os.path.join(p, fname)
                 if os.path.isfile(subpath):
-                    cs, d, inv = _load_file(subpath)
+                    cs, ed, cf, inv, qs = _load_file(subpath)
                     all_crashes.extend(cs)
-                    dups += d
+                    exact_dups += ed
+                    conflicts += cf
                     invalids += inv
+                    for item in qs:
+                        if len(q_sample) < 50:
+                            q_sample.append(item)
             if all_crashes:
                 prov = {
                     "source_type": "real_history",
                     "source_path": os.path.abspath(p),
                     "sha256": _sha256_floats(all_crashes),
                     "valid_count": len(all_crashes),
-                    "duplicate_count": dups,
+                    "duplicate_count": exact_dups,
+                    "exact_duplicate_count": exact_dups,
+                    "conflict_count": conflicts,
                     "invalid_count": invalids,
+                    "quarantine_sample": q_sample,
                 }
-                logger.info(f"Loaded {len(all_crashes):,} crashes from directory '{p}' (dups={dups}, invalid={invalids})")
+                logger.info(
+                    f"Loaded {len(all_crashes):,} crashes from directory '{p}' "
+                    f"(exact_dups={exact_dups}, conflicts={conflicts}, invalid={invalids})"
+                )
                 return all_crashes, prov
             return None
 
         if os.path.isfile(p):
             try:
-                cs, d, inv = _load_file(p)
+                cs, ed, cf, inv, qs = _load_file(p)
             except Exception as exc:
                 logger.warning(f"Failed to read history '{p}': {exc}")
                 return None
@@ -208,10 +268,16 @@ def load_crashes_with_provenance(
                     "source_path": os.path.abspath(p),
                     "sha256": _sha256_file(p),
                     "valid_count": len(cs),
-                    "duplicate_count": d,
+                    "duplicate_count": ed,
+                    "exact_duplicate_count": ed,
+                    "conflict_count": cf,
                     "invalid_count": inv,
+                    "quarantine_sample": qs,
                 }
-                logger.info(f"Loaded {len(cs):,} crashes from '{p}' (dups={d}, invalid={inv})")
+                logger.info(
+                    f"Loaded {len(cs):,} crashes from '{p}' "
+                    f"(exact_dups={ed}, conflicts={cf}, invalid={inv})"
+                )
                 return cs, prov
         return None
 
@@ -270,7 +336,10 @@ def load_crashes_with_provenance(
         "sha256": _sha256_floats(simulated),
         "valid_count": len(simulated),
         "duplicate_count": 0,
+        "exact_duplicate_count": 0,
+        "conflict_count": 0,
         "invalid_count": 0,
+        "quarantine_sample": [],
     }
     return simulated, prov
 

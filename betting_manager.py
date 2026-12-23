@@ -122,15 +122,34 @@ try:
 except Exception:
     OnlineCalibrator = None  # type: ignore
 try:
-    from prediction_ledger import PredictionLedger, freeze_prediction
+    from prediction_ledger import PredictionKey, PredictionLedger, RoundContext, freeze_prediction
 except Exception:
+    PredictionKey = None  # type: ignore
     PredictionLedger = None  # type: ignore
+    RoundContext = None  # type: ignore
     freeze_prediction = None  # type: ignore
 try:
-    from intelligence_policy import IntelligencePolicy, decision_fusion_packet
+    from intelligence_policy import (
+        AuthoritativeTMPolicy,
+        IntelligencePolicy,
+        TMProposal,
+        decision_fusion_packet,
+        startup_gate,
+    )
 except Exception:
+    AuthoritativeTMPolicy = None  # type: ignore
     IntelligencePolicy = None  # type: ignore
+    TMProposal = None  # type: ignore
     decision_fusion_packet = None  # type: ignore
+    startup_gate = None  # type: ignore
+try:
+    from config_validator import validate_config as _validate_runtime_config
+except Exception:
+    _validate_runtime_config = None  # type: ignore
+try:
+    from runtime_paths import status_path as _rp_status_path
+except Exception:
+    _rp_status_path = None  # type: ignore
 
 
 # SHTC — Signal–Hit Timing Calibrator (additive soft HOLD/ADVANCE)
@@ -1096,9 +1115,63 @@ class BettingManager:
         self._last_trace_id = ""
         self._intel_reasons: list = []
         self.prediction_ledger = PredictionLedger() if PredictionLedger is not None else None
+        self.prediction_ledger_path = (
+            str(_rp_status_path("prediction_ledger.json", env_names=("F35_PREDICTION_LEDGER_FILE",)))
+            if _rp_status_path is not None
+            else os.path.join("analysis_report", "prediction_ledger.json")
+        )
+        if self.prediction_ledger is not None:
+            try:
+                _loaded = self.prediction_ledger.load(self.prediction_ledger_path)
+                if _loaded:
+                    logger.info(
+                        f"📒 [PredictionLedger] Restored pending={len(self.prediction_ledger.pending)} "
+                        f"watermark_seq={self.prediction_ledger.watermark_sequence} from {self.prediction_ledger_path}"
+                    )
+            except Exception as _pl_load_err:
+                logger.warning(f"📒 [PredictionLedger] load warning: {_pl_load_err}")
+        self._event_sequence = int(getattr(self.prediction_ledger, "watermark_sequence", 0) or 0)
+        self._current_round_context = None
+        self._next_target_event_id = ""
+        self._next_target_sequence = 0
         self.intelligence_policy = (
             IntelligencePolicy.from_config(self.config) if IntelligencePolicy is not None else None
         )
+        _strat_cfg = self.config.get("strategy") if isinstance(self.config.get("strategy"), dict) else {}
+        _t_rng = _strat_cfg.get("T_range") if isinstance(_strat_cfg.get("T_range"), (list, tuple)) and len(_strat_cfg.get("T_range")) == 2 else (2, 7)
+        _m_rng = _strat_cfg.get("M_range") if isinstance(_strat_cfg.get("M_range"), (list, tuple)) and len(_strat_cfg.get("M_range")) == 2 else (6, 12)
+        self.authoritative_tm_policy = (
+            AuthoritativeTMPolicy(
+                base_T=int(_strat_cfg.get("base_T", _strat_cfg.get("T", 5)) or 5),
+                base_M=int(_strat_cfg.get("base_M", _strat_cfg.get("M", 11)) or 11),
+                t_range=(int(_t_rng[0]), int(_t_rng[1])),
+                m_range=(int(_m_rng[0]), int(_m_rng[1])),
+                hist_max_cold=int(_strat_cfg.get("hist_max_cold", 15) or 15),
+                require_full_cover=bool((self.config.get("t_regime_policy") or {}).get("require_full_cover", True)),
+                lock_during_sequence=True,
+            )
+            if AuthoritativeTMPolicy is not None
+            else None
+        )
+        # Validate configuration contradictions at startup (blocks on ERROR unless explicitly opted out).
+        if startup_gate is not None and _validate_runtime_config is not None:
+            _block_cfg = (
+                bool(self.config.get("strict_startup_validation", True))
+                and os.environ.get("F35_ALLOW_CONFIG_ERRORS", "0") != "1"
+                and not bool((self.config.get("bot") or {}).get("dry_run", True))
+            )
+            try:
+                _gate_res = self.validate_startup_config(block_on_errors=_block_cfg)
+                self._effective_config_hash = _gate_res.get("effective_config_hash", "")
+                if _gate_res.get("error_count", 0) > 0:
+                    logger.warning(
+                        f"⚠️ [StartupGate] {_gate_res['error_count']} config ERROR(s) present in dry-run "
+                        f"(hash={self._effective_config_hash}); live mode is BLOCKED until resolved."
+                    )
+            except RuntimeError:
+                raise
+            except Exception as _sg_init_err:
+                logger.warning(f"⚠️ [StartupGate] validation note: {_sg_init_err}")
         self._seq_size_mult = None  # LOCK size mult for active sequence
         self._post_deep_cold_left = 0
         self._t_soft_delay = 0
@@ -1289,6 +1362,55 @@ class BettingManager:
                 task.cancel()
         if self.health_server:
             await self.health_server.stop()
+        self._save_prediction_ledger()
+
+    def validate_startup_config(self, *, block_on_errors: bool = True) -> dict:
+        """Run config_validator + shadow/CRA invariants; raises RuntimeError on ERROR findings when blocking."""
+        if startup_gate is None or _validate_runtime_config is None:
+            raise RuntimeError("config_validator or intelligence_policy.startup_gate unavailable")
+        return startup_gate(
+            self.config,
+            _validate_runtime_config,
+            getattr(self, "intelligence_policy", None),
+            source_path="runtime",
+            block_on_errors=block_on_errors,
+        )
+
+    def _save_prediction_ledger(self) -> None:
+        ledger = getattr(self, "prediction_ledger", None)
+        path = getattr(self, "prediction_ledger_path", "")
+        if ledger is None or not path:
+            return
+        try:
+            ledger.save(path)
+        except Exception as _pl_err:
+            logger.warning(f"📒 [PredictionLedger] atomic save failed ({path}): {_pl_err}")
+
+    def _apply_authoritative_tm(self, proposals: list, *, reason: str = "") -> Optional[Any]:
+        """Single live T/M transition boundary delegating to AuthoritativeTMPolicy (R17)."""
+        pol = getattr(self, "authoritative_tm_policy", None)
+        eng = getattr(self, "engine", None)
+        if pol is None or eng is None:
+            return None
+        cur_T = int(getattr(eng, "current_T", getattr(eng, "base_T", 5)) or 5)
+        cur_M = int(getattr(eng, "current_M", getattr(eng, "base_M", 11)) or 11)
+        seq_active = bool(getattr(eng, "active_bet_sequence", False))
+        locked_T = getattr(self, "_seq_entry_T", cur_T) if seq_active else None
+        locked_M = getattr(self, "_sequence_M_contract", cur_M) if seq_active else None
+        dec = pol.reconcile(
+            current_T=cur_T,
+            current_M=cur_M,
+            proposals=list(proposals or []),
+            active_sequence=seq_active,
+            locked_T=(int(locked_T) if locked_T is not None else None),
+            locked_M=(int(locked_M) if locked_M is not None else None),
+        )
+        eng.current_T = int(dec.final_T)
+        eng.current_M = int(dec.final_M)
+        self._last_tm_decision = dec.to_dict()
+        if dec.rejected_changes:
+            logger.info(f"🛡️ [AuthTM:{reason}] final=({dec.final_T},{dec.final_M}) rejected={dec.rejected_changes}")
+        return dec
 
     @staticmethod
     def _task_done_callback(task: asyncio.Task):
@@ -4029,17 +4151,20 @@ class BettingManager:
         return {"vault": banked, "p2": credited, "working": working}
 
 
-    def _intel_tick(self, crash_val: float, round_no: int = 0) -> None:
-        """Phase 1–2: update spell engine and fuse module evidence (additive)."""
+    def _intel_tick(self, crash_val: float, round_no: int = 0, *, round_context: Optional[Any] = None) -> None:
+        """Phase 1–2: update spell engine and fuse module evidence (additive, fresh-metadata enforced)."""
         evidences = []
-        # A1 Spell
+        # A1 Spell — just updated for this exact round_no, so watermark is truthful
         if getattr(self, "spell_engine", None) is not None:
             try:
                 self.spell_engine.update(float(crash_val), round_no=int(round_no))
                 pkt = self.spell_engine.as_module_evidence()
                 self._last_spell_advice = self.spell_engine.get_advice()
                 if ModuleFusion is not None:
-                    evidences.append(ModuleFusion.evidence_from_spell(pkt))
+                    ev_sp = ModuleFusion.evidence_from_spell(pkt)
+                    if ev_sp.round_no is None and round_no:
+                        ev_sp.round_no = int(round_no)
+                    evidences.append(ev_sp)
                 else:
                     evidences.append(pkt)
                 # Soft injector path: pass urgency into kwargs path without forcing
@@ -4082,8 +4207,8 @@ class BettingManager:
                     except Exception:
                         haz = {}
                 if haz:
+                    # Preserve producer's real watermark — do NOT stamp current round onto cached dict (R07)
                     ev_h = ModuleFusion.evidence_from_hazard(haz if isinstance(haz, dict) else {})
-                    ev_h.round_no = int(round_no) if round_no else None
                     evidences.append(ev_h)
                 # Trajectory
                 traj = {}
@@ -4094,7 +4219,6 @@ class BettingManager:
                         traj = {}
                 if traj:
                     ev_t = ModuleFusion.evidence_from_trajectory(traj if isinstance(traj, dict) else {})
-                    ev_t.round_no = int(round_no) if round_no else None
                     evidences.append(ev_t)
                 # Overload
                 ov = {}
@@ -4108,9 +4232,8 @@ class BettingManager:
                         ov = {}
                 if ov:
                     ev_o = ModuleFusion.evidence_from_overload(ov if isinstance(ov, dict) else {})
-                    ev_o.round_no = int(round_no) if round_no else None
                     evidences.append(ev_o)
-                # NRO soft — wired directly to live RealTimeNeuralOptimizer.last_output / last_decision_snapshot (Issue #4)
+                # NRO soft — wired strictly to live RealTimeNeuralOptimizer.last_output (no legacy last_nro fallback)
                 nro = {}
                 try:
                     nro_obj = getattr(getattr(self, "engine", None), "neural_optimizer", None) or getattr(self, "nro", None)
@@ -4118,14 +4241,10 @@ class BettingManager:
                         _out = getattr(nro_obj, "last_output", None) or {}
                         if isinstance(_out, dict) and _out.get("fresh") and not _out.get("quarantined"):
                             nro = dict(_out)
-                        elif hasattr(self, "engine") and getattr(self.engine, "last_nro", None):
-                            nro = dict(self.engine.last_nro)
                 except Exception:
                     nro = {}
                 if nro and nro.get("p_ge_2x") is not None:
                     ev_n = ModuleFusion.evidence_from_nro(nro)
-                    _nro_r = nro.get("round_no")
-                    ev_n.round_no = int(_nro_r) if _nro_r is not None else None
                     evidences.append(ev_n)
             except Exception as e:
                 logger.debug(f"[Fusion] evidence collect: {e}")
@@ -4163,6 +4282,7 @@ class BettingManager:
                     evidences,
                     round_no=int(round_no) if round_no else None,
                     policy=getattr(self, "intelligence_policy", None),
+                    require_fresh_metadata=True,
                 )
                 self._last_fusion = result.to_dict()
                 self._last_fusion_decision = (
@@ -4170,20 +4290,34 @@ class BettingManager:
                         self._last_fusion,
                         self.intelligence_policy,
                         expected_round=int(round_no) if round_no else None,
+                        target_round=(int(round_no) + 1) if round_no else None,
                     )
                     if (decision_fusion_packet is not None and getattr(self, "intelligence_policy", None) is not None)
                     else None
                 )
                 self._intel_reasons = list(result.reasons or [])
 
-                # Freeze immutable pre-round prediction packet for target_round = round_no + 1 (Issue #1).
-                # Must NOT overwrite or contaminate settlement calibration for round_no!
+                # Freeze immutable pre-round prediction packet keyed by canonical (panel, event_id).
+                # Uses monotonic internal sequence so reused provider round numbers never collide!
                 if freeze_prediction is not None and getattr(self, "prediction_ledger", None) is not None and round_no:
                     try:
                         _nro_obj = getattr(getattr(self, "engine", None), "neural_optimizer", None)
                         _schema_hash = str(getattr(_nro_obj, "schema_hash", "unknown") or "unknown")
                         _model_ver = str(getattr(_nro_obj, "schema_version", "unknown") or "unknown")
                         _target_round = int(round_no) + 1
+                        _cur_seq = int(getattr(self, "_event_sequence", 0) or 0)
+                        _next_seq = _cur_seq + 1
+                        _next_event_id = f"seq-{_next_seq}|tgt-{_target_round}"
+                        _rctx = (
+                            RoundContext(
+                                event_id=_next_event_id,
+                                sequence=_next_seq,
+                                provider_round_id=str(_target_round),
+                                observed_through_sequence=_cur_seq,
+                            )
+                            if RoundContext is not None
+                            else None
+                        )
                         _rec = freeze_prediction(
                             target_round=_target_round,
                             observed_through_round=int(round_no),
@@ -4197,9 +4331,17 @@ class BettingManager:
                                 getattr(self, "intelligence_policy", None)
                                 and self.intelligence_policy.fusion_live_enabled
                             ),
+                            round_context=_rctx,
+                            probability_semantics=str(
+                                self._last_fusion.get("probability_semantics", "uncalibrated_sigmoid_heuristic")
+                            ),
+                            action_taken=str(getattr(self, "last_signal", "WAIT") or "WAIT"),
                         )
-                        self.prediction_ledger.freeze(_rec)
+                        self.prediction_ledger.freeze_once(_rec)
+                        self._next_target_event_id = _next_event_id
+                        self._next_target_sequence = _next_seq
                         self._last_trace_id = _rec.trace_id
+                        self._save_prediction_ledger()
                     except Exception as _fr_err:
                         logger.debug(f"[PredictionLedger] freeze skip: {_fr_err}")
 
@@ -4231,13 +4373,76 @@ class BettingManager:
                             # Only allow lower T when M cover still satisfies hist max
                             hist = int(getattr(self.engine, "hist_max_cold", 15) or 15)
                             m = int(getattr(self.engine, "current_M", 10) or 10)
-                            if sug < cur and (sug + m) >= hist:
+                            if sug < cur and TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                                _tm_dec = self._apply_authoritative_tm(
+                                    [TMProposal(source="SPELL_HINT", proposed_T=sug, reason="spell_t_floor_hint")],
+                                    reason="spell_t_floor_hint",
+                                )
+                                if _tm_dec is not None and _tm_dec.final_T != cur:
+                                    logger.info(f"🧠 [Spell] AuthTM T floor hint applied T→{_tm_dec.final_T}")
+                            elif sug < cur and (sug + m) >= hist:
                                 self.engine.current_T = sug
                                 logger.info(f"🧠 [Spell] T floor hint applied T→{sug} (cover {sug}+{m}>={hist})")
                         except Exception:
                             pass
             except Exception as e:
                 logger.debug(f"[Fusion] fuse fail: {e}")
+
+    def _intel_score_prediction(
+        self,
+        *,
+        crash_val: float,
+        round_no: int = 0,
+        event_id: Optional[str] = None,
+        sequence: Optional[int] = None,
+        panel: int = 1,
+    ) -> Optional[dict]:
+        """
+        Decoupled all-round prediction scoring (R09):
+        Evaluates EVERY eligible frozen prediction (including HOLD/no-bet rounds)
+        against crash>=2.0x independently of wager settlement.
+        """
+        cal = getattr(self, "online_calibrator", None)
+        ledger = getattr(self, "prediction_ledger", None)
+        if cal is None or ledger is None:
+            return None
+        outcome = {"crash_val": float(crash_val), "hit_2x": bool(crash_val >= 2.0), "round_no": int(round_no)}
+        pred = ledger.consume_for_scoring(
+            int(round_no),
+            event_id=event_id,
+            sequence=sequence,
+            panel=int(panel),
+            outcome=outcome,
+            require_p_hat=True,
+            pop_pending=False,
+        )
+        if pred is None:
+            return None
+        self._save_prediction_ledger()
+        contribs = pred.contributions_as_dicts()
+        weights = dict(pred.weights) or (
+            getattr(self.module_fusion, "weights", None) if getattr(self, "module_fusion", None) else None
+        )
+        out = cal.observe_settlement(
+            won=bool(crash_val >= 2.0),
+            p_hat=float(pred.p_hat),
+            contributions=contribs,
+            fusion_weights=weights,
+            panel=int(panel),
+            round_no=int(pred.sequence if pred.sequence > 0 else round_no),
+            stake=0.0,
+        )
+        _ol_live = (
+            self.intelligence_policy.online_learning_live_enabled
+            if getattr(self, "intelligence_policy", None) is not None
+            else False
+        )
+        if out.get("promoted") and _ol_live and getattr(self, "module_fusion", None) is not None:
+            try:
+                self.module_fusion._load_weights()
+            except Exception:
+                pass
+        return out
 
     def _intel_observe_settlement(
         self,
@@ -4246,8 +4451,14 @@ class BettingManager:
         panel: int = 1,
         round_no: int = 0,
         stake: float = 0.0,
+        event_id: Optional[str] = None,
+        sequence: Optional[int] = None,
+        crash_val: Optional[float] = None,
     ) -> None:
-        """Phase 3: round-matched online calibration using frozen pre-round prediction ONLY (Issue #1)."""
+        """
+        Phase 3 wager-settlement pairing keyed on canonical (panel, event_id).
+        Does NOT double-score OnlineCalibrator if _intel_score_prediction already evaluated this event.
+        """
         cal = getattr(self, "online_calibrator", None)
         if cal is None:
             return
@@ -4255,12 +4466,32 @@ class BettingManager:
         if ledger is None:
             logger.warning("[OnlineCalibrator] PredictionLedger unavailable — skipping calibration update")
             return
-        pred = ledger.consume_for_settlement(int(round_no), panel=int(panel), require_p_hat=True)
+        _eff_eid = event_id or getattr(self, "_active_target_event_id", None)
+        _outcome = {
+            "won": bool(won),
+            "round_no": int(round_no),
+            "stake": float(stake),
+            "crash_val": (float(crash_val) if crash_val is not None else None),
+        }
+        already_scored = (
+            _eff_eid is not None and (int(panel), str(_eff_eid)) in getattr(ledger, "scored_keys", set())
+        )
+        pred = ledger.consume_for_settlement(
+            int(round_no),
+            panel=int(panel),
+            event_id=_eff_eid,
+            sequence=sequence,
+            outcome=_outcome,
+            require_p_hat=True,
+        )
+        self._save_prediction_ledger()
         if pred is None:
             logger.info(
-                f"🧠 [OnlineCalibrator] Skipped settlement round={round_no} panel={panel}: "
+                f"🧠 [OnlineCalibrator] Skipped settlement round={round_no} event={_eff_eid} panel={panel}: "
                 f"no matching frozen pre-round prediction (never falling back to latest fusion)"
             )
+            return
+        if already_scored:
             return
         p_hat = float(pred.p_hat)
         contribs = pred.contributions_as_dicts()
@@ -4273,7 +4504,7 @@ class BettingManager:
             contributions=contribs,
             fusion_weights=weights,
             panel=int(panel),
-            round_no=int(round_no),
+            round_no=int(pred.sequence if pred.sequence > 0 else round_no),
             stake=float(stake),
         )
         _ol_live = (
@@ -4346,7 +4577,12 @@ class BettingManager:
 
         _pol = getattr(self, "intelligence_policy", None)
         if decision_fusion_packet is not None and _pol is not None:
-            fusion = decision_fusion_packet(getattr(self, "_last_fusion", None), _pol)
+            _exp_r = getattr(self, "current_round_no", None)
+            fusion = decision_fusion_packet(
+                getattr(self, "_last_fusion", None),
+                _pol,
+                expected_round=(int(_exp_r) if _exp_r else None),
+            )
         else:
             raw_f = getattr(self, "_last_fusion", None) or {}
             fusion = raw_f if (isinstance(raw_f, dict) and raw_f.get("enabled") is True and not raw_f.get("shadow_mode", False)) else {}
@@ -7242,6 +7478,24 @@ class BettingManager:
         logger.info(f"🎯 [OpportunityEngine] Round #{round_no}: Target={self.last_opportunity_decision.selected_target:.2f}x | Fire={self.last_opportunity_decision.fire} | Quality={self.last_opportunity_decision.quality.value}")
         logger.info(f"💥 BettingManager received round #{round_no} crash: {crash_val:.2f}x")
 
+        # Advance canonical internal event sequence (monotonic across provider round-ID resets)
+        self._event_sequence = int(getattr(self, "_event_sequence", 0) or 0) + 1
+        _active_target_eid = getattr(self, "_next_target_event_id", "") or event_key or f"seq-{self._event_sequence}|tgt-{round_no}"
+        self._active_target_event_id = _active_target_eid
+
+        # Score the frozen pre-round prediction for THIS arrived round BEFORE _intel_tick freezes round+1.
+        # Runs for ALL eligible rounds (including HOLD/no-bet rounds) to avoid selection bias (R09).
+        try:
+            self._intel_score_prediction(
+                crash_val=float(crash_val),
+                round_no=int(round_no),
+                event_id=_active_target_eid,
+                sequence=int(self._event_sequence),
+                panel=1,
+            )
+        except Exception as _sc_e:
+            logger.debug(f"[Intelligence] all-round score error: {_sc_e}")
+
         # ── Phase 1–2: Spell update + multi-module fusion (shadow-safe) ──────
         try:
             self._intel_tick(crash_val=crash_val, round_no=round_no)
@@ -7337,6 +7591,9 @@ class BettingManager:
                     panel=1,
                     round_no=int(round_no),
                     stake=float(actual_settle),
+                    event_id=getattr(self, "_active_target_event_id", None),
+                    sequence=int(getattr(self, "_event_sequence", 0) or 0) or None,
+                    crash_val=float(crash_val),
                 )
             except Exception as _ol_e:
                 logger.debug(f"[Intelligence] settle learn skip: {_ol_e}")
@@ -8043,7 +8300,13 @@ class BettingManager:
                     if not getattr(self.engine, "active_bet_sequence", False):
                         if self.engine.current_M > gov_params.M:
                             old_m = self.engine.current_M
-                            self.engine.current_M = int(gov_params.M)
+                            if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                                self._apply_authoritative_tm(
+                                    [TMProposal(source="GOVERNOR_DEFENSIVE", proposed_M=int(gov_params.M), reason="defensive_posture")],
+                                    reason="governor_defensive",
+                                )
+                            else:
+                                self.engine.current_M = int(gov_params.M)
                             logger.info(f"🛡️ [Governor] Defensive M restriction {old_m} -> {self.engine.current_M}")
                     self.panel2_enabled = False
                     if getattr(self, "injector", None) is not None and self.injector.is_active_sequence():
@@ -8482,7 +8745,13 @@ class BettingManager:
                 balance=balance
             )
             if start_stake >= stake_floor and eff_M >= 1:
-                self.engine.current_M = eff_M
+                if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                    self._apply_authoritative_tm(
+                        [TMProposal(source="AGM_BYPASS", proposed_M=int(eff_M), reason="bypass_entry")],
+                        reason="agm_bypass",
+                    )
+                else:
+                    self.engine.current_M = eff_M
                 self.engine.active_bet_sequence = True
                 self.engine.martingale_step = 0
                 self.engine.martingale_start_stake = start_stake
@@ -8732,7 +9001,13 @@ class BettingManager:
                         # Only permit cold monitor to defensively raise T or maintain it; never lower authoritative dynamic T
                         advised_t = int(cold_adv.get("advised_T", old_t))
                         if advised_t > old_t:
-                            self.engine.current_T = advised_t
+                            if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                                self._apply_authoritative_tm(
+                                    [TMProposal(source="COLD_MONITOR", proposed_T=advised_t, reason="defensive_t_raise")],
+                                    reason="cold_monitor",
+                                )
+                            else:
+                                self.engine.current_T = advised_t
                             reason += f" | T Adjusted {old_t}->{self.engine.current_T}"
                             logger.info(f"❄️ [Cold Monitor T Adjustment] Authoritative T raised from {old_t} to {self.engine.current_T} ({cold_adv.get('risk_tier')})")
                         else:
@@ -11316,8 +11591,16 @@ class BettingManager:
 
                             self.engine.base_T = new_T
                             self.engine.base_M = new_M
-                            self.engine.current_T = new_T
-                            self.engine.current_M = new_M
+                            if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                                _ad_dec = self._apply_authoritative_tm(
+                                    [TMProposal(source="AUTO_BACKTEST", proposed_T=new_T, proposed_M=new_M, reason="backtest_adopt")],
+                                    reason="auto_backtest_adopt",
+                                )
+                                if _ad_dec is not None:
+                                    new_T, new_M = int(_ad_dec.final_T), int(_ad_dec.final_M)
+                            else:
+                                self.engine.current_T = new_T
+                                self.engine.current_M = new_M
 
                             if "strategy" not in self.config or not isinstance(self.config["strategy"], dict):
                                 self.config["strategy"] = {}

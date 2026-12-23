@@ -1,0 +1,39 @@
+name: Cockpit Remediation CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  offline-remediation-suite:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Syntax compile check (stdlib only)
+        run: |
+          python - <<'PY'
+          import compileall, sys
+          ok = compileall.compile_dir(".", quiet=1, rx=r"(node_modules|\.git|__pycache__)")
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Run deterministic remediation regression suite
+        run: python -m unittest test_remediation_suite -v
+
+      - name: Run config validator (informational until YAML contradictions resolved)
+        continue-on-error: true
+        run: python config_validator.py --config config_enhanced.yaml
