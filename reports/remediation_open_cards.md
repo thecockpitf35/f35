@@ -1,6 +1,6 @@
 # TheCockpit_f35 — Remediation Certification & Open Cards (Issues 1–29 & `issues2.txt`)
 
-> **Scope & Honesty Note:** This container runs pure Python 3.11 stdlib only (`flask`, `yaml`, `numpy`, `pandas`, `pytest` are absent) and does **not** contain the production 210k+ history (`aviator_data.db` / `round_data/all_rounds.jsonl`) or a remote GitHub Actions runner. All code-level changes were verified offline with `python3 -m py_compile`, the exact CI `compileall` regex and static enforcement guards, `config_validator.py`, and the 26-test pure-stdlib regression suite `test_remediation_suite.py` (**26/26 PASS, 1.614s**, zero vacuous assertions). No live profitability, real-data replay, Flask runtime trace, or remote GitHub Actions CI pass claims are fabricated. `/research/phase1b/` (holdout looks = `0`) and `/config_enhanced.yaml` were left untouched.
+> **Scope & Honesty Note:** This container runs pure Python 3.11 stdlib only (`flask`, `yaml`, `numpy`, `pandas`, `pytest` are absent) and does **not** contain the production 210k+ history (`aviator_data.db` / `round_data/all_rounds.jsonl`) or a remote GitHub Actions runner. All code-level changes were verified offline with `compileall`, static enforcement guards, `config_validator.py --config config_enhanced.yaml --strict` (**Valid: True, 0 ERRORs, 2 WARNs**), `test_remediation_suite.py` (**26/26 PASS, 1.921s**), and `test_module_fusion_contract.py` (**9/9 PASS, 0.012s**). No live profitability, real-data replay, live Flask manager trace, or remote GitHub Actions CI pass claims are fabricated. `/research/phase1b/` (holdout looks = `0`) was left untouched.
 
 ## Active Specialist Roles Used
 - **Temporal Systems Architect** (R01, R02, R06, R16, R24)
@@ -67,7 +67,7 @@
 | Gate | Requirement | Status | Blocking Item(s) |
 |---|---|---|---|
 | **Gate 1: Offline Integrity** | `py_compile`, `compileall` regex, static guards, canonical identity, ledger conflict/restart/fault checks, NRO manifest/checksum/head checks, shadow isolation, live execution gate, uncapped quarantine artifact, 26-test regression suite (zero vacuous tests) | **PASS_OFFLINE** | None (26/26 tests pass offline). |
-| **Gate 2: Config Authority** | Resolve `config_enhanced.yaml` contradictions (`CFG-TM-002` ERROR, `CFG-SHAD-001` ERROR, `CFG-SEC-001` `open_registration: true`, `CFG-SIZE-001/002`, `CFG-FUS-001/002`) | **BLOCKED (USER DECISION)** | User must choose intended policy in `config_enhanced.yaml` before live startup gate passes. |
+| **Gate 2: Config Authority** | Resolve `config_enhanced.yaml` contradictions (`CFG-TM-002`, `CFG-SHAD-001`, `CFG-FUS-001..009`, `CFG-SEC-001`) | **PASS_STRICT_OFFLINE (2 WARNs remain)** | `config_validator.py --strict` passes with **0 ERRORs** (`hash=fee7c5a257f9962f`); `CFG-UNIT-001` and `CFG-SIZE-002` remain informational `WARN`s for operator review. |
 | **Gate 3: Full-History Data Audit** | Run `full_history_audit.py` read-only on production 210k+ dataset and record checksum, gaps, rewinds, conflicts | **PENDING_LIVE_DATA** | Real `aviator_data.db` / `round_data/all_rounds.jsonl` absent from container. |
 | **Gate 4: Live Runtime Trace & OOS Evaluation** | Windows Flask runtime trace of `BettingManager` (`_intel_tick`, `_intel_score_prediction`, restart recovery, 284-feature NRO build latency) + untouched chronological `FINAL_OOS` evaluation (`OC-09`, `OC-13`, `OC-25`, `OC-28`) | **PENDING_WINDOWS_RUNTIME** | Requires local `.venv` with Flask + real dataset. |
 | **Gate 5: Remote CI Green** | `.github/workflows/ci.yml` passing on GitHub Actions (`3.11` & `3.12`) | **PENDING_REMOTE_CI** | Requires pushing commits to remote repository. |
@@ -83,9 +83,22 @@
 - **`OC-25` — Multiple-Testing & Holdout Discipline:** Phase 1B holdout remains untouched (`holdout looks = 0`).
 - **`OC-28` — Full Live Runtime Latency:** Pure-logic `fusion + ledger + cra` micro-benchmark is `mean=1.442ms` / `p95=1.697ms` / `78.9KiB` (with `tracemalloc`). End-to-end Flask + Playwright + disk I/O latency must be profiled on Windows.
 
+## Two-Stage Fusion Eligibility & Registry Contract Closure (`POLICY_VERSION=2.2.0`)
+- **`config_enhanced.yaml`:** Removed unwired `A6_WHALE`, `A9_P2_QUALITY`, and `A10_EV` from active `intelligence.fusion.weights`; explicitly declared `A13_TAIL_RENEWAL: 0.12`; reconciled exact wired sum = `1.00` (`A1_SPELL=0.12, A3_NRO=0.13, A4_HAZARD=0.14, A5_TRAJECTORY=0.11, A7_OVERLOAD=0.14, A11_GAP_OVERDUE=0.12, A12_MARKOV=0.12, A13_TAIL_RENEWAL=0.12`); enabled `require_critical_evidence: true`; kept `enabled: true` and `shadow_mode: true`; aligned `intelligence.spell.apply_to_injector: false` with `shadow_mode: true`.
+- **`module_fusion.py`:** Eliminated silent blending across `DEFAULT_WEIGHTS`, YAML, and persisted files; `DEFAULT_WEIGHTS` contains wired canonical modules only; unknown IDs fail with `unknown_module_id_not_in_canonical_registry` (zero `0.08` fallback); implemented `_eligible_weights(eligible_ids)` strictly over canonical, wired, configured, finite positive weights; emits both `normalized_base_weight` and `confidence_adjusted_weight`, contributor-only `weights_used`, and full manifest (`configured_modules`, `eligible_modules`, `contributing_modules`, `normalized_base_weights`, `confidence_adjusted_weights`, `critical_missing`, `decision_eligible`, `effective_config_hash`, `policy_version`, `operating_mode`, `round_no`, `event_id`, `watermarks`); gated `_load_weights_file()` behind atomic `validate_persisted_weights_payload()` (`schema_version=2`, SHA-256 `checksum`, canonical wired IDs, finite positive bounds, unit sum).
+- **`betting_manager.py` & `online_calibrator.py`:** Manager `fuse()` passes `event_id` and policy-backed `require_critical` (default `True`); fixed `_load_weights()` typo to `_load_weights_file()`; `online_calibrator.py` writes `schema_version=2`, `policy_version`, and SHA-256 `checksum` on promoted `fusion_weights.json`.
+- **`intelligence_policy.py` & `config_validator.py` & `.github/workflows/ci.yml`:** Added `POLICY_VERSION`, `CRITICAL_MODULE_IDS`, and `decision_eligible is False` gate in `decision_fusion_packet()`. Upgraded `config_validator.py` to emit hard `ERROR`s (`CFG-FUS-001..009`) for non-unit sum (`1.03`), unwired IDs, implicit `A13_TAIL_RENEWAL`, unknown IDs, non-finite/negative/zero weights, missing critical producers, empty active sets, shadow/live mismatch, and corrupt persisted overlays. Made `test_module_fusion_contract` and `config_validator.py --config config_enhanced.yaml --strict` required CI checks.
+
+### Offline Shadow Producer-to-Fusion-to-Decision Trace (NOT live Flask)
+- `operating_mode="SHADOW"`, `policy_version="2.2.0"`, `effective_config_hash="b31acc943eb744bf"`
+- `configured_modules` == `contributing_modules` == 8 wired canonical modules (`normalized_base_weights` sum = `1.000000`)
+- `critical_missing=[]`, `decision_eligible=true`
+- `decision_fusion_packet`: `enabled=false`, `reason="fusion_shadow_only"` -> `cra_stake_unchanged=true`
+- **Still pending before live activation:** live Windows Flask manager trace, remote GitHub Actions pass on Python 3.11/3.12, and real 210k+ history replay.
+
 ## Verification Log (Offline Container)
-- `python3 -m py_compile prediction_ledger.py intelligence_policy.py module_fusion.py betting_manager.py neural_optimizer.py run_analysis.py config_validator.py full_history_audit.py test_remediation_suite.py` -> **PY_COMPILE_OK (exit 0)**
 - `compileall.compile_dir(".", quiet=1, rx=re.compile(r"(node_modules|\.git|__pycache__)"))` -> **COMPILEALL_OK (exit 0)**
 - CI static guards (`F35_ALLOW_CONFIG_ERRORS` absent from `betting_manager.py`; vacuous `"or True"` absent from `test_remediation_suite.py`) -> **STATIC_GUARDS_OK (exit 0)**
-- `python3 -m unittest test_remediation_suite -v` -> **Ran 26 tests in 1.614s — OK** (`[BENCHMARK #28] fusion+ledger+cra over 200 rounds: mean=1.442ms p95=1.697ms peak_mem=78.9KiB`)
-- `python3 config_validator.py --config config_enhanced.yaml` -> **Valid: False** (expected: 2 `ERROR`, 9 `WARN`, 1 `INFO`; hash `24acf5a2510cba92`; `EXIT=0`)
+- `python3 -m unittest test_module_fusion_contract -v` -> **Ran 9 tests in 0.012s — OK**
+- `python3 -m unittest test_remediation_suite -v` -> **Ran 26 tests in 1.921s — OK** (`[BENCHMARK #28] fusion+ledger+cra over 200 rounds: mean=2.407ms p95=3.694ms peak_mem=88.1KiB`)
+- `python3 config_validator.py --config config_enhanced.yaml --strict` -> **Valid: True** (0 `ERROR`, 2 `WARN` [`CFG-UNIT-001`, `CFG-SIZE-002`]; hash `fee7c5a257f9962f`; exit 0)

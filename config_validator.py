@@ -24,12 +24,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from intelligence_policy import CANONICAL_EVIDENCE_SCHEMA
+from intelligence_policy import CANONICAL_EVIDENCE_SCHEMA, CRITICAL_MODULE_IDS
 
 CONFIG_PRECEDENCE_ORDER = [
     "1_code_defaults",
@@ -176,7 +177,12 @@ def compute_config_hash(cfg: Dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
-def validate_config(cfg: Dict[str, Any], source_path: str = "<dict>") -> ConfigValidationReport:
+def validate_config(
+    cfg: Dict[str, Any],
+    source_path: str = "<dict>",
+    *,
+    weights_path: Optional[str] = None,
+) -> ConfigValidationReport:
     findings: List[ConfigFinding] = []
     strat = cfg.get("strategy") or {}
     bot = cfg.get("bot") or {}
@@ -250,32 +256,135 @@ def validate_config(cfg: Dict[str, Any], source_path: str = "<dict>") -> ConfigV
             "IntelligencePolicy enforces shadow_mode > apply_* (spell_live_enabled=False)",
         ))
 
-    # 5. Fusion weights completeness, sum, and unwired IDs
-    weights = fusion.get("weights") or {}
-    if isinstance(weights, dict) and weights:
-        w_sum = round(sum(float(v) for v in weights.values() if isinstance(v, (int, float))), 6)
-        if abs(w_sum - 1.0) > 1e-3:
+    # 5. Strict fusion registry, weight, critical-producer, shadow/live & persisted-overlay enforcement
+    weights = fusion.get("weights")
+    fusion_enabled = fusion.get("enabled", True) is True
+    fusion_shadow = fusion.get("shadow_mode", True) is True
+
+    if fusion_enabled:
+        if not isinstance(weights, dict) or not weights:
             findings.append(ConfigFinding(
-                "CFG-FUS-001", "WARN", "intelligence.fusion.weights",
-                f"sum(weights)={w_sum}",
-                "Fusion weights should sum to 1.0 for transparent attribution",
-                "Normalize weights across active wired modules at runtime",
+                "CFG-FUS-007", "ERROR", "intelligence.fusion.weights",
+                f"weights={weights!r}",
+                "Active fusion requires an explicit non-empty map of canonical wired modules",
+                "Declare explicit weights for all wired active modules summing to 1.00",
             ))
-        for mid, w in weights.items():
-            spec = CANONICAL_EVIDENCE_SCHEMA.get(str(mid))
-            if spec is not None and not spec.wired_in_live_manager:
+        else:
+            valid_wired_weights: Dict[str, float] = {}
+            for raw_mid, raw_w in weights.items():
+                mid = str(raw_mid).strip()
+                spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+                if spec is None:
+                    findings.append(ConfigFinding(
+                        "CFG-FUS-004", "ERROR", f"intelligence.fusion.weights.{mid}",
+                        f"Unknown module ID {mid!r} with weight={raw_w!r}",
+                        "Every fusion weight key must exist in CANONICAL_EVIDENCE_SCHEMA",
+                        f"Remove unknown module {mid!r} or register it with full provenance first",
+                    ))
+                    continue
+                if not spec.wired_in_live_manager:
+                    findings.append(ConfigFinding(
+                        "CFG-FUS-002", "ERROR", f"intelligence.fusion.weights.{mid}",
+                        f"Configured weight={raw_w!r} but module is not wired in live manager",
+                        f"Canonical schema lists producer={spec.producer!r} as unwired/DISABLED",
+                        f"Remove {mid} from active fusion weights until all wiring/provenance criteria pass",
+                    ))
+                if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)) or not math.isfinite(float(raw_w)) or float(raw_w) <= 0.0:
+                    findings.append(ConfigFinding(
+                        "CFG-FUS-005", "ERROR", f"intelligence.fusion.weights.{mid}",
+                        f"Invalid weight={raw_w!r}",
+                        "Every configured fusion weight must be a finite strictly positive number (> 0)",
+                        f"Set a finite positive weight for {mid} or remove it from weights",
+                    ))
+                    continue
+                if spec.wired_in_live_manager:
+                    valid_wired_weights[mid] = float(raw_w)
+
+            raw_numeric_sum = sum(
+                float(v) for v in weights.values()
+                if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            )
+            if not valid_wired_weights:
                 findings.append(ConfigFinding(
-                    "CFG-FUS-002", "WARN", f"intelligence.fusion.weights.{mid}",
-                    f"Configured weight={w} but module is not wired in live manager",
-                    f"Canonical schema lists producer={spec.producer!r} as unwired",
-                    f"Keep {mid} disabled in fusion manifest until producer is wired",
+                    "CFG-FUS-007", "ERROR", "intelligence.fusion.weights",
+                    "0 valid wired positive-weight modules configured",
+                    "Empty active fusion set cannot produce eligible decisions",
+                    "Configure wired canonical modules summing to 1.00",
                 ))
-        if tail_ren.get("enabled") is True and "A13_TAIL_RENEWAL" not in weights:
+            if raw_numeric_sum <= 1e-9 or abs(raw_numeric_sum - 1.0) > 1e-3:
+                findings.append(ConfigFinding(
+                    "CFG-FUS-001", "ERROR", "intelligence.fusion.weights",
+                    f"sum(weights)={round(raw_numeric_sum, 6)}",
+                    "Configured fusion weights must sum exactly to 1.00 (tol=1e-3) with zero silent blending",
+                    "Reconcile active wired canonical weights so they sum to 1.00",
+                ))
+
+            for crit_id in CRITICAL_MODULE_IDS:
+                if crit_id not in valid_wired_weights:
+                    findings.append(ConfigFinding(
+                        "CFG-FUS-006", "ERROR", f"intelligence.fusion.weights.{crit_id}",
+                        f"Critical module {crit_id} missing or invalid in active weights",
+                        "Critical producers (A4_HAZARD, A7_OVERLOAD) must be configured with positive weight",
+                        f"Add {crit_id} with a finite positive weight to intelligence.fusion.weights",
+                    ))
+
+            if tail_ren.get("enabled") is True and "A13_TAIL_RENEWAL" not in weights:
+                findings.append(ConfigFinding(
+                    "CFG-FUS-003", "ERROR", "intelligence.fusion.weights.A13_TAIL_RENEWAL",
+                    "tail_renewal.enabled=True but A13_TAIL_RENEWAL absent from YAML fusion weights",
+                    "Silent code-default injection of A13_TAIL_RENEWAL is forbidden",
+                    "Explicitly declare A13_TAIL_RENEWAL in intelligence.fusion.weights or disable tail_renewal",
+                ))
+
+    # Shadow / live mismatch guards on fusion
+    if fusion_shadow and (fusion.get("apply_to_decision") is True or fusion.get("apply_live") is True):
+        findings.append(ConfigFinding(
+            "CFG-FUS-008", "ERROR", "intelligence.fusion",
+            f"shadow_mode=True alongside apply_to_decision={fusion.get('apply_to_decision')}, apply_live={fusion.get('apply_live')}",
+            "Shadow-mode fusion must never activate live decision flags",
+            "Keep apply_to_decision=False and apply_live=False while shadow_mode=True",
+        ))
+    mod_overrides = fusion.get("module_modes") or {}
+    if isinstance(mod_overrides, dict):
+        for raw_mid, raw_mode in mod_overrides.items():
+            mid = str(raw_mid).strip()
+            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            if str(raw_mode).upper() == "ACTIVE" and (spec is None or not spec.wired_in_live_manager):
+                findings.append(ConfigFinding(
+                    "CFG-FUS-008", "ERROR", f"intelligence.fusion.module_modes.{mid}",
+                    f"module_mode=ACTIVE for unknown/unwired module {mid}",
+                    "Unknown or unwired modules cannot be forced ACTIVE",
+                    f"Set {mid} to DISABLED",
+                ))
+    if fusion_shadow and online.get("enabled") is True and online.get("shadow_mode") is not True:
+        findings.append(ConfigFinding(
+            "CFG-FUS-008", "ERROR", "intelligence.online_learning.shadow_mode",
+            "online_learning.shadow_mode=False while fusion.shadow_mode=True",
+            "Online learning cannot promote live weights while fusion is in shadow mode",
+            "Keep intelligence.online_learning.shadow_mode=True",
+        ))
+
+    # Persisted weights overlay validation when present on disk
+    eff_wpath = weights_path if weights_path is not None else "analysis_report/fusion_weights.json"
+    if eff_wpath and os.path.isfile(eff_wpath):
+        try:
+            with open(eff_wpath, "r", encoding="utf-8") as wf:
+                wdata = json.load(wf)
+            from module_fusion import validate_persisted_weights_payload
+            ok_ov, ov_errs, _ = validate_persisted_weights_payload(wdata)
+            if not ok_ov:
+                findings.append(ConfigFinding(
+                    "CFG-FUS-009", "ERROR", eff_wpath,
+                    "; ".join(ov_errs),
+                    "Persisted fusion weights overlay failed schema/checksum/ID/bound validation",
+                    "Quarantine or regenerate fusion_weights.json with schema_version=2 and valid checksum",
+                ))
+        except Exception as exc:
             findings.append(ConfigFinding(
-                "CFG-FUS-003", "INFO", "intelligence.fusion.weights.A13_TAIL_RENEWAL",
-                "tail_renewal.enabled=True but A13_TAIL_RENEWAL absent from YAML fusion weights",
-                "Code default assigns weight outside YAML",
-                "Add explicit weight or disable A13_TAIL_RENEWAL in YAML",
+                "CFG-FUS-009", "ERROR", eff_wpath,
+                f"parse_error:{exc}",
+                "Persisted fusion weights overlay is unreadable/corrupt JSON",
+                "Remove or regenerate corrupt fusion_weights.json before release",
             ))
 
     # 6. Online learning auto-promotion guard

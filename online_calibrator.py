@@ -505,8 +505,13 @@ class OnlineCalibrator:
                             with open(self.weights_path, "r", encoding="utf-8") as prev_f:
                                 prev_payload = json.load(prev_f)
                             _atomic_write_json(self.rollback_path, prev_payload)
+                        import hashlib as _hl
+                        _canon_w = json.dumps(weight_updates, sort_keys=True, separators=(",", ":"))
                         payload = {
+                            "schema_version": 2,
+                            "policy_version": "2.2.0",
                             "weights": weight_updates,
+                            "checksum": _hl.sha256(_canon_w.encode("utf-8")).hexdigest(),
                             "updated_at": datetime.now(timezone.utc).isoformat(),
                             "source": "online_calibrator_oos_promoted",
                             "target_event": self.target_event,

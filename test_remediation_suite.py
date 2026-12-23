@@ -413,18 +413,35 @@ class TestFusionShadowAuthorityAndConfig(unittest.TestCase):
             )
 
     def test_10_config_contradiction_blocks_startup(self):
-        cfg = load_yaml_config("config_enhanced.yaml")
-        rep = validate_config(cfg, source_path="config_enhanced.yaml")
-        ids = {f.finding_id for f in rep.findings}
+        # Synthetic contradictory config triggers all legacy rule checks & blocks startup
+        bad_cfg = {
+            "strategy": {"T": 5, "M": 10, "base_M": 11, "hist_max_cold": 15, "base_unit": 1.0},
+            "bot": {"start_bet_amount": 11.0},
+            "precision_intelligence": {"allow_upsize": True, "max_multiplier": 1.0},
+            "intelligence": {
+                "spell": {"shadow_mode": True, "apply_to_injector": True, "apply_t_floor_hint": True},
+                "precision": {"size_mult_max": 1.05, "whale_size_mult": 1.04},
+                "fusion": {"enabled": True, "shadow_mode": True, "weights": {"A4_HAZARD": 0.6, "A7_OVERLOAD": 0.4}},
+            },
+            "secondary_telegram": {"open_registration": True},
+        }
+        rep_bad = validate_config(bad_cfg, source_path="synthetic_bad.yaml")
+        ids = {f.finding_id for f in rep_bad.findings}
         self.assertIn("CFG-TM-001", ids)
         self.assertIn("CFG-TM-002", ids)
         self.assertIn("CFG-SHAD-001", ids)
         self.assertIn("CFG-SIZE-001", ids)
         self.assertIn("CFG-SIZE-002", ids)
         self.assertIn("CFG-SEC-001", ids)
-        self.assertEqual(len(rep.effective_config_hash), 16)
+        self.assertEqual(len(rep_bad.effective_config_hash), 16)
         with self.assertRaises(RuntimeError):
-            startup_gate(cfg, validate_config, source_path="config_enhanced.yaml", block_on_errors=True)
+            startup_gate(bad_cfg, validate_config, source_path="synthetic_bad.yaml", block_on_errors=True)
+
+        # Reconciled real config_enhanced.yaml passes strict startup validation with zero ERRORs
+        cfg = load_yaml_config("config_enhanced.yaml")
+        rep = validate_config(cfg, source_path="config_enhanced.yaml")
+        self.assertTrue(rep.valid, f"Unexpected ERRORs: {[f for f in rep.findings if f.severity == 'ERROR']}")
+        self.assertEqual(len(rep.effective_config_hash), 16)
 
     def test_cra_adversarial_inputs_fail_closed(self):
         cra = CapitalRiskAuthority({"enabled": True, "shadow_mode": False, "absolute_balance_ceiling": 200.0})
@@ -861,7 +878,13 @@ class TestReleaseBlockerEnforcements(unittest.TestCase):
             self.assertEqual(bm.engine.current_M, 11)
 
     def test_b4_live_execution_gate_blocks_dry_run_errors_and_bad_overrides(self):
-        cfg = load_yaml_config("config_enhanced.yaml")
+        cfg = {
+            "strategy": {"T": 5, "M": 10, "base_M": 11, "hist_max_cold": 15},
+            "intelligence": {
+                "fusion": {"enabled": True, "shadow_mode": True, "weights": {"A4_HAZARD": 0.5, "A7_OVERLOAD": 0.5}},
+                "spell": {"shadow_mode": True, "apply_to_injector": True, "apply_t_floor_hint": False},
+            },
+        }
         # Even if legacy env var is set, gate MUST ignore it and block live execution
         old_env = os.environ.get("F35_ALLOW_CONFIG_ERRORS")
         os.environ["F35_ALLOW_CONFIG_ERRORS"] = "1"

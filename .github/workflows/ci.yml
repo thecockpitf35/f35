@@ -56,6 +56,8 @@ jobs:
       - name: Run deterministic remediation regression suite (required)
         run: python -m unittest test_remediation_suite -v
 
-      - name: Run config validator (informational until YAML contradictions resolved)
-        continue-on-error: true
-        run: python config_validator.py --config config_enhanced.yaml
+      - name: Run module fusion registry & eligibility contract suite (required)
+        run: python -m unittest test_module_fusion_contract -v
+
+      - name: Run config validator strict release gate (required)
+        run: python config_validator.py --config config_enhanced.yaml --strict

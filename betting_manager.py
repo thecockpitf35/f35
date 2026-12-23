@@ -4340,10 +4340,20 @@ class BettingManager:
             try:
                 if IntelligencePolicy is not None:
                     self.intelligence_policy = IntelligencePolicy.from_config(self.config)
+                _cur_seq_pre = int(getattr(self, "_event_sequence", 0) or 0)
+                _next_seq_pre = _cur_seq_pre + 1
+                _pre_event_id = f"seq-{_next_seq_pre}|tgt-{int(round_no) + 1}" if round_no else None
+                _req_crit = (
+                    bool(getattr(self.intelligence_policy, "require_critical_evidence", True))
+                    if getattr(self, "intelligence_policy", None) is not None
+                    else True
+                )
                 result = self.module_fusion.fuse(
                     evidences,
                     round_no=int(round_no) if round_no else None,
+                    event_id=_pre_event_id,
                     policy=getattr(self, "intelligence_policy", None),
+                    require_critical=_req_crit,
                     require_fresh_metadata=True,
                 )
                 self._last_fusion = result.to_dict()
@@ -4513,9 +4523,9 @@ class BettingManager:
         )
         if out.get("promoted") and _ol_live and getattr(self, "module_fusion", None) is not None:
             try:
-                self.module_fusion._load_weights()
-            except Exception:
-                pass
+                self.module_fusion._load_weights_file()
+            except Exception as _lw_err:
+                logger.error(f"🛑 [ModuleFusion] reload after promotion failed: {_lw_err}")
         return out
 
     def _intel_observe_settlement(

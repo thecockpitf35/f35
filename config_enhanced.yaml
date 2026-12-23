@@ -561,7 +561,7 @@ intelligence:
   spell:
     enabled: true
     shadow_mode: true
-    apply_to_injector: true
+    apply_to_injector: false
     apply_t_floor_hint: false
     cold_threshold: 2.0
     window: 500
@@ -575,20 +575,19 @@ intelligence:
   fusion:
     enabled: true
     shadow_mode: true
+    require_critical_evidence: true
     min_confidence: 0.15
     veto_score: -0.55
     entry_score: 0.12
     weights:
       A1_SPELL: 0.12
-      A3_NRO: 0.14
+      A3_NRO: 0.13
       A4_HAZARD: 0.14
-      A5_TRAJECTORY: 0.1
-      A6_WHALE: 0.08
-      A7_OVERLOAD: 0.1
-      A9_P2_QUALITY: 0.07
-      A10_EV: 0.08
-      A11_GAP_OVERDUE: 0.1
-      A12_MARKOV: 0.1
+      A5_TRAJECTORY: 0.11
+      A7_OVERLOAD: 0.14
+      A11_GAP_OVERDUE: 0.12
+      A12_MARKOV: 0.12
+      A13_TAIL_RENEWAL: 0.12
     weight_floor:
       A1_SPELL: 0.12
       A11_GAP_OVERDUE: 0.1

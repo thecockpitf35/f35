@@ -17,6 +17,7 @@ Capital geometry ALWAYS outranks fusion: callers must still run CRA + full ladde
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -24,36 +25,40 @@ import os
 import tempfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
     from intelligence_policy import (
         CANONICAL_EVIDENCE_SCHEMA,
+        CRITICAL_MODULE_IDS,
+        POLICY_VERSION,
         IntelligencePolicy,
         ModuleMode,
         decision_fusion_packet,
     )
 except Exception:
     CANONICAL_EVIDENCE_SCHEMA = {}
+    CRITICAL_MODULE_IDS = ("A4_HAZARD", "A7_OVERLOAD")
+    POLICY_VERSION = "2.2.0"
     IntelligencePolicy = None  # type: ignore
     ModuleMode = None  # type: ignore
     decision_fusion_packet = None  # type: ignore
 
 logger = logging.getLogger("ModuleFusion")
 
+WEIGHTS_SCHEMA_VERSION = 2
+
+# Strictly wired canonical modules ONLY — unwired IDs (A6_WHALE, A9_P2_QUALITY, A10_EV)
+# are intentionally excluded and must never receive default active weight mass.
 DEFAULT_WEIGHTS: Dict[str, float] = {
-    # Audit 2026-12-02: Markov capped; hazard/spell/gap raised (research MI≈0 for Markov)
     "A1_SPELL": 0.12,
-    "A3_NRO": 0.12,
+    "A3_NRO": 0.13,
     "A4_HAZARD": 0.14,
-    "A5_TRAJECTORY": 0.10,
-    "A6_WHALE": 0.08,
-    "A7_OVERLOAD": 0.08,
-    "A9_P2_QUALITY": 0.07,
-    "A10_EV": 0.09,
-    "A11_GAP_OVERDUE": 0.10,
-    "A12_MARKOV": 0.10,
-    "A13_TAIL_RENEWAL": 0.08,  # soft only — inter-arrival of ≥10/20/50x
+    "A5_TRAJECTORY": 0.11,
+    "A7_OVERLOAD": 0.14,
+    "A11_GAP_OVERDUE": 0.12,
+    "A12_MARKOV": 0.12,
+    "A13_TAIL_RENEWAL": 0.12,
 }
 
 # Dashboard-calibrated geometric E[gap] anchors (p≈0.5); used when online hist is thin
@@ -67,6 +72,88 @@ DEFAULT_MARKOV_P_NEXT1: Dict[int, float] = {
 }
 
 WEIGHTS_PATH = "analysis_report/fusion_weights.json"
+
+
+def compute_weights_checksum(weights: Dict[str, float]) -> str:
+    canonical = json.dumps(weights, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _is_valid_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
+def validate_persisted_weights_payload(
+    data: Any,
+    *,
+    max_weight_bound: float = 0.40,
+    max_markov_weight: float = 0.12,
+    require_checksum: bool = True,
+    require_version: bool = True,
+) -> Tuple[bool, List[str], Dict[str, float]]:
+    """
+    Strictly validate a persisted fusion_weights.json payload (zero partial acceptance).
+    Checks: dict schema, schema_version, SHA-256 checksum, canonical registry IDs,
+    wired status, finite positive numeric bounds, and unit sum (tol=1e-3).
+    """
+    errors: List[str] = []
+    if not isinstance(data, dict):
+        return False, ["payload_not_a_dict"], {}
+
+    if require_version:
+        sv = data.get("schema_version")
+        if sv != WEIGHTS_SCHEMA_VERSION:
+            errors.append(f"invalid_or_missing_schema_version:{sv!r}(expected={WEIGHTS_SCHEMA_VERSION})")
+
+    raw_w = data.get("weights")
+    if not isinstance(raw_w, dict) or not raw_w:
+        errors.append("missing_or_empty_weights_map")
+        return False, errors, {}
+
+    cleaned: Dict[str, float] = {}
+    for k, v in raw_w.items():
+        mid = str(k).strip()
+        if not mid or mid not in CANONICAL_EVIDENCE_SCHEMA:
+            errors.append(f"unknown_module_id_not_in_canonical_registry:{mid}")
+            continue
+        spec = CANONICAL_EVIDENCE_SCHEMA[mid]
+        if not spec.wired_in_live_manager:
+            errors.append(f"unwired_module_in_persisted_weights:{mid}")
+            continue
+        if not _is_valid_number(v):
+            errors.append(f"non_numeric_or_non_finite_weight:{mid}={v!r}")
+            continue
+        fv = float(v)
+        if fv <= 0.0:
+            errors.append(f"non_positive_weight:{mid}={fv}")
+            continue
+        bound = min(float(max_weight_bound), float(max_markov_weight)) if mid == "A12_MARKOV" else float(max_weight_bound)
+        if fv > bound + 1e-9:
+            errors.append(f"weight_exceeds_bound:{mid}={fv}>{bound}")
+            continue
+        cleaned[mid] = fv
+
+    if require_checksum:
+        saved_cs = data.get("checksum")
+        if not isinstance(saved_cs, str) or not saved_cs.strip():
+            errors.append("missing_weights_checksum")
+        else:
+            expected_cs = compute_weights_checksum(raw_w)
+            if saved_cs.strip() != expected_cs:
+                errors.append("weights_checksum_mismatch")
+
+    if not cleaned:
+        errors.append("empty_valid_active_weight_set")
+    else:
+        w_sum = sum(cleaned.values())
+        if not math.isfinite(w_sum) or abs(w_sum - 1.0) > 1e-3:
+            errors.append(f"persisted_weights_sum_not_unit:{round(w_sum, 6)}")
+
+    if errors:
+        return False, errors, {}
+    return True, [], cleaned
 
 
 def _sigmoid(x: float) -> float:
@@ -115,11 +202,22 @@ class FusionResult:
     shadow_mode: bool = False
     round_no: Optional[int] = None
     observed_through_round: Optional[int] = None
+    event_id: Optional[str] = None
     target_event: str = "crash>=2.0x"
     calibration_status: str = "uncalibrated_sigmoid_heuristic"
     probability_semantics: str = "uncalibrated_sigmoid_heuristic"
-    manifest: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    manifest: Dict[str, Any] = field(default_factory=dict)
     critical_missing: bool = False
+    critical_missing_modules: List[str] = field(default_factory=list)
+    decision_eligible: bool = False
+    configured_modules: List[str] = field(default_factory=list)
+    eligible_modules: List[str] = field(default_factory=list)
+    contributing_modules: List[str] = field(default_factory=list)
+    normalized_base_weights: Dict[str, float] = field(default_factory=dict)
+    effective_config_hash: str = ""
+    policy_version: str = POLICY_VERSION
+    operating_mode: str = "SHADOW"
+    watermarks: Dict[str, Optional[int]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -130,18 +228,28 @@ class FusionResult:
             "veto": self.veto,
             "veto_reason": self.veto_reason,
             "weights_used": dict(self.weights_used),
+            "normalized_base_weights": dict(self.normalized_base_weights),
+            "configured_modules": list(self.configured_modules),
+            "eligible_modules": list(self.eligible_modules),
+            "contributing_modules": list(self.contributing_modules),
             "timestamp": self.timestamp,
             "shadow_mode": bool(self.shadow_mode),
             "enabled": not bool(self.shadow_mode),
-            "mode": "SHADOW" if self.shadow_mode else "ACTIVE",
+            "mode": self.operating_mode,
+            "operating_mode": self.operating_mode,
             "probability_semantics": self.probability_semantics,
             "calibration_status": self.calibration_status,
             "round_no": self.round_no,
             "observed_through_round": self.observed_through_round,
+            "event_id": self.event_id,
             "target_event": self.target_event,
-            "calibration_status": self.calibration_status,
             "manifest": dict(self.manifest),
             "critical_missing": bool(self.critical_missing),
+            "critical_missing_modules": list(self.critical_missing_modules),
+            "decision_eligible": bool(self.decision_eligible),
+            "effective_config_hash": self.effective_config_hash,
+            "policy_version": self.policy_version,
+            "watermarks": dict(self.watermarks),
         }
 
 
@@ -153,48 +261,150 @@ class ModuleFusion:
         self.min_confidence = float(cfg.get("min_confidence", 0.15))
         self.veto_score = float(cfg.get("veto_score", -0.55))
         self.entry_score = float(cfg.get("entry_score", 0.12))
-        self.weights: Dict[str, float] = dict(DEFAULT_WEIGHTS)
-        # overlay from config
-        w_cfg = cfg.get("weights") or {}
-        if isinstance(w_cfg, dict):
-            for k, v in w_cfg.items():
-                try:
-                    self.weights[str(k)] = float(v)
-                except Exception:
-                    pass
-        self._load_weights_file()
+        self.strict_registry = bool(cfg.get("strict_registry", False))
+        self.use_persisted_weights = bool(cfg.get("use_persisted_weights", False))
+        self.weights_path = str(cfg.get("weights_path") or WEIGHTS_PATH)
+        self.max_persisted_weight = float(cfg.get("max_persisted_weight", 0.40))
+        self.max_markov_weight = float(cfg.get("max_markov_weight", 0.12))
+        self.policy_version = POLICY_VERSION
+
+        self.registry_errors: List[str] = []
+        self.unwired_configured: List[str] = []
+        self.last_weights_load_error: Optional[str] = None
+        self.raw_configured_weights: Dict[str, Any] = {}
+        self.active_configured_weights: Dict[str, float] = {}
+        self.configured_modules: List[str] = []
+        self.weights: Dict[str, float] = {}
+
+        # Stage 0: No silent blending between DEFAULT_WEIGHTS and explicit YAML config.
+        if "weights" in cfg and isinstance(cfg.get("weights"), dict):
+            self.weights_source = "explicit_config"
+            self.raw_configured_weights = dict(cfg["weights"])
+        else:
+            self.weights_source = "default_wired_only"
+            self.raw_configured_weights = dict(DEFAULT_WEIGHTS)
+
+        self._ingest_weight_map(self.raw_configured_weights)
+        self.configured_modules = sorted(str(k).strip() for k in self.raw_configured_weights.keys() if str(k).strip())
+
+        if self.strict_registry and self.registry_errors:
+            raise ValueError(f"ModuleFusion strict_registry errors: {'; '.join(self.registry_errors)}")
+
+        # Never silently overlay persisted files onto explicit config unless explicitly enabled.
+        if self.use_persisted_weights:
+            self._load_weights_file()
+
         self._normalize_weights()
+        hash_payload = {
+            "enabled": self.enabled,
+            "shadow_mode": self.shadow_mode,
+            "min_confidence": self.min_confidence,
+            "veto_score": self.veto_score,
+            "entry_score": self.entry_score,
+            "weights_source": self.weights_source,
+            "configured_weights": {str(k): str(v) for k, v in sorted(self.raw_configured_weights.items())},
+            "policy_version": self.policy_version,
+        }
+        self.effective_config_hash = hashlib.sha256(
+            json.dumps(hash_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+
         self.last_result: Optional[FusionResult] = None
         logger.info(
             f"[ModuleFusion] enabled={self.enabled} shadow={self.shadow_mode} "
-            f"weights={ {k: round(v,3) for k,v in self.weights.items()} }"
+            f"source={self.weights_source} hash={self.effective_config_hash} "
+            f"weights={ {k: round(v, 3) for k, v in self.weights.items()} } "
+            f"unwired={self.unwired_configured} registry_errors={len(self.registry_errors)}"
         )
 
-    def _load_weights_file(self) -> None:
-        try:
-            if os.path.isfile(WEIGHTS_PATH):
-                with open(WEIGHTS_PATH, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                w = data.get("weights") if isinstance(data, dict) else None
-                if isinstance(w, dict):
-                    for k, v in w.items():
-                        self.weights[str(k)] = float(v)
-            # Audit: hard-cap Markov (and any single module) so online drift cannot dominate
-            _cap = 0.14
-            for k in list(self.weights.keys()):
-                if float(self.weights.get(k, 0) or 0) > _cap:
-                    self.weights[k] = _cap
-            if float(self.weights.get("A12_MARKOV", 0) or 0) > 0.12:
-                self.weights["A12_MARKOV"] = 0.12
-        except Exception as e:
-            logger.debug(f"[ModuleFusion] weight file skip: {e}")
+    def _ingest_weight_map(self, raw_map: Dict[Any, Any]) -> None:
+        """Strictly register ONLY canonical, wired, finite positive-weight modules."""
+        self.active_configured_weights = {}
+        self.registry_errors = []
+        self.unwired_configured = []
+        for k, v in raw_map.items():
+            mid = str(k).strip()
+            if not mid:
+                self.registry_errors.append("empty_module_id")
+                continue
+            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            if spec is None:
+                msg = f"unknown_module_id_not_in_canonical_registry:{mid}"
+                self.registry_errors.append(msg)
+                logger.error(f"[ModuleFusion] Rejected configured weight: {msg}")
+                continue
+            if not spec.wired_in_live_manager:
+                self.unwired_configured.append(mid)
+                logger.warning(f"[ModuleFusion] Unwired configured module disabled with zero weight: {mid}")
+                continue
+            if not _is_valid_number(v):
+                msg = f"non_numeric_or_non_finite_weight:{mid}={v!r}"
+                self.registry_errors.append(msg)
+                logger.error(f"[ModuleFusion] Rejected configured weight: {msg}")
+                continue
+            fv = float(v)
+            if fv <= 0.0:
+                msg = f"non_positive_weight:{mid}={fv}"
+                self.registry_errors.append(msg)
+                logger.error(f"[ModuleFusion] Rejected configured weight: {msg}")
+                continue
+            self.active_configured_weights[mid] = fv
+        self.weights = dict(self.active_configured_weights)
 
-    def save_weights(self) -> None:
+    def _load_weights_file(self, path: Optional[str] = None) -> bool:
+        """
+        Fail-closed atomic loader for persisted fusion_weights.json.
+        Validates schema_version, checksum, canonical IDs, wired status, bounds, and unit sum
+        BEFORE mutating self.weights (zero partial load on any error).
+        """
+        target = str(path or self.weights_path or WEIGHTS_PATH)
+        if not os.path.isfile(target):
+            self.last_weights_load_error = f"weights_file_not_found:{target}"
+            return False
         try:
-            parent = os.path.dirname(os.path.abspath(WEIGHTS_PATH)) or "."
+            with open(target, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            self.last_weights_load_error = f"weights_file_parse_error:{exc}"
+            logger.error(f"[ModuleFusion] Persisted weights rejected ({self.last_weights_load_error}); retaining current weights")
+            return False
+
+        ok, errs, validated = validate_persisted_weights_payload(
+            data,
+            max_weight_bound=self.max_persisted_weight,
+            max_markov_weight=self.max_markov_weight,
+            require_checksum=True,
+            require_version=True,
+        )
+        if not ok:
+            self.last_weights_load_error = ";".join(errs)
+            logger.error(
+                f"[ModuleFusion] Persisted weights rejected ({self.last_weights_load_error}); "
+                f"retaining current weights (zero partial mutation)"
+            )
+            return False
+
+        self.active_configured_weights = dict(validated)
+        self.weights = dict(validated)
+        self.weights_source = "persisted_overlay"
+        self.last_weights_load_error = None
+        self._normalize_weights()
+        return True
+
+    def save_weights(self, path: Optional[str] = None) -> bool:
+        target = str(path or self.weights_path or WEIGHTS_PATH)
+        try:
+            parent = os.path.dirname(os.path.abspath(target)) or "."
             os.makedirs(parent, exist_ok=True)
+            norm = self._eligible_weights(self.weights.keys())
+            if not norm:
+                logger.error("[ModuleFusion] save_weights refused: empty valid weight set")
+                return False
             payload = {
-                "weights": self.weights,
+                "schema_version": WEIGHTS_SCHEMA_VERSION,
+                "policy_version": self.policy_version,
+                "weights": norm,
+                "checksum": compute_weights_checksum(norm),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
             fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp_fw_", suffix=".json")
@@ -203,24 +413,56 @@ class ModuleFusion:
                     json.dump(payload, f, indent=2)
                     f.flush()
                     os.fsync(f.fileno())
-                os.replace(tmp_path, WEIGHTS_PATH)
+                os.replace(tmp_path, target)
             except Exception:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
                 raise
+            return True
         except Exception as e:
-            logger.debug(f"[ModuleFusion] save weights fail: {e}")
+            logger.error(f"[ModuleFusion] save_weights fail: {e}")
+            return False
+
+    def _eligible_weights(self, eligible_ids: Iterable[str]) -> Dict[str, float]:
+        """
+        Stage 2 normalization: restrict strictly to canonical, wired, configured,
+        finite positive-weight modules eligible for the current round.
+        Never substitutes fallback defaults (e.g., 0.08).
+        """
+        valid: Dict[str, float] = {}
+        for raw_id in eligible_ids:
+            mid = str(raw_id).strip()
+            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            if spec is None or not spec.wired_in_live_manager:
+                continue
+            if mid not in self.weights:
+                continue
+            raw_w = self.weights[mid]
+            if not _is_valid_number(raw_w):
+                continue
+            fv = float(raw_w)
+            if fv <= 0.0:
+                continue
+            valid[mid] = fv
+        total = sum(valid.values())
+        if total <= 1e-9 or not math.isfinite(total):
+            return {}
+        return {mid: w / total for mid, w in sorted(valid.items())}
 
     def _normalize_weights(self) -> None:
-        s = sum(max(0.0, float(v)) for v in self.weights.values())
-        if s <= 1e-9:
-            self.weights = dict(DEFAULT_WEIGHTS)
-            s = sum(self.weights.values())
-        self.weights = {k: max(0.0, float(v)) / s for k, v in self.weights.items()}
+        self.weights = self._eligible_weights(self.weights.keys())
 
-    def set_weight(self, module_id: str, value: float, clamp: Tuple = (0.02, 0.40)) -> None:
+    def set_weight(self, module_id: str, value: float, clamp: Tuple[float, float] = (0.02, 0.40)) -> None:
+        mid = str(module_id).strip()
+        spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+        if spec is None:
+            raise ValueError(f"unknown_module_id_not_in_canonical_registry:{mid}")
+        if not spec.wired_in_live_manager:
+            raise ValueError(f"unwired_module_cannot_receive_active_weight:{mid}")
+        if not _is_valid_number(value):
+            raise ValueError(f"non_numeric_or_non_finite_weight:{mid}={value!r}")
         lo, hi = clamp if isinstance(clamp, tuple) else (0.02, 0.40)
-        self.weights[module_id] = max(lo, min(hi, float(value)))
+        self.weights[mid] = max(float(lo), min(float(hi), float(value)))
         self._normalize_weights()
 
     def fuse(
@@ -228,31 +470,43 @@ class ModuleFusion:
         evidences: List[Any],
         *,
         round_no: Optional[int] = None,
+        event_id: Optional[str] = None,
         max_staleness_rounds: int = 1,
         policy: Optional[Any] = None,
         require_critical: bool = False,
         require_fresh_metadata: bool = False,
     ) -> FusionResult:
         """
-        evidences: list of ModuleEvidence or dicts with module_id/score/confidence/reason
-        Returns FusionResult with explicit manifest (accepted/missing/stale/rejected/shadow_only/disabled).
-        Non-finite, malformed, future, stale, or (when require_fresh_metadata=True) undated evidence is REJECTED.
+        Two-stage fusion contract:
+          Stage 1: Registry, wiring, finite/bounds, freshness, duplicate, and policy eligibility filtering.
+          Stage 2: Exact normalization via _eligible_weights(eligible_ids) strictly over eligible contributors.
         """
         reasons: List[str] = []
         contribs: List[Dict[str, Any]] = []
-        weighted_sum = 0.0
-        weight_total = 0.0
         veto = False
         veto_reason = ""
-        manifest: Dict[str, List[Dict[str, Any]]] = {
+        operating_mode = "DISABLED" if not self.enabled else ("SHADOW" if self.shadow_mode else "ACTIVE")
+        manifest: Dict[str, Any] = {
             "accepted": [],
             "missing": [],
             "stale": [],
             "rejected": [],
             "shadow_only": [],
             "disabled": [],
+            "configured_modules": list(self.configured_modules),
+            "eligible_modules": [],
+            "contributing_modules": [],
+            "normalized_base_weights": {},
+            "confidence_adjusted_weights": {},
+            "critical_missing": [],
+            "decision_eligible": False,
+            "effective_config_hash": self.effective_config_hash,
+            "policy_version": self.policy_version,
+            "operating_mode": operating_mode,
+            "round_no": round_no,
+            "event_id": event_id,
+            "watermarks": {},
         }
-        seen_ids = set()
 
         if not self.enabled:
             res = FusionResult(
@@ -262,16 +516,33 @@ class ModuleFusion:
                 contributions=[],
                 veto=False,
                 veto_reason="",
-                weights_used=dict(self.weights),
+                weights_used={},
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 shadow_mode=bool(self.shadow_mode),
                 round_no=round_no,
                 observed_through_round=round_no,
+                event_id=event_id,
                 manifest=manifest,
+                critical_missing=False,
+                critical_missing_modules=[],
+                decision_eligible=False,
+                configured_modules=list(self.configured_modules),
+                eligible_modules=[],
+                contributing_modules=[],
+                normalized_base_weights={},
+                effective_config_hash=self.effective_config_hash,
+                policy_version=self.policy_version,
+                operating_mode=operating_mode,
+                watermarks={},
             )
             self.last_result = res
             return res
 
+        seen_ids = set()
+        eligible_candidates: Dict[str, Tuple[ModuleEvidence, float, float, Any]] = {}
+        watermarks: Dict[str, Optional[int]] = {}
+
+        # ---------------- Stage 1: Validation & Eligibility ----------------
         for raw in evidences or []:
             try:
                 if isinstance(raw, ModuleEvidence):
@@ -287,6 +558,9 @@ class ModuleFusion:
                         manifest["rejected"].append({"module_id": mid, "reason": "missing_score_or_confidence"})
                         continue
                     rno = raw.get("round_no")
+                    if isinstance(rno, bool):
+                        manifest["rejected"].append({"module_id": mid, "reason": "invalid_round_no"})
+                        continue
                     ev = ModuleEvidence(
                         module_id=mid,
                         score=float(raw_score),
@@ -312,7 +586,20 @@ class ModuleFusion:
                 manifest["rejected"].append({"module_id": "UNK", "reason": "empty_module_id"})
                 continue
 
-            # Guard against NaN/Inf BEFORE clamping (min(1.0, nan) silently yields 1.0 in Python!)
+            # Strict canonical registry gate — never admit unknown IDs or substitute fallback weight
+            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            if spec is None:
+                manifest["rejected"].append({
+                    "module_id": mid,
+                    "round_no": ev.round_no,
+                    "reason": "unknown_module_id_not_in_canonical_registry",
+                })
+                continue
+
+            # Guard against NaN/Inf/bool BEFORE clamping
+            if isinstance(ev.score, bool) or isinstance(ev.confidence, bool):
+                manifest["rejected"].append({"module_id": mid, "reason": "non_numeric_score_or_conf"})
+                continue
             try:
                 raw_s = float(ev.score)
                 raw_c = float(ev.confidence)
@@ -326,8 +613,12 @@ class ModuleFusion:
                 manifest["rejected"].append({"module_id": mid, "reason": f"confidence_out_of_range:{raw_c}"})
                 continue
 
-            # Freshness check: reject missing watermark when required, future, or stale
-            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            # Duplicate guard within same round
+            if mid in seen_ids:
+                manifest["rejected"].append({"module_id": mid, "round_no": ev.round_no, "reason": "duplicate_module_evidence"})
+                continue
+
+            # Freshness check: missing watermark (when required), future lookahead, or stale
             staleness_lim = spec.max_staleness_rounds if spec is not None else max_staleness_rounds
             if require_fresh_metadata and ev.round_no is None:
                 manifest["rejected"].append({
@@ -354,13 +645,14 @@ class ModuleFusion:
                     continue
 
             seen_ids.add(mid)
+            watermarks[mid] = ev.round_no
 
-            # Explicit disabled / unwired module check
-            if spec is not None and not spec.wired_in_live_manager:
+            # Explicit unwired / disabled module gate (zero contribution)
+            if not spec.wired_in_live_manager:
                 manifest["disabled"].append({"module_id": mid, "round_no": ev.round_no, "reason": "unwired_or_disabled"})
                 continue
 
-            # Check per-module mode if policy provided
+            # Per-module mode gate if policy provided
             if policy is not None and hasattr(policy, "mode_for"):
                 mode = policy.mode_for(mid)
                 mode_val = mode.value if hasattr(mode, "value") else str(mode).upper()
@@ -377,6 +669,16 @@ class ModuleFusion:
                     })
                     continue
 
+            # Configured positive weight check — NEVER fall back to 0.08
+            cfg_w = self.weights.get(mid)
+            if cfg_w is None or not _is_valid_number(cfg_w) or float(cfg_w) <= 0.0:
+                manifest["disabled"].append({
+                    "module_id": mid,
+                    "round_no": ev.round_no,
+                    "reason": "not_configured_or_non_positive_weight",
+                })
+                continue
+
             score = max(-1.0, min(1.0, raw_s))
             conf = max(0.0, min(1.0, raw_c))
             if conf < self.min_confidence and abs(score) < 0.05:
@@ -387,28 +689,52 @@ class ModuleFusion:
                 })
                 continue
 
-            w = float(self.weights.get(mid, 0.08))
-            effective_w = w * max(conf, 0.05)
-            weighted_sum += score * effective_w
-            weight_total += effective_w
+            eligible_candidates[mid] = (ev, score, conf, spec)
 
-            c = {
+        # ---------------- Stage 2: Exact Eligible-Set Normalization ----------------
+        norm_base_weights = self._eligible_weights(eligible_candidates.keys())
+        eligible_modules = sorted(eligible_candidates.keys())
+        contributing_modules = sorted(norm_base_weights.keys())
+
+        conf_raw: Dict[str, float] = {}
+        for mid in contributing_modules:
+            _, _, conf, _ = eligible_candidates[mid]
+            conf_raw[mid] = norm_base_weights[mid] * max(conf, 0.05)
+        conf_total = sum(conf_raw.values())
+        conf_adj_weights: Dict[str, float] = (
+            {mid: conf_raw[mid] / conf_total for mid in contributing_modules}
+            if conf_total > 1e-9
+            else {}
+        )
+
+        weighted_sum = 0.0
+        for mid in contributing_modules:
+            ev, score, conf, spec = eligible_candidates[mid]
+            nbw = norm_base_weights[mid]
+            caw = conf_adj_weights[mid]
+            contrib_val = score * caw
+            weighted_sum += contrib_val
+
+            contribs.append({
                 "module_id": mid,
                 "score": round(score, 4),
                 "confidence": round(conf, 4),
-                "weight": round(w, 4),
-                "effective_weight": round(effective_w, 4),
-                "contribution": round(score * effective_w, 4),
+                "normalized_base_weight": round(nbw, 6),
+                "confidence_adjusted_weight": round(caw, 6),
+                "weight": round(nbw, 6),
+                "effective_weight": round(caw, 6),
+                "contribution": round(contrib_val, 6),
                 "reason": ev.reason,
                 "tags": list(ev.tags),
                 "round_no": ev.round_no,
-            }
-            contribs.append(c)
+            })
             manifest["accepted"].append({
                 "module_id": mid,
                 "round_no": ev.round_no,
                 "score": round(score, 4),
                 "confidence": round(conf, 4),
+                "normalized_base_weight": round(nbw, 6),
+                "confidence_adjusted_weight": round(caw, 6),
                 "reason": "accepted",
             })
             if ev.reason:
@@ -419,33 +745,43 @@ class ModuleFusion:
                 veto = True
                 veto_reason = ev.reason or f"{mid} hard veto"
 
-        # Record missing / unwired configured modules explicitly in manifest
-        critical_missing = False
-        all_configured = set(self.weights.keys()) | set(CANONICAL_EVIDENCE_SCHEMA.keys())
-        for mid in sorted(all_configured):
+        # Record missing / unwired canonical & configured modules explicitly in manifest
+        all_tracked = set(self.configured_modules) | set(CANONICAL_EVIDENCE_SCHEMA.keys())
+        for mid in sorted(all_tracked):
             if mid in seen_ids:
                 continue
             spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
-            if spec is not None and not spec.wired_in_live_manager:
+            if spec is None:
+                manifest["rejected"].append({"module_id": mid, "reason": "unknown_module_id_not_in_canonical_registry"})
+            elif not spec.wired_in_live_manager:
                 manifest["disabled"].append({"module_id": mid, "reason": "no_live_producer"})
-            elif mid in self.weights:
+            elif mid in self.weights or spec.critical:
                 manifest["missing"].append({
                     "module_id": mid,
-                    "critical": bool(spec.critical) if spec else False,
+                    "critical": bool(spec.critical),
                     "reason": "not_supplied",
                 })
-                if spec is not None and spec.critical:
-                    critical_missing = True
 
-        action_score = (weighted_sum / weight_total) if weight_total > 1e-9 else 0.0
+        # Critical evidence check covers ALL critical canonical modules regardless of YAML omission
+        critical_missing_modules = sorted(
+            mid for mid in CRITICAL_MODULE_IDS if mid not in eligible_candidates
+        )
+        critical_missing = len(critical_missing_modules) > 0
+
+        action_score = weighted_sum if conf_adj_weights else 0.0
         action_score = max(-1.0, min(1.0, action_score))
         p_hat = _sigmoid(action_score * 2.2)  # Uncalibrated heuristic stretch — NOT proven P(>=2x)
+
+        decision_eligible = bool(
+            self.enabled
+            and len(contributing_modules) > 0
+            and not (require_critical and critical_missing)
+        )
 
         if require_critical and critical_missing:
             veto = True
             if not veto_reason:
-                missing_crit = [m["module_id"] for m in manifest["missing"] if m.get("critical")]
-                veto_reason = f"missing_critical_evidence:{','.join(missing_crit)}"
+                veto_reason = f"missing_critical_evidence:{','.join(critical_missing_modules)}"
 
         if action_score <= self.veto_score:
             veto = True
@@ -455,6 +791,17 @@ class ModuleFusion:
         if not reasons:
             reasons.append("[FUSION] neutral / insufficient evidence")
 
+        norm_base_rounded = {mid: round(norm_base_weights[mid], 6) for mid in contributing_modules}
+        conf_adj_rounded = {mid: round(conf_adj_weights[mid], 6) for mid in contributing_modules}
+
+        manifest["eligible_modules"] = eligible_modules
+        manifest["contributing_modules"] = contributing_modules
+        manifest["normalized_base_weights"] = norm_base_rounded
+        manifest["confidence_adjusted_weights"] = conf_adj_rounded
+        manifest["critical_missing"] = critical_missing_modules
+        manifest["decision_eligible"] = decision_eligible
+        manifest["watermarks"] = watermarks
+
         res = FusionResult(
             action_score=action_score,
             p_hat=p_hat,
@@ -462,24 +809,35 @@ class ModuleFusion:
             contributions=contribs,
             veto=veto,
             veto_reason=veto_reason,
-            weights_used=dict(self.weights),
+            weights_used=dict(norm_base_rounded),
             timestamp=datetime.now(timezone.utc).isoformat(),
             shadow_mode=bool(self.shadow_mode),
             round_no=round_no,
             observed_through_round=round_no,
+            event_id=event_id,
             target_event="crash>=2.0x",
             calibration_status="uncalibrated_sigmoid_heuristic",
             probability_semantics="uncalibrated_sigmoid_heuristic",
             manifest=manifest,
             critical_missing=critical_missing,
+            critical_missing_modules=critical_missing_modules,
+            decision_eligible=decision_eligible,
+            configured_modules=list(self.configured_modules),
+            eligible_modules=eligible_modules,
+            contributing_modules=contributing_modules,
+            normalized_base_weights=norm_base_rounded,
+            effective_config_hash=self.effective_config_hash,
+            policy_version=self.policy_version,
+            operating_mode=operating_mode,
+            watermarks=watermarks,
         )
         self.last_result = res
         if self.shadow_mode:
             logger.info(
                 f"[ModuleFusion:shadow] score={action_score:.3f} p_hat={p_hat:.3f} "
-                f"veto={veto} accepted={len(manifest['accepted'])} "
-                f"missing={len(manifest['missing'])} stale={len(manifest['stale'])} "
-                f"rejected={len(manifest['rejected'])}"
+                f"veto={veto} decision_eligible={decision_eligible} "
+                f"contrib={len(contributing_modules)} missing={len(manifest['missing'])} "
+                f"stale={len(manifest['stale'])} rejected={len(manifest['rejected'])}"
             )
         return res
 
@@ -490,8 +848,8 @@ class ModuleFusion:
             policy = IntelligencePolicy(fusion_live_enabled=bool(self.enabled and not self.shadow_mode))
         if decision_fusion_packet is not None and policy is not None:
             return decision_fusion_packet(raw, policy, expected_round=expected_round)
-        if not self.enabled or self.shadow_mode or raw is None:
-            return {"enabled": False, "action_score": 0.0, "veto": False, "p_hat": None, "contributions": [], "reason": "fusion_shadow_only"}
+        if not self.enabled or self.shadow_mode or raw is None or raw.get("decision_eligible") is False:
+            return {"enabled": False, "action_score": 0.0, "veto": False, "p_hat": None, "contributions": [], "reason": "fusion_shadow_or_ineligible"}
         return raw
 
     # ---- helpers to build evidence from existing system objects ----

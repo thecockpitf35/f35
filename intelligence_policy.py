@@ -18,6 +18,9 @@ from enum import Enum
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 
+POLICY_VERSION = "2.2.0"
+
+
 class ModuleMode(str, Enum):
     ACTIVE = "ACTIVE"
     SHADOW = "SHADOW"
@@ -152,9 +155,13 @@ CANONICAL_EVIDENCE_SCHEMA: Dict[str, EvidenceSpec] = {
         critical=False,
         default_mode=ModuleMode.SHADOW,
         wired_in_live_manager=True,
-        notes="Present in DEFAULT_WEIGHTS and _intel_tick, absent from config_enhanced.yaml.",
+        notes="Wired in _intel_tick and explicitly declared in config_enhanced.yaml.",
     ),
 }
+
+CRITICAL_MODULE_IDS: Tuple[str, ...] = tuple(
+    sorted(mid for mid, spec in CANONICAL_EVIDENCE_SCHEMA.items() if spec.critical)
+)
 
 
 @dataclass(frozen=True)
@@ -332,6 +339,10 @@ def decision_fusion_packet(
     )
     if require_calibrated_probability and prob_sem != "calibrated":
         return _neutral_fusion_packet("not_a_calibrated_probability")
+
+    if fusion.get("decision_eligible") is False:
+        reason_detail = str(fusion.get("veto_reason") or "critical_evidence_or_no_contributors")
+        return _neutral_fusion_packet(f"fusion_decision_ineligible:{reason_detail}")
 
     return {
         "enabled": True,
