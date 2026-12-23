@@ -71,7 +71,7 @@ bot:
 
 strategy:
   T: 5
-  M: 10
+  M: 11
   base_T: 5
   base_M: 11
   min_T: 2
@@ -262,7 +262,7 @@ cold_monitor:
 
 precision_intelligence:
   enabled: true
-  allow_upsize: true
+  allow_upsize: false
   max_multiplier: 1.0
   min_multiplier: 0.7
   p2_force_on_depth_conf: false
@@ -332,7 +332,7 @@ secondary_telegram:
   chat_id: ""
   alert_chat_id: ""
   allowed_chat_ids: []
-  open_registration: true
+  open_registration: false
   poll_interval: 2.0
   allowed_commands:
     - "/status"
@@ -562,7 +562,7 @@ intelligence:
     enabled: true
     shadow_mode: true
     apply_to_injector: true
-    apply_t_floor_hint: true
+    apply_t_floor_hint: false
     cold_threshold: 2.0
     window: 500
     min_samples: 40
