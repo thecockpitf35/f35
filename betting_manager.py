@@ -134,6 +134,7 @@ try:
         IntelligencePolicy,
         TMProposal,
         decision_fusion_packet,
+        live_execution_gate,
         startup_gate,
     )
 except Exception:
@@ -141,6 +142,7 @@ except Exception:
     IntelligencePolicy = None  # type: ignore
     TMProposal = None  # type: ignore
     decision_fusion_packet = None  # type: ignore
+    live_execution_gate = None  # type: ignore
     startup_gate = None  # type: ignore
 try:
     from config_validator import validate_config as _validate_runtime_config
@@ -1120,6 +1122,10 @@ class BettingManager:
             if _rp_status_path is not None
             else os.path.join("analysis_report", "prediction_ledger.json")
         )
+        self._ledger_faults: dict = {"load": 0, "save": 0, "freeze": 0, "score": 0, "settle": 0}
+        self._ledger_last_error: str = ""
+        self._ledger_healthy: bool = True
+        self._live_override_authorization: Optional[dict] = None
         if self.prediction_ledger is not None:
             try:
                 _loaded = self.prediction_ledger.load(self.prediction_ledger_path)
@@ -1128,8 +1134,10 @@ class BettingManager:
                         f"📒 [PredictionLedger] Restored pending={len(self.prediction_ledger.pending)} "
                         f"watermark_seq={self.prediction_ledger.watermark_sequence} from {self.prediction_ledger_path}"
                     )
+                elif os.path.isfile(self.prediction_ledger_path):
+                    self._record_ledger_fault("load", f"load_returned_false:{self.prediction_ledger_path}")
             except Exception as _pl_load_err:
-                logger.warning(f"📒 [PredictionLedger] load warning: {_pl_load_err}")
+                self._record_ledger_fault("load", str(_pl_load_err))
         self._event_sequence = int(getattr(self.prediction_ledger, "watermark_sequence", 0) or 0)
         self._current_round_context = None
         self._next_target_event_id = ""
@@ -1153,25 +1161,19 @@ class BettingManager:
             if AuthoritativeTMPolicy is not None
             else None
         )
-        # Validate configuration contradictions at startup (blocks on ERROR unless explicitly opted out).
+        # Validate configuration contradictions at startup — NO silent env override allowed (B4).
         if startup_gate is not None and _validate_runtime_config is not None:
-            _block_cfg = (
-                bool(self.config.get("strict_startup_validation", True))
-                and os.environ.get("F35_ALLOW_CONFIG_ERRORS", "0") != "1"
-                and not bool((self.config.get("bot") or {}).get("dry_run", True))
-            )
-            try:
-                _gate_res = self.validate_startup_config(block_on_errors=_block_cfg)
-                self._effective_config_hash = _gate_res.get("effective_config_hash", "")
-                if _gate_res.get("error_count", 0) > 0:
-                    logger.warning(
-                        f"⚠️ [StartupGate] {_gate_res['error_count']} config ERROR(s) present in dry-run "
-                        f"(hash={self._effective_config_hash}); live mode is BLOCKED until resolved."
-                    )
-            except RuntimeError:
-                raise
-            except Exception as _sg_init_err:
-                logger.warning(f"⚠️ [StartupGate] validation note: {_sg_init_err}")
+            _is_dry_cfg = bool((self.config.get("bot") or {}).get("dry_run", True))
+            _block_cfg = not _is_dry_cfg
+            _gate_res = self.validate_startup_config(block_on_errors=_block_cfg)
+            self._effective_config_hash = _gate_res.get("effective_config_hash", "")
+            self._startup_config_error_ids = list(_gate_res.get("error_ids") or [])
+            if _gate_res.get("error_count", 0) > 0:
+                logger.error(
+                    f"🛑 [StartupGate] {_gate_res['error_count']} config ERROR(s) present in dry-run "
+                    f"(ids={self._startup_config_error_ids}, hash={self._effective_config_hash}); "
+                    f"real order execution is BLOCKED at the execution boundary."
+                )
         self._seq_size_mult = None  # LOCK size mult for active sequence
         self._post_deep_cold_left = 0
         self._t_soft_delay = 0
@@ -1376,21 +1378,77 @@ class BettingManager:
             block_on_errors=block_on_errors,
         )
 
-    def _save_prediction_ledger(self) -> None:
+    def _record_ledger_fault(self, stage: str, error_msg: str) -> None:
+        """Structured causal-ledger fault tracking (B2) — never silently swallowed."""
+        faults = getattr(self, "_ledger_faults", None)
+        if not isinstance(faults, dict):
+            faults = {"load": 0, "save": 0, "freeze": 0, "score": 0, "settle": 0}
+            self._ledger_faults = faults
+        faults[stage] = int(faults.get(stage, 0)) + 1
+        self._ledger_last_error = f"{stage}:{error_msg}"
+        self._ledger_healthy = False
+        ledger = getattr(self, "prediction_ledger", None)
+        if ledger is not None and hasattr(ledger, "mismatches"):
+            try:
+                ledger.mismatches.append({
+                    "kind": f"ledger_fault_{stage}",
+                    "error": str(error_msg),
+                    "ts": time.time(),
+                })
+            except Exception:
+                pass
+        logger.error(f"🛑 [PredictionLedger:{stage}] FAULT #{faults[stage]}: {error_msg} (ledger marked unhealthy)")
+
+    def get_ledger_health(self) -> dict:
+        ledger = getattr(self, "prediction_ledger", None)
+        return {
+            "healthy": bool(getattr(self, "_ledger_healthy", True)),
+            "faults": dict(getattr(self, "_ledger_faults", {})),
+            "last_error": str(getattr(self, "_ledger_last_error", "")),
+            "pending_count": len(ledger.pending) if ledger is not None else 0,
+            "watermark_sequence": int(getattr(ledger, "watermark_sequence", 0) or 0) if ledger is not None else 0,
+            "watermark_event_id": str(getattr(ledger, "watermark_event_id", "") or "") if ledger is not None else "",
+        }
+
+    def can_execute_live_order(self, panel_index: int = 0, stake: float = 0.0) -> Tuple[bool, str]:
+        """Execution-boundary safety gate enforced immediately before real order clicks (B4)."""
+        if self.dry_run:
+            return False, "dry_run_blocks_real_order"
+        if live_execution_gate is None or _validate_runtime_config is None:
+            return False, "live_execution_gate_unavailable"
+        ok, reason, meta = live_execution_gate(
+            self.config,
+            _validate_runtime_config,
+            dry_run=bool(self.dry_run),
+            policy=getattr(self, "intelligence_policy", None),
+            ledger_healthy=bool(getattr(self, "_ledger_healthy", True)),
+            override_authorization=getattr(self, "_live_override_authorization", None),
+            source_path="execute_bet_boundary",
+        )
+        if not ok:
+            logger.error(f"🛑 [LiveGate] BLOCKED panel=#{panel_index + 1} stake={stake:.2f}: {reason}")
+        elif meta.get("override_used"):
+            logger.warning(f"⚠️ [LiveGate] Auditable override used: {meta.get('override_audit')}")
+        return ok, reason
+
+    def _save_prediction_ledger(self) -> bool:
         ledger = getattr(self, "prediction_ledger", None)
         path = getattr(self, "prediction_ledger_path", "")
         if ledger is None or not path:
-            return
+            return False
         try:
             ledger.save(path)
+            return True
         except Exception as _pl_err:
-            logger.warning(f"📒 [PredictionLedger] atomic save failed ({path}): {_pl_err}")
+            self._record_ledger_fault("save", f"{path}: {_pl_err}")
+            return False
 
     def _apply_authoritative_tm(self, proposals: list, *, reason: str = "") -> Optional[Any]:
-        """Single live T/M transition boundary delegating to AuthoritativeTMPolicy (R17)."""
+        """Single live T/M transition boundary delegating to AuthoritativeTMPolicy (R17, B3)."""
         pol = getattr(self, "authoritative_tm_policy", None)
         eng = getattr(self, "engine", None)
         if pol is None or eng is None:
+            logger.error(f"🛑 [AuthTM:{reason}] AuthoritativeTMPolicy unavailable — retaining current T/M (fail-closed)")
             return None
         cur_T = int(getattr(eng, "current_T", getattr(eng, "base_T", 5)) or 5)
         cur_M = int(getattr(eng, "current_M", getattr(eng, "base_M", 11)) or 11)
@@ -3919,6 +3977,10 @@ class BettingManager:
                 asyncio.create_task(self.send_telegram_alert(alert_msg))
                 return True
             else:
+                _live_ok, _live_reason = self.can_execute_live_order(panel_index=panel_index, stake=stake)
+                if not _live_ok:
+                    self.log_error("execute_bet", "LIVE_GATE_BLOCKED", _live_reason, panel_index, stake)
+                    return False
                 logger.info(f"🚀 CLICKING 'BET' BUTTON on panel #{panel_index + 1} with {stake_str} KES!")
                 try:
                     await btn.click(timeout=1500, force=True, no_wait_after=True)
@@ -4341,9 +4403,16 @@ class BettingManager:
                         self._next_target_event_id = _next_event_id
                         self._next_target_sequence = _next_seq
                         self._last_trace_id = _rec.trace_id
-                        self._save_prediction_ledger()
+                        if not self._save_prediction_ledger():
+                            # Fail closed on persistence failure — clear target pointer so nothing settles against unpersisted freeze
+                            self._next_target_event_id = ""
+                            self._next_target_sequence = 0
+                            self._last_trace_id = ""
                     except Exception as _fr_err:
-                        logger.debug(f"[PredictionLedger] freeze skip: {_fr_err}")
+                        self._next_target_event_id = ""
+                        self._next_target_sequence = 0
+                        self._last_trace_id = ""
+                        self._record_ledger_fault("freeze", f"round={round_no}: {_fr_err}")
 
                 # Soft renewal arm eval each fused round (no-op unless due+structure)
                 try:
@@ -4370,23 +4439,22 @@ class BettingManager:
                             min_t = int(getattr(self.engine, "min_T", 2) or 2)
                             cur = int(getattr(self.engine, "current_T", 5) or 5)
                             sug = max(min_t, int(floor))
-                            # Only allow lower T when M cover still satisfies hist max
-                            hist = int(getattr(self.engine, "hist_max_cold", 15) or 15)
-                            m = int(getattr(self.engine, "current_M", 10) or 10)
-                            if sug < cur and TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
-                                _tm_dec = self._apply_authoritative_tm(
-                                    [TMProposal(source="SPELL_HINT", proposed_T=sug, reason="spell_t_floor_hint")],
-                                    reason="spell_t_floor_hint",
-                                )
-                                if _tm_dec is not None and _tm_dec.final_T != cur:
-                                    logger.info(f"🧠 [Spell] AuthTM T floor hint applied T→{_tm_dec.final_T}")
-                            elif sug < cur and (sug + m) >= hist:
-                                self.engine.current_T = sug
-                                logger.info(f"🧠 [Spell] T floor hint applied T→{sug} (cover {sug}+{m}>={hist})")
-                        except Exception:
-                            pass
+                            if sug < cur:
+                                if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                                    _tm_dec = self._apply_authoritative_tm(
+                                        [TMProposal(source="SPELL_HINT", proposed_T=sug, reason="spell_t_floor_hint")],
+                                        reason="spell_t_floor_hint",
+                                    )
+                                    if _tm_dec is not None and _tm_dec.final_T != cur:
+                                        logger.info(f"🧠 [Spell] AuthTM T floor hint applied T→{_tm_dec.final_T}")
+                                else:
+                                    logger.error(
+                                        f"🛑 [Spell] AuthTM unavailable — refusing direct T mutation ({cur}->{sug}); retaining T={cur}"
+                                    )
+                        except Exception as _sp_tm_err:
+                            logger.error(f"🛑 [Spell] T floor hint policy error: {_sp_tm_err}")
             except Exception as e:
-                logger.debug(f"[Fusion] fuse fail: {e}")
+                logger.error(f"🛑 [Fusion] fuse fail: {e}")
 
     def _intel_score_prediction(
         self,
@@ -4418,7 +4486,13 @@ class BettingManager:
         )
         if pred is None:
             return None
-        self._save_prediction_ledger()
+        _eff_eid = event_id or pred.event_id
+        already_settled = (int(panel), str(_eff_eid)) in getattr(ledger, "settled_keys", set())
+        if not self._save_prediction_ledger():
+            return None
+        if already_settled:
+            # _intel_observe_settlement already scored this event — avoid double-scoring
+            return {"skipped": True, "reason": "already_scored_by_settlement", "event_id": _eff_eid}
         contribs = pred.contributions_as_dicts()
         weights = dict(pred.weights) or (
             getattr(self.module_fusion, "weights", None) if getattr(self, "module_fusion", None) else None
@@ -4464,7 +4538,7 @@ class BettingManager:
             return
         ledger = getattr(self, "prediction_ledger", None)
         if ledger is None:
-            logger.warning("[OnlineCalibrator] PredictionLedger unavailable — skipping calibration update")
+            self._record_ledger_fault("settle", "PredictionLedger unavailable — skipping calibration update")
             return
         _eff_eid = event_id or getattr(self, "_active_target_event_id", None)
         _outcome = {
@@ -4484,12 +4558,14 @@ class BettingManager:
             outcome=_outcome,
             require_p_hat=True,
         )
-        self._save_prediction_ledger()
         if pred is None:
-            logger.info(
+            logger.warning(
                 f"🧠 [OnlineCalibrator] Skipped settlement round={round_no} event={_eff_eid} panel={panel}: "
                 f"no matching frozen pre-round prediction (never falling back to latest fusion)"
             )
+            self._save_prediction_ledger()
+            return
+        if not self._save_prediction_ledger():
             return
         if already_scored:
             return
@@ -7494,7 +7570,7 @@ class BettingManager:
                 panel=1,
             )
         except Exception as _sc_e:
-            logger.debug(f"[Intelligence] all-round score error: {_sc_e}")
+            self._record_ledger_fault("score", f"round={round_no} event={_active_target_eid}: {_sc_e}")
 
         # ── Phase 1–2: Spell update + multi-module fusion (shadow-safe) ──────
         try:
@@ -7596,7 +7672,7 @@ class BettingManager:
                     crash_val=float(crash_val),
                 )
             except Exception as _ol_e:
-                logger.debug(f"[Intelligence] settle learn skip: {_ol_e}")
+                self._record_ledger_fault("settle", f"round={round_no}: {_ol_e}")
 
             # Phase E: decision ledger row
             try:
@@ -8306,8 +8382,8 @@ class BettingManager:
                                     reason="governor_defensive",
                                 )
                             else:
-                                self.engine.current_M = int(gov_params.M)
-                            logger.info(f"🛡️ [Governor] Defensive M restriction {old_m} -> {self.engine.current_M}")
+                                logger.error(f"🛑 [Governor] AuthTM unavailable — refusing direct M mutation ({old_m}->{gov_params.M})")
+                            logger.info(f"🛡️ [Governor] Defensive M check {old_m} -> {self.engine.current_M}")
                     self.panel2_enabled = False
                     if getattr(self, "injector", None) is not None and self.injector.is_active_sequence():
                         self.injector.abort_sequence("governor_defensive_posture")
@@ -8751,7 +8827,7 @@ class BettingManager:
                         reason="agm_bypass",
                     )
                 else:
-                    self.engine.current_M = eff_M
+                    logger.error(f"🛑 [AGM Bypass] AuthTM unavailable — refusing direct M mutation (retaining M={self.engine.current_M})")
                 self.engine.active_bet_sequence = True
                 self.engine.martingale_step = 0
                 self.engine.martingale_start_stake = start_stake
@@ -9007,7 +9083,7 @@ class BettingManager:
                                     reason="cold_monitor",
                                 )
                             else:
-                                self.engine.current_T = advised_t
+                                logger.error(f"🛑 [Cold Monitor] AuthTM unavailable — refusing direct T mutation ({old_t}->{advised_t})")
                             reason += f" | T Adjusted {old_t}->{self.engine.current_T}"
                             logger.info(f"❄️ [Cold Monitor T Adjustment] Authoritative T raised from {old_t} to {self.engine.current_T} ({cold_adv.get('risk_tier')})")
                         else:
@@ -11589,8 +11665,6 @@ class BettingManager:
                             old_T = self.engine.base_T
                             old_M = self.engine.base_M
 
-                            self.engine.base_T = new_T
-                            self.engine.base_M = new_M
                             if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
                                 _ad_dec = self._apply_authoritative_tm(
                                     [TMProposal(source="AUTO_BACKTEST", proposed_T=new_T, proposed_M=new_M, reason="backtest_adopt")],
@@ -11598,9 +11672,14 @@ class BettingManager:
                                 )
                                 if _ad_dec is not None:
                                     new_T, new_M = int(_ad_dec.final_T), int(_ad_dec.final_M)
+                                    self.engine.base_T = new_T
+                                    self.engine.base_M = new_M
+                                else:
+                                    logger.error("🛑 [Auto-Backtest] AuthTM returned None — aborting adoption")
+                                    continue
                             else:
-                                self.engine.current_T = new_T
-                                self.engine.current_M = new_M
+                                logger.error("🛑 [Auto-Backtest] AuthTM unavailable — aborting direct T/M adoption")
+                                continue
 
                             if "strategy" not in self.config or not isinstance(self.config["strategy"], dict):
                                 self.config["strategy"] = {}
@@ -13643,14 +13722,29 @@ class BettingManager:
                     if val < 1 or val > 15:
                         response_text = "❌ *Error:* Threshold T must be between 1 and 15."
                     else:
-                        self.engine.base_T = val
-                        self.engine.current_T = val
-                        if "strategy" not in self.config or not isinstance(self.config["strategy"], dict):
-                            self.config["strategy"] = {}
-                        self.config["strategy"]["T"] = val
-                        self.save_config_file()
-                        self.save_status()
-                        response_text = f"✅ *Success:* Threshold T updated to *{val}* and saved to config!"
+                        if TMProposal is None or getattr(self, "authoritative_tm_policy", None) is None:
+                            response_text = "❌ *Blocked:* AuthoritativeTMPolicy unavailable — refusing direct T mutation."
+                        else:
+                            _tm_dec = self._apply_authoritative_tm(
+                                [TMProposal(source="TELEGRAM_SET_T", proposed_T=val, reason="manual_set_t")],
+                                reason="telegram_set_t",
+                            )
+                            if _tm_dec is None:
+                                response_text = "❌ *Blocked:* T change rejected by AuthoritativeTMPolicy."
+                            elif _tm_dec.active_sequence and _tm_dec.final_T != val:
+                                response_text = f"🔒 *Locked:* Active sequence forbids changing T (kept *{_tm_dec.final_T}*)."
+                            else:
+                                eff_t = int(_tm_dec.final_T)
+                                eff_m = int(_tm_dec.final_M)
+                                self.engine.base_T = eff_t
+                                self.engine.base_M = eff_m
+                                if "strategy" not in self.config or not isinstance(self.config["strategy"], dict):
+                                    self.config["strategy"] = {}
+                                self.config["strategy"]["T"] = eff_t
+                                self.config["strategy"]["M"] = eff_m
+                                self.save_config_file()
+                                self.save_status()
+                                response_text = f"✅ *Success:* Threshold T updated via AuthTM to *{eff_t}* (M={eff_m}) and saved to config!"
                 except ValueError:
                     response_text = "❌ *Error:* Value must be an integer."
         elif command == "/set_m":
@@ -13662,14 +13756,29 @@ class BettingManager:
                     if val < 1 or val > 20:
                         response_text = "❌ *Error:* Martingale depth M must be between 1 and 20."
                     else:
-                        self.engine.base_M = val
-                        self.engine.current_M = val
-                        if "strategy" not in self.config or not isinstance(self.config["strategy"], dict):
-                            self.config["strategy"] = {}
-                        self.config["strategy"]["M"] = val
-                        self.save_config_file()
-                        self.save_status()
-                        response_text = f"✅ *Success:* Martingale limit M updated to *{val}* and saved to config!"
+                        if TMProposal is None or getattr(self, "authoritative_tm_policy", None) is None:
+                            response_text = "❌ *Blocked:* AuthoritativeTMPolicy unavailable — refusing direct M mutation."
+                        else:
+                            _tm_dec = self._apply_authoritative_tm(
+                                [TMProposal(source="TELEGRAM_SET_M", proposed_M=val, reason="manual_set_m")],
+                                reason="telegram_set_m",
+                            )
+                            if _tm_dec is None:
+                                response_text = "❌ *Blocked:* M change rejected by AuthoritativeTMPolicy."
+                            elif _tm_dec.active_sequence and _tm_dec.final_M != val:
+                                response_text = f"🔒 *Locked:* Active sequence forbids changing M (kept *{_tm_dec.final_M}*)."
+                            else:
+                                eff_t = int(_tm_dec.final_T)
+                                eff_m = int(_tm_dec.final_M)
+                                self.engine.base_T = eff_t
+                                self.engine.base_M = eff_m
+                                if "strategy" not in self.config or not isinstance(self.config["strategy"], dict):
+                                    self.config["strategy"] = {}
+                                self.config["strategy"]["T"] = eff_t
+                                self.config["strategy"]["M"] = eff_m
+                                self.save_config_file()
+                                self.save_status()
+                                response_text = f"✅ *Success:* Martingale limit M updated via AuthTM to *{eff_m}* (T={eff_t}) and saved to config!"
                 except ValueError:
                     response_text = "❌ *Error:* Value must be an integer."
         elif command in ("/set_stake", "/set_start_stake"):
@@ -13753,11 +13862,16 @@ class BettingManager:
             self.save_status()
             
             if locked:
-                self.engine.current_T = self.engine.base_T
-                self.engine.current_M = self.engine.base_M
+                if TMProposal is not None and getattr(self, "authoritative_tm_policy", None) is not None:
+                    self._apply_authoritative_tm(
+                        [TMProposal(source="TELEGRAM_LOCK", proposed_T=int(self.engine.base_T), proposed_M=int(self.engine.base_M), reason="manual_lock")],
+                        reason="telegram_lock",
+                    )
+                else:
+                    logger.error("🛑 [Telegram /lock] AuthTM unavailable — refusing direct T/M mutation")
                 self.engine.intelligent_layer_active = False
                 self.engine.intelligent_layer_reason = "T & M Adjuster is LOCKED by user command."
-                status_str = f"🔒 *LOCKED* (Target T fixed at *{self.engine.base_T}*, Depth M fixed at *{self.engine.base_M}*). Dynamic T/M adjustments frozen."
+                status_str = f"🔒 *LOCKED* (Target T=*{self.engine.current_T}*, Depth M=*{self.engine.current_M}*). Dynamic T/M adjustments frozen."
             else:
                 status_str = "🔓 *UNLOCKED* (Dynamic T/M adjuster active with Class 7+ cold streak verification)."
                 

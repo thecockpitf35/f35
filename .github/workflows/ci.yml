@@ -26,12 +26,34 @@ jobs:
       - name: Syntax compile check (stdlib only)
         run: |
           python - <<'PY'
-          import compileall, sys
-          ok = compileall.compile_dir(".", quiet=1, rx=r"(node_modules|\.git|__pycache__)")
-          sys.exit(0 if ok else 1)
+          import compileall, re, sys
+          exclude_rx = re.compile(r"(node_modules|\.git|__pycache__)")
+          ok = compileall.compile_dir(".", quiet=1, rx=exclude_rx)
+          if not ok:
+              print("ERROR: compileall failed", file=sys.stderr)
+              sys.exit(1)
+          print("compileall OK")
           PY
 
-      - name: Run deterministic remediation regression suite
+      - name: Static enforcement guard (no silent env overrides or vacuous tests)
+        run: |
+          python - <<'PY'
+          import pathlib, sys
+          errors = []
+          bm = pathlib.Path("betting_manager.py").read_text(encoding="utf-8")
+          if "F35_ALLOW_CONFIG_ERRORS" in bm:
+              errors.append("betting_manager.py still references F35_ALLOW_CONFIG_ERRORS")
+          ts = pathlib.Path("test_remediation_suite.py").read_text(encoding="utf-8")
+          if "or True" in ts:
+              errors.append("test_remediation_suite.py contains vacuous 'or True'")
+          if errors:
+              for e in errors:
+                  print(f"GUARD FAIL: {e}", file=sys.stderr)
+              sys.exit(1)
+          print("static enforcement guards OK")
+          PY
+
+      - name: Run deterministic remediation regression suite (required)
         run: python -m unittest test_remediation_suite -v
 
       - name: Run config validator (informational until YAML contradictions resolved)

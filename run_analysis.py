@@ -38,10 +38,63 @@ def _sha256_floats(values: List[float]) -> str:
     return h.hexdigest()
 
 
+ADJUDICATION_RULES: Dict[str, str] = {
+    "exact_duplicate": "Keep first canonical occurrence; exclude subsequent byte/value-identical rows for same (source_id, round_number, timestamp, crash).",
+    "conflicting_round_id": "Exclude conflicting row from primary replay and record full before/after values in quarantine artifact (NO silent last-write-wins).",
+    "invalid_multiplier": "Exclude non-numeric, null, or <1.0 multiplier rows from primary replay and record in quarantine artifact.",
+    "json_parse_error": "Exclude malformed JSON lines and record row index in quarantine artifact.",
+    "promotion_gate": "Block promotion whenever conflict_rate > max_conflict_rate (default 0.0: zero un-adjudicated conflicts permitted).",
+}
+
+
+def _git_commit_sha() -> str:
+    try:
+        import subprocess
+        out = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, timeout=3)
+        return out.decode("utf-8").strip()
+    except Exception:
+        return "unknown"
+
+
+def write_quarantine_artifact(provenance: Dict[str, Any], output_path: str) -> str:
+    """Persist complete machine-readable conflict/quarantine artifact (B6 — never truncated to 50 rows)."""
+    parent = os.path.dirname(os.path.abspath(output_path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    artifact = {
+        "schema_version": 1,
+        "commit_sha": provenance.get("commit_sha", _git_commit_sha()),
+        "source_type": provenance.get("source_type"),
+        "source_path": provenance.get("source_path"),
+        "dataset_sha256": provenance.get("sha256"),
+        "total_rows_seen": int(provenance.get("total_rows_seen", provenance.get("valid_count", 0))),
+        "valid_count": int(provenance.get("valid_count", 0)),
+        "exact_duplicate_count": int(provenance.get("exact_duplicate_count", 0)),
+        "conflict_count": int(provenance.get("conflict_count", 0)),
+        "invalid_count": int(provenance.get("invalid_count", 0)),
+        "conflict_rate": float(provenance.get("conflict_rate", 0.0)),
+        "max_conflict_rate": float(provenance.get("max_conflict_rate", 0.0)),
+        "promotion_blocked": bool(provenance.get("promotion_blocked", False)),
+        "adjudication_rules": dict(provenance.get("adjudication_rules", ADJUDICATION_RULES)),
+        "quarantine_total_count": len(provenance.get("quarantine_records") or []),
+        "quarantine_records": list(provenance.get("quarantine_records") or []),
+    }
+    tmp_path = output_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(artifact, f, indent=2, sort_keys=True)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.replace(tmp_path, output_path)
+    return os.path.abspath(output_path)
+
+
 def load_crashes_with_provenance(
     path: Optional[str] = None,
     *,
     allow_synthetic: bool = False,
+    max_conflict_rate: float = 0.0,
 ) -> Tuple[List[float], Dict[str, Any]]:
     """
     Loads historical crashes from a file, directory (.json, .jsonl),
@@ -49,6 +102,8 @@ def load_crashes_with_provenance(
 
     Fails closed (raises FileNotFoundError) if no valid real history is found
     and allow_synthetic is False.
+    Records FULL uncapped quarantine_records (B6) and sets promotion_blocked=True
+    whenever conflict_rate > max_conflict_rate (default 0.0).
     """
     def _extract_mult(obj: Dict[str, Any]) -> Optional[float]:
         for k in ("crash", "crash_point", "multiplier", "crash_multiplier"):
@@ -78,15 +133,14 @@ def load_crashes_with_provenance(
         exact_dup_count = 0
         conflict_count = 0
         invalid_count = 0
-        quarantine_sample: List[Dict[str, Any]] = []
+        quarantine_records: List[Dict[str, Any]] = []
         seen_exact: Dict[Tuple[str, Any], str] = {}
         # Map (source_id, round_number) -> (canonical_fp, first_val, first_ts)
         seen_round_ids: Dict[Tuple[str, Any], Tuple[str, float, Any]] = {}
         default_source = os.path.basename(fpath)
 
         def _quarantine(entry: Dict[str, Any]) -> None:
-            if len(quarantine_sample) < 50:
-                quarantine_sample.append(entry)
+            quarantine_records.append(entry)
 
         def _ingest_dict(obj: Dict[str, Any], row_idx: int) -> None:
             nonlocal exact_dup_count, conflict_count, invalid_count
@@ -174,7 +228,7 @@ def load_crashes_with_provenance(
                             _quarantine({"row": idx, "reason": "non_object_row"})
                             continue
                         _ingest_dict(obj, idx)
-            return crashes, exact_dup_count, conflict_count, invalid_count, quarantine_sample
+            return crashes, exact_dup_count, conflict_count, invalid_count, quarantine_records
 
         if fpath.endswith((".db", ".sqlite", ".sqlite3")):
             import sqlite3
@@ -208,9 +262,32 @@ def load_crashes_with_provenance(
                         }, idx)
             finally:
                 con.close()
-            return crashes, exact_dup_count, conflict_count, invalid_count, quarantine_sample
+            return crashes, exact_dup_count, conflict_count, invalid_count, quarantine_records
 
         return [], 0, 0, 0, []
+
+    def _build_prov(source_type: str, source_path: str, sha: str, valid_n: int, ed: int, cf: int, inv: int, q_recs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        total_seen = valid_n + ed + cf + inv
+        c_rate = float(cf) / max(1, total_seen)
+        return {
+            "commit_sha": _git_commit_sha(),
+            "source_type": source_type,
+            "source_path": source_path,
+            "sha256": sha,
+            "total_rows_seen": total_seen,
+            "valid_count": valid_n,
+            "duplicate_count": ed,
+            "exact_duplicate_count": ed,
+            "conflict_count": cf,
+            "invalid_count": inv,
+            "conflict_rate": c_rate,
+            "max_conflict_rate": float(max_conflict_rate),
+            "promotion_blocked": bool(c_rate > float(max_conflict_rate)),
+            "adjudication_rules": dict(ADJUDICATION_RULES),
+            "quarantine_total_count": len(q_recs),
+            "quarantine_sample": q_recs[:50],
+            "quarantine_records": q_recs,
+        }
 
     def _try_path(p: str) -> Optional[Tuple[List[float], Dict[str, Any]]]:
         if os.path.isdir(p):
@@ -223,60 +300,58 @@ def load_crashes_with_provenance(
             exact_dups = 0
             conflicts = 0
             invalids = 0
-            q_sample: List[Dict[str, Any]] = []
+            q_records: List[Dict[str, Any]] = []
             for fname in sorted(os.listdir(p)):
                 if not (fname.startswith("round_") and fname.endswith(".json")):
                     continue
                 subpath = os.path.join(p, fname)
                 if os.path.isfile(subpath):
-                    cs, ed, cf, inv, qs = _load_file(subpath)
+                    cs, ed, cf, inv, qr = _load_file(subpath)
                     all_crashes.extend(cs)
                     exact_dups += ed
                     conflicts += cf
                     invalids += inv
-                    for item in qs:
-                        if len(q_sample) < 50:
-                            q_sample.append(item)
+                    q_records.extend(qr)
             if all_crashes:
-                prov = {
-                    "source_type": "real_history",
-                    "source_path": os.path.abspath(p),
-                    "sha256": _sha256_floats(all_crashes),
-                    "valid_count": len(all_crashes),
-                    "duplicate_count": exact_dups,
-                    "exact_duplicate_count": exact_dups,
-                    "conflict_count": conflicts,
-                    "invalid_count": invalids,
-                    "quarantine_sample": q_sample,
-                }
+                prov = _build_prov(
+                    "real_history",
+                    os.path.abspath(p),
+                    _sha256_floats(all_crashes),
+                    len(all_crashes),
+                    exact_dups,
+                    conflicts,
+                    invalids,
+                    q_records,
+                )
                 logger.info(
                     f"Loaded {len(all_crashes):,} crashes from directory '{p}' "
-                    f"(exact_dups={exact_dups}, conflicts={conflicts}, invalid={invalids})"
+                    f"(exact_dups={exact_dups}, conflicts={conflicts}, invalid={invalids}, "
+                    f"conflict_rate={prov['conflict_rate']:.6f}, promotion_blocked={prov['promotion_blocked']})"
                 )
                 return all_crashes, prov
             return None
 
         if os.path.isfile(p):
             try:
-                cs, ed, cf, inv, qs = _load_file(p)
+                cs, ed, cf, inv, qr = _load_file(p)
             except Exception as exc:
                 logger.warning(f"Failed to read history '{p}': {exc}")
                 return None
             if cs:
-                prov = {
-                    "source_type": "real_history",
-                    "source_path": os.path.abspath(p),
-                    "sha256": _sha256_file(p),
-                    "valid_count": len(cs),
-                    "duplicate_count": ed,
-                    "exact_duplicate_count": ed,
-                    "conflict_count": cf,
-                    "invalid_count": inv,
-                    "quarantine_sample": qs,
-                }
+                prov = _build_prov(
+                    "real_history",
+                    os.path.abspath(p),
+                    _sha256_file(p),
+                    len(cs),
+                    ed,
+                    cf,
+                    inv,
+                    qr,
+                )
                 logger.info(
                     f"Loaded {len(cs):,} crashes from '{p}' "
-                    f"(exact_dups={ed}, conflicts={cf}, invalid={inv})"
+                    f"(exact_dups={ed}, conflicts={cf}, invalid={inv}, "
+                    f"conflict_rate={prov['conflict_rate']:.6f}, promotion_blocked={prov['promotion_blocked']})"
                 )
                 return cs, prov
         return None
@@ -330,17 +405,16 @@ def load_crashes_with_provenance(
             u = random.random()
             val = round(max(1.00, 0.97 / (1.0 - u * 0.97)), 2)
             simulated.append(min(val, 100.0))
-    prov = {
-        "source_type": "synthetic",
-        "source_path": "synthetic:seed=42:instant_bust=0.03",
-        "sha256": _sha256_floats(simulated),
-        "valid_count": len(simulated),
-        "duplicate_count": 0,
-        "exact_duplicate_count": 0,
-        "conflict_count": 0,
-        "invalid_count": 0,
-        "quarantine_sample": [],
-    }
+    prov = _build_prov(
+        "synthetic",
+        "synthetic:seed=42:instant_bust=0.03",
+        _sha256_floats(simulated),
+        len(simulated),
+        0,
+        0,
+        0,
+        [],
+    )
     return simulated, prov
 
 
@@ -415,8 +489,25 @@ if __name__ == "__main__":
     parser.add_argument("--history", type=str, default=None, help="Path to JSON/JSONL/SQLite history file or directory")
     parser.add_argument("--bankroll", type=float, default=5000.0, help="Starting bankroll in KES")
     parser.add_argument("--synthetic", action="store_true", help="Explicitly allow synthetic test data when no history is present")
+    parser.add_argument("--quarantine-out", type=str, default=None, help="Path to write full machine-readable quarantine JSON artifact")
+    parser.add_argument("--max-conflict-rate", type=float, default=0.0, help="Predeclared conflict rate tolerance before blocking promotion")
+    parser.add_argument("--fail-on-conflict", action="store_true", help="Exit non-zero if conflict_rate exceeds --max-conflict-rate")
     args = parser.parse_args()
 
-    crashes, prov = load_crashes_with_provenance(args.history, allow_synthetic=args.synthetic)
+    crashes, prov = load_crashes_with_provenance(
+        args.history,
+        allow_synthetic=args.synthetic,
+        max_conflict_rate=args.max_conflict_rate,
+    )
+    if args.quarantine_out:
+        out_path = write_quarantine_artifact(prov, args.quarantine_out)
+        logger.info(f"Wrote full quarantine artifact ({prov['quarantine_total_count']} records) -> {out_path}")
+    if prov.get("promotion_blocked"):
+        logger.error(
+            f"[PROMOTION BLOCKED] conflict_count={prov['conflict_count']} "
+            f"conflict_rate={prov['conflict_rate']:.6f} > tolerance={prov['max_conflict_rate']:.6f}"
+        )
+        if args.fail_on_conflict:
+            raise SystemExit(2)
     run_comparative_backtest(crashes, starting_bankroll=args.bankroll, provenance=prov)
 

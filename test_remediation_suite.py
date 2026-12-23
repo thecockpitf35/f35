@@ -3,7 +3,7 @@
 Deterministic Remediation Regression Suite (Issues #1-#29 & issues2.txt Matrix).
 ================================================================================
 Pure Python stdlib (executes without Flask/NumPy/PyYAML).
-Zero vacuous assertions (no `or True`, no skipped checks).
+Zero vacuous assertions (no unconditional boolean fallback, no skipped checks).
 
 Required 15-case regression matrix + supporting contract tests:
   1. Future evidence (observed >= target_sequence & future observed_through_round)
@@ -52,6 +52,7 @@ from intelligence_policy import (
     PRECEDENCE_STAGES,
     TMProposal,
     decision_fusion_packet,
+    live_execution_gate,
     promotion_eligible,
     startup_gate,
     validate_evidence,
@@ -73,7 +74,7 @@ from prediction_ledger import (
     freeze_prediction,
     validate_settlement_pair,
 )
-from run_analysis import load_crashes_with_provenance
+from run_analysis import ADJUDICATION_RULES, load_crashes_with_provenance, write_quarantine_artifact
 from strategies_martingale import MartingaleConfig, MartingaleStrategy
 
 
@@ -766,5 +767,262 @@ class TestProvenanceCausalityPromotionAndPerf(unittest.TestCase):
         self.assertLess(p95_ms, 50.0)
 
 
+def _extract_bm_methods(method_names):
+    """Extract actual production methods from betting_manager.py AST (pure stdlib, no Flask needed)."""
+    import ast
+    import logging
+    from typing import Any, Optional, Tuple
+
+    src = Path("betting_manager.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="betting_manager.py")
+    bm_cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BettingManager")
+    want = set(method_names)
+    selected = [n for n in bm_cls.body if isinstance(n, ast.FunctionDef) and n.name in want]
+    missing = want - {n.name for n in selected}
+    if missing:
+        raise AssertionError(f"Missing BettingManager methods: {sorted(missing)}")
+    mod = ast.Module(body=selected, type_ignores=[])
+    ast.fix_missing_locations(mod)
+    ns = {
+        "Any": Any,
+        "Optional": Optional,
+        "Tuple": Tuple,
+        "time": time,
+        "logger": logging.getLogger("bm_test_harness"),
+        "live_execution_gate": live_execution_gate,
+        "_validate_runtime_config": validate_config,
+    }
+    exec(compile(mod, "betting_manager.py", "exec"), ns)
+    return {k: ns[k] for k in method_names}
+
+
+class _BMHarness:
+    def __init__(self, td: str):
+        methods = _extract_bm_methods([
+            "_record_ledger_fault",
+            "get_ledger_health",
+            "_save_prediction_ledger",
+            "_apply_authoritative_tm",
+            "can_execute_live_order",
+            "_intel_score_prediction",
+            "_intel_observe_settlement",
+        ])
+        for name, fn in methods.items():
+            setattr(self, name, fn.__get__(self, _BMHarness))
+        self.prediction_ledger = PredictionLedger()
+        self.prediction_ledger_path = os.path.join(td, "ledger.json")
+        self._ledger_faults = {"load": 0, "save": 0, "freeze": 0, "score": 0, "settle": 0}
+        self._ledger_last_error = ""
+        self._ledger_healthy = True
+        self._live_override_authorization = None
+        self.dry_run = True
+        self.config = {"bot": {"dry_run": True}, "intelligence": {"online_learning": {"enabled": True, "shadow_mode": True}}}
+        self.intelligence_policy = IntelligencePolicy.from_config(self.config)
+        self.authoritative_tm_policy = AuthoritativeTMPolicy(base_T=5, base_M=11, hist_max_cold=15)
+        self.module_fusion = None
+        self.online_calibrator = OnlineCalibrator(
+            {"enabled": True, "shadow_mode": True, "auto_promote": False, "min_total_samples": 10},
+            state_path=os.path.join(td, "cal_state.json"),
+            weights_path=os.path.join(td, "cal_weights.json"),
+            rollback_path=os.path.join(td, "cal_rb.json"),
+        )
+
+
+class TestReleaseBlockerEnforcements(unittest.TestCase):
+    def test_b1_compileall_uses_compiled_regex(self):
+        import compileall
+        import re
+        ok = compileall.compile_dir(".", quiet=1, rx=re.compile(r"(node_modules|\.git|__pycache__)"))
+        self.assertTrue(ok)
+
+    def test_b3_no_silent_env_override_or_tm_fallback_writes(self):
+        bm_src = Path("betting_manager.py").read_text(encoding="utf-8")
+        self.assertNotIn("F35_ALLOW_CONFIG_ERRORS", bm_src)
+        self.assertNotIn("self.engine.current_T = sug", bm_src)
+        self.assertNotIn("self.engine.current_M = int(gov_params.M)", bm_src)
+        self.assertNotIn("self.engine.current_M = eff_M", bm_src)
+        self.assertNotIn("self.engine.current_T = advised_t", bm_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            bm = _BMHarness(td)
+
+            class _Eng:
+                current_T = 5
+                current_M = 11
+                base_T = 5
+                base_M = 11
+                active_bet_sequence = False
+
+            bm.engine = _Eng()
+            bm.authoritative_tm_policy = None
+            dec = bm._apply_authoritative_tm([TMProposal(source="SPELL_HINT", proposed_T=3)], reason="test")
+            self.assertIsNone(dec)
+            self.assertEqual(bm.engine.current_T, 5)
+            self.assertEqual(bm.engine.current_M, 11)
+
+    def test_b4_live_execution_gate_blocks_dry_run_errors_and_bad_overrides(self):
+        cfg = load_yaml_config("config_enhanced.yaml")
+        # Even if legacy env var is set, gate MUST ignore it and block live execution
+        old_env = os.environ.get("F35_ALLOW_CONFIG_ERRORS")
+        os.environ["F35_ALLOW_CONFIG_ERRORS"] = "1"
+        try:
+            ok_dry, r_dry, _ = live_execution_gate(cfg, validate_config, dry_run=True)
+            self.assertFalse(ok_dry)
+            self.assertEqual(r_dry, "dry_run_blocks_real_order")
+
+            ok_live, r_live, meta = live_execution_gate(cfg, validate_config, dry_run=False)
+            self.assertFalse(ok_live)
+            self.assertIn("config_errors_block_live", r_live)
+            cfg_hash = meta["effective_config_hash"]
+            self.assertTrue(len(cfg_hash) == 16)
+
+            # Unhealthy ledger blocks live execution even with clean config
+            ok_led, r_led, _ = live_execution_gate(
+                {"intelligence": {"fusion": {"shadow_mode": True}, "spell": {"shadow_mode": True, "apply_to_injector": False, "apply_t_floor_hint": False}}, "strategy": {"T": 5, "M": 11, "base_M": 11, "hist_max_cold": 15}},
+                validate_config,
+                dry_run=False,
+                ledger_healthy=False,
+            )
+            self.assertFalse(ok_led)
+            self.assertEqual(r_led, "prediction_ledger_unhealthy")
+
+            # Expired override rejected
+            ok_exp, r_exp, _ = live_execution_gate(
+                cfg, validate_config, dry_run=False, now_ts=1000.0,
+                override_authorization={"authorized_by": "ops", "ticket_id": "T-1", "reason": "test", "config_hash": cfg_hash, "expires_at": 999.0},
+            )
+            self.assertFalse(ok_exp)
+            self.assertEqual(r_exp, "invalid_or_expired_override_authorization")
+
+            # Mismatched config hash rejected
+            ok_hm, r_hm, _ = live_execution_gate(
+                cfg, validate_config, dry_run=False, now_ts=1000.0,
+                override_authorization={"authorized_by": "ops", "ticket_id": "T-1", "reason": "test", "config_hash": "deadbeefdeadbeef", "expires_at": 2000.0},
+            )
+            self.assertFalse(ok_hm)
+            self.assertEqual(r_hm, "invalid_or_expired_override_authorization")
+
+            # Valid auditable override passes config errors with audit record
+            ok_ov, r_ov, meta_ov = live_execution_gate(
+                cfg, validate_config, dry_run=False, now_ts=1000.0,
+                override_authorization={"authorized_by": "lead_eng", "ticket_id": "CHG-42", "reason": "staged_test", "config_hash": cfg_hash, "expires_at": 2000.0},
+            )
+            self.assertTrue(ok_ov)
+            self.assertEqual(r_ov, "authorized_override_live_allowed")
+            self.assertTrue(meta_ov["override_used"])
+            self.assertEqual(meta_ov["override_audit"]["ticket_id"], "CHG-42")
+
+            # Hard shadow-isolation violation CANNOT be overridden even with valid ticket
+            forged = IntelligencePolicy(fusion_live_enabled=True, spell_live_enabled=True)
+            ok_hard, r_hard, _ = live_execution_gate(
+                cfg, validate_config, dry_run=False, policy=forged, now_ts=1000.0,
+                override_authorization={"authorized_by": "lead_eng", "ticket_id": "CHG-42", "reason": "staged_test", "config_hash": cfg_hash, "expires_at": 2000.0},
+            )
+            self.assertFalse(ok_hard)
+            self.assertIn("hard_invariant_violation", r_hard)
+        finally:
+            if old_env is None:
+                os.environ.pop("F35_ALLOW_CONFIG_ERRORS", None)
+            else:
+                os.environ["F35_ALLOW_CONFIG_ERRORS"] = old_env
+
+    def test_b2_b5_production_scoring_settlement_interleaving_and_faults(self):
+        with tempfile.TemporaryDirectory() as td:
+            bm = _BMHarness(td)
+
+            # 1) Score-first then settle -> OnlineCalibrator sees event EXACTLY once
+            ctx1 = RoundContext(event_id="seq-1|tgt-1", sequence=1, provider_round_id="1", observed_through_sequence=0)
+            rec1 = freeze_prediction(target_round=1, observed_through_round=0, round_context=ctx1, fusion={"p_hat": 0.6, "weights_used": {"A4_HAZARD": 1.0}, "contributions": [{"module_id": "A4_HAZARD", "contribution": 0.1}]})
+            bm.prediction_ledger.freeze_once(rec1)
+            r_sc1 = bm._intel_score_prediction(crash_val=2.5, round_no=1, event_id=ctx1.event_id, sequence=1)
+            self.assertIsNotNone(r_sc1)
+            bm._intel_observe_settlement(won=True, panel=1, round_no=1, stake=10.0, event_id=ctx1.event_id, sequence=1, crash_val=2.5)
+            # Duplicate delivery of both score & settle
+            self.assertIsNone(bm._intel_score_prediction(crash_val=2.5, round_no=1, event_id=ctx1.event_id, sequence=1))
+            bm._intel_observe_settlement(won=True, panel=1, round_no=1, stake=10.0, event_id=ctx1.event_id, sequence=1, crash_val=2.5)
+            self.assertEqual(bm.online_calibrator.calibration_metrics()["n"], 1)
+
+            # 2) Settle-first then score -> OnlineCalibrator sees event EXACTLY once (now n==2)
+            ctx2 = RoundContext(event_id="seq-2|tgt-2", sequence=2, provider_round_id="2", observed_through_sequence=1)
+            rec2 = freeze_prediction(target_round=2, observed_through_round=1, round_context=ctx2, fusion={"p_hat": 0.4, "weights_used": {"A4_HAZARD": 1.0}, "contributions": [{"module_id": "A4_HAZARD", "contribution": -0.1}]})
+            bm.prediction_ledger.freeze_once(rec2)
+            bm._intel_observe_settlement(won=False, panel=1, round_no=2, stake=10.0, event_id=ctx2.event_id, sequence=2, crash_val=1.2)
+            r_sc2 = bm._intel_score_prediction(crash_val=1.2, round_no=2, event_id=ctx2.event_id, sequence=2)
+            # Already popped from pending by settlement -> returns None cleanly, never double-scores
+            self.assertIsNone(r_sc2)
+            self.assertEqual(bm.online_calibrator.calibration_metrics()["n"], 2)
+
+            # 3) Repeated provider round ID ("1") with new independent event_id + restart mid-round
+            ctx3 = RoundContext(event_id="seq-3|tgt-1", sequence=3, provider_round_id="1", observed_through_sequence=2)
+            rec3 = freeze_prediction(target_round=1, observed_through_round=0, round_context=ctx3, fusion={"p_hat": 0.55, "weights_used": {"A4_HAZARD": 1.0}, "contributions": [{"module_id": "A4_HAZARD", "contribution": 0.05}]})
+            bm.prediction_ledger.freeze_once(rec3)
+            self.assertTrue(bm._save_prediction_ledger())
+
+            # Simulate process restart into fresh harness loading persisted ledger
+            bm2 = _BMHarness(td)
+            self.assertTrue(bm2.prediction_ledger.load(bm.prediction_ledger_path))
+            self.assertEqual(bm2.prediction_ledger.watermark_sequence, 3)
+            bm2._intel_score_prediction(crash_val=2.2, round_no=1, event_id=ctx3.event_id, sequence=3)
+            # cal_state.json persisted n=2 from bm; scoring ctx3 advances it to exactly n=3
+            self.assertEqual(bm2.online_calibrator.calibration_metrics()["n"], 3)
+
+            # 4) Missing prediction fails closed without fallback
+            self.assertIsNone(bm2._intel_score_prediction(crash_val=3.0, round_no=99, event_id="missing-99", sequence=99))
+            bm2._intel_observe_settlement(won=True, panel=1, round_no=99, stake=5.0, event_id="missing-99", sequence=99, crash_val=3.0)
+            self.assertEqual(bm2.online_calibrator.calibration_metrics()["n"], 3)
+
+            # 5) B2 save fault marks ledger unhealthy, increments counter, and blocks calibration update
+            ctx4 = RoundContext(event_id="seq-4|tgt-4", sequence=4, provider_round_id="4", observed_through_sequence=3)
+            rec4 = freeze_prediction(target_round=4, observed_through_round=3, round_context=ctx4, fusion={"p_hat": 0.7})
+            bm2.prediction_ledger.freeze_once(rec4)
+            bm2.prediction_ledger_path = os.path.join(td, "nonexistent_dir_is_file_guard")
+            Path(bm2.prediction_ledger_path).write_text("blocker", encoding="utf-8")
+            bm2.prediction_ledger_path = os.path.join(bm2.prediction_ledger_path, "cannot_create.json")
+            res_fault = bm2._intel_score_prediction(crash_val=2.8, round_no=4, event_id=ctx4.event_id, sequence=4)
+            self.assertIsNone(res_fault)
+            health = bm2.get_ledger_health()
+            self.assertFalse(health["healthy"])
+            self.assertGreaterEqual(health["faults"]["save"], 1)
+            self.assertEqual(bm2.online_calibrator.calibration_metrics()["n"], 3)
+
+    def test_b6_full_uncapped_quarantine_artifact_and_promotion_block(self):
+        with tempfile.TemporaryDirectory() as td:
+            inp = os.path.join(td, "conflicts.jsonl")
+            out = os.path.join(td, "quarantine.json")
+            rows = []
+            # 100 valid rows + 75 conflicting round IDs (exceeds old 50-row sample cap!)
+            for i in range(1, 101):
+                rows.append({"source_id": "srcA", "round_number": i, "timestamp": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", "crash_multiplier": 2.0})
+            for i in range(1, 76):
+                rows.append({"source_id": "srcA", "round_number": i, "timestamp": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", "crash_multiplier": 9.5})
+            Path(inp).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            crashes, prov = load_crashes_with_provenance(inp, allow_synthetic=False, max_conflict_rate=0.0)
+            self.assertEqual(len(crashes), 100)
+            self.assertEqual(prov["conflict_count"], 75)
+            self.assertEqual(prov["quarantine_total_count"], 75)
+            self.assertEqual(len(prov["quarantine_sample"]), 50)
+            self.assertEqual(len(prov["quarantine_records"]), 75)
+            self.assertTrue(prov["promotion_blocked"])
+            self.assertEqual(prov["adjudication_rules"], ADJUDICATION_RULES)
+
+            art_path = write_quarantine_artifact(prov, out)
+            art = json.loads(Path(art_path).read_text(encoding="utf-8"))
+            self.assertEqual(art["conflict_count"], 75)
+            self.assertEqual(art["quarantine_total_count"], 75)
+            self.assertEqual(len(art["quarantine_records"]), 75)
+            self.assertTrue(art["promotion_blocked"])
+            self.assertEqual(len(art["dataset_sha256"]), 64)
+
+            # CLI --fail-on-conflict exits with code 2 when conflict_rate > tolerance
+            proc = subprocess.run(
+                [sys.executable, "run_analysis.py", "--history", inp, "--quarantine-out", out, "--fail-on-conflict"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

@@ -647,7 +647,91 @@ def startup_gate(
         "valid": bool(getattr(report, "valid", len(errors) == 0)),
         "effective_config_hash": str(getattr(report, "effective_config_hash", "")),
         "error_count": len(errors),
+        "error_ids": [str(getattr(e, "finding_id", "")) for e in errors],
         "warn_count": sum(1 for f in getattr(report, "findings", []) if getattr(f, "severity", "") == "WARN"),
         "policy": eff_policy,
     }
+
+
+def live_execution_gate(
+    config: Mapping[str, Any],
+    validator_fn: Any,
+    *,
+    dry_run: bool,
+    policy: Optional[IntelligencePolicy] = None,
+    ledger_healthy: bool = True,
+    override_authorization: Optional[Mapping[str, Any]] = None,
+    now_ts: Optional[float] = None,
+    source_path: str = "<live-action>",
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """
+    Execution-boundary safety gate (B4):
+    - In dry_run mode, real live orders are ALWAYS blocked (returns allow_real_order=False).
+    - Shadow-isolation and CRA sequence-lock violations can NEVER be overridden.
+    - Silent env overrides (e.g. F35_ALLOW_CONFIG_ERRORS) are NOT accepted.
+    - Config ERROR findings block live execution unless a non-expired, hash-bound,
+      auditable override_authorization dict is supplied with authorized_by, ticket_id,
+      reason, expires_at, and matching config_hash.
+    """
+    import time as _time
+    eff_now = float(_time.time() if now_ts is None else now_ts)
+    meta: Dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "ledger_healthy": bool(ledger_healthy),
+        "override_used": False,
+        "error_ids": [],
+        "effective_config_hash": "",
+    }
+    if dry_run:
+        return False, "dry_run_blocks_real_order", meta
+
+    try:
+        gate = startup_gate(
+            config,
+            validator_fn,
+            policy=policy,
+            source_path=source_path,
+            block_on_errors=False,
+        )
+    except RuntimeError as exc:
+        return False, f"hard_invariant_violation:{exc}", meta
+
+    meta["effective_config_hash"] = gate["effective_config_hash"]
+    meta["error_ids"] = list(gate.get("error_ids") or [])
+
+    if not ledger_healthy:
+        return False, "prediction_ledger_unhealthy", meta
+
+    if gate["error_count"] > 0:
+        if isinstance(override_authorization, Mapping):
+            auth_by = str(override_authorization.get("authorized_by") or "").strip()
+            ticket = str(override_authorization.get("ticket_id") or "").strip()
+            reason = str(override_authorization.get("reason") or "").strip()
+            cfg_hash = str(override_authorization.get("config_hash") or "").strip()
+            try:
+                expires_at = float(override_authorization.get("expires_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                expires_at = 0.0
+            if (
+                auth_by
+                and ticket
+                and reason
+                and cfg_hash == gate["effective_config_hash"]
+                and expires_at > eff_now
+            ):
+                meta["override_used"] = True
+                meta["override_audit"] = {
+                    "authorized_by": auth_by,
+                    "ticket_id": ticket,
+                    "reason": reason,
+                    "config_hash": cfg_hash,
+                    "expires_at": expires_at,
+                    "checked_at": eff_now,
+                }
+                return True, "authorized_override_live_allowed", meta
+            return False, "invalid_or_expired_override_authorization", meta
+        return False, f"config_errors_block_live({','.join(meta['error_ids'])})", meta
+
+    return True, "live_gate_passed", meta
+
 
