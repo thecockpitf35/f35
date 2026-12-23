@@ -121,6 +121,16 @@ try:
     from online_calibrator import OnlineCalibrator
 except Exception:
     OnlineCalibrator = None  # type: ignore
+try:
+    from prediction_ledger import PredictionLedger, freeze_prediction
+except Exception:
+    PredictionLedger = None  # type: ignore
+    freeze_prediction = None  # type: ignore
+try:
+    from intelligence_policy import IntelligencePolicy, decision_fusion_packet
+except Exception:
+    IntelligencePolicy = None  # type: ignore
+    decision_fusion_packet = None  # type: ignore
 
 
 # SHTC — Signal–Hit Timing Calibrator (additive soft HOLD/ADVANCE)
@@ -1080,9 +1090,15 @@ class BettingManager:
         self.gap_markov = None
         self.tail_renewal = None
         self._last_fusion = None
+        self._last_fusion_decision = None
         self._last_spell_advice = None
         self._last_gap_packet = None
+        self._last_trace_id = ""
         self._intel_reasons: list = []
+        self.prediction_ledger = PredictionLedger() if PredictionLedger is not None else None
+        self.intelligence_policy = (
+            IntelligencePolicy.from_config(self.config) if IntelligencePolicy is not None else None
+        )
         self._seq_size_mult = None  # LOCK size mult for active sequence
         self._post_deep_cold_left = 0
         self._t_soft_delay = 0
@@ -4030,10 +4046,15 @@ class BettingManager:
                 if self._last_spell_advice and self.injector is not None:
                     urg = float(self._last_spell_advice.get("inject_urgency") or 0.0)
                     if urg > 0 and hasattr(self.injector, "path_support_enabled"):
-                        # shadow log only unless intelligence.spell.apply_to_injector
+                        # Shadow ALWAYS wins over apply_to_injector (Issue #3)
                         intel = self.config.get("intelligence") if isinstance(self.config.get("intelligence"), dict) else {}
                         spell_cfg = intel.get("spell") or {}
-                        if bool(spell_cfg.get("apply_to_injector", False)) and not bool(spell_cfg.get("shadow_mode", True)):
+                        _spell_live = (
+                            self.intelligence_policy.spell_live_enabled
+                            if getattr(self, "intelligence_policy", None) is not None
+                            else (not bool(spell_cfg.get("shadow_mode", True)))
+                        )
+                        if bool(spell_cfg.get("apply_to_injector", False)) and _spell_live:
                             if urg >= 0.5 and self._last_spell_advice.get("would_inject"):
                                 # nudge early step temporarily (does not change budget)
                                 try:
@@ -4061,7 +4082,9 @@ class BettingManager:
                     except Exception:
                         haz = {}
                 if haz:
-                    evidences.append(ModuleFusion.evidence_from_hazard(haz if isinstance(haz, dict) else {}))
+                    ev_h = ModuleFusion.evidence_from_hazard(haz if isinstance(haz, dict) else {})
+                    ev_h.round_no = int(round_no) if round_no else None
+                    evidences.append(ev_h)
                 # Trajectory
                 traj = {}
                 if hasattr(self, "trajectory_analyzer") and self.trajectory_analyzer:
@@ -4070,7 +4093,9 @@ class BettingManager:
                     except Exception:
                         traj = {}
                 if traj:
-                    evidences.append(ModuleFusion.evidence_from_trajectory(traj if isinstance(traj, dict) else {}))
+                    ev_t = ModuleFusion.evidence_from_trajectory(traj if isinstance(traj, dict) else {})
+                    ev_t.round_no = int(round_no) if round_no else None
+                    evidences.append(ev_t)
                 # Overload
                 ov = {}
                 if hasattr(self, "overload_detector") and self.overload_detector:
@@ -4082,18 +4107,26 @@ class BettingManager:
                     except Exception:
                         ov = {}
                 if ov:
-                    evidences.append(ModuleFusion.evidence_from_overload(ov if isinstance(ov, dict) else {}))
-                # NRO soft
+                    ev_o = ModuleFusion.evidence_from_overload(ov if isinstance(ov, dict) else {})
+                    ev_o.round_no = int(round_no) if round_no else None
+                    evidences.append(ev_o)
+                # NRO soft — wired directly to live RealTimeNeuralOptimizer.last_output / last_decision_snapshot (Issue #4)
                 nro = {}
                 try:
-                    if hasattr(self, "engine") and hasattr(self.engine, "last_nro"):
-                        nro = self.engine.last_nro or {}
-                    elif hasattr(self, "nro") and self.nro:
-                        nro = getattr(self.nro, "last_output", None) or {}
+                    nro_obj = getattr(getattr(self, "engine", None), "neural_optimizer", None) or getattr(self, "nro", None)
+                    if nro_obj is not None:
+                        _out = getattr(nro_obj, "last_output", None) or {}
+                        if isinstance(_out, dict) and _out.get("fresh") and not _out.get("quarantined"):
+                            nro = dict(_out)
+                        elif hasattr(self, "engine") and getattr(self.engine, "last_nro", None):
+                            nro = dict(self.engine.last_nro)
                 except Exception:
                     nro = {}
-                if nro:
-                    evidences.append(ModuleFusion.evidence_from_nro(nro if isinstance(nro, dict) else {}))
+                if nro and nro.get("p_ge_2x") is not None:
+                    ev_n = ModuleFusion.evidence_from_nro(nro)
+                    _nro_r = nro.get("round_no")
+                    ev_n.round_no = int(_nro_r) if _nro_r is not None else None
+                    evidences.append(ev_n)
             except Exception as e:
                 logger.debug(f"[Fusion] evidence collect: {e}")
 
@@ -4103,7 +4136,9 @@ class BettingManager:
                 self.gap_markov.update(float(crash_val), round_no=int(round_no or 0))
                 self._last_gap_packet = self.gap_markov.live_expected_packet()
                 if ModuleFusion is not None:
-                    evidences.extend(self.gap_markov.as_evidences())
+                    for _ev in self.gap_markov.as_evidences():
+                        _ev.round_no = int(round_no) if round_no else None
+                        evidences.append(_ev)
             except Exception as e:
                 logger.debug(f"[GapMarkov] update fail: {e}")
 
@@ -4114,28 +4149,78 @@ class BettingManager:
                     float(crash_val), round_no=int(round_no or 0)
                 )
                 if ModuleFusion is not None:
-                    evidences.extend(self.tail_renewal.as_evidences())
+                    for _ev in self.tail_renewal.as_evidences():
+                        _ev.round_no = int(round_no) if round_no else None
+                        evidences.append(_ev)
             except Exception as e:
                 logger.debug(f"[TailRenewal] update fail: {e}")
 
         if getattr(self, "module_fusion", None) is not None and evidences:
             try:
-                result = self.module_fusion.fuse(evidences)
+                if IntelligencePolicy is not None:
+                    self.intelligence_policy = IntelligencePolicy.from_config(self.config)
+                result = self.module_fusion.fuse(
+                    evidences,
+                    round_no=int(round_no) if round_no else None,
+                    policy=getattr(self, "intelligence_policy", None),
+                )
                 self._last_fusion = result.to_dict()
+                self._last_fusion_decision = (
+                    decision_fusion_packet(
+                        self._last_fusion,
+                        self.intelligence_policy,
+                        expected_round=int(round_no) if round_no else None,
+                    )
+                    if (decision_fusion_packet is not None and getattr(self, "intelligence_policy", None) is not None)
+                    else None
+                )
                 self._intel_reasons = list(result.reasons or [])
+
+                # Freeze immutable pre-round prediction packet for target_round = round_no + 1 (Issue #1).
+                # Must NOT overwrite or contaminate settlement calibration for round_no!
+                if freeze_prediction is not None and getattr(self, "prediction_ledger", None) is not None and round_no:
+                    try:
+                        _nro_obj = getattr(getattr(self, "engine", None), "neural_optimizer", None)
+                        _schema_hash = str(getattr(_nro_obj, "schema_hash", "unknown") or "unknown")
+                        _model_ver = str(getattr(_nro_obj, "schema_version", "unknown") or "unknown")
+                        _target_round = int(round_no) + 1
+                        _rec = freeze_prediction(
+                            target_round=_target_round,
+                            observed_through_round=int(round_no),
+                            fusion=self._last_fusion,
+                            panel=1,
+                            feature_schema_hash=_schema_hash,
+                            model_version=_model_ver,
+                            fusion_version="module_fusion_v2",
+                            target_event="crash>=2.0x",
+                            fusion_active=bool(
+                                getattr(self, "intelligence_policy", None)
+                                and self.intelligence_policy.fusion_live_enabled
+                            ),
+                        )
+                        self.prediction_ledger.freeze(_rec)
+                        self._last_trace_id = _rec.trace_id
+                    except Exception as _fr_err:
+                        logger.debug(f"[PredictionLedger] freeze skip: {_fr_err}")
+
                 # Soft renewal arm eval each fused round (no-op unless due+structure)
                 try:
                     self.hunter_on_renewal(int(round_no or 0), float(crash_val))
                 except Exception as _tr2:
                     logger.debug(f"tail renewal tick: {_tr2}")
-                # Soft T floor hint (never forces below capital-safe cover)
+                # Soft T floor hint — strictly blocked while spell shadow_mode is True (Issue #3)
                 intel = self.config.get("intelligence") if isinstance(self.config.get("intelligence"), dict) else {}
                 spell_cfg = intel.get("spell") or {}
+                _spell_live = (
+                    self.intelligence_policy.spell_live_enabled
+                    if getattr(self, "intelligence_policy", None) is not None
+                    else (not bool(spell_cfg.get("shadow_mode", True)))
+                )
                 if (
                     self._last_spell_advice
                     and self._last_spell_advice.get("would_lower_t")
                     and bool(spell_cfg.get("apply_t_floor_hint", False))
-                    and not bool(spell_cfg.get("shadow_mode", True))
+                    and _spell_live
                 ):
                     floor = self._last_spell_advice.get("suggested_t_floor")
                     if floor is not None and hasattr(self, "engine"):
@@ -4162,14 +4247,24 @@ class BettingManager:
         round_no: int = 0,
         stake: float = 0.0,
     ) -> None:
-        """Phase 3: bounded online weight update from settled bet."""
+        """Phase 3: round-matched online calibration using frozen pre-round prediction ONLY (Issue #1)."""
         cal = getattr(self, "online_calibrator", None)
         if cal is None:
             return
-        fusion = getattr(self, "_last_fusion", None) or {}
-        p_hat = float(fusion.get("p_hat", 0.5) or 0.5)
-        contribs = fusion.get("contributions") or []
-        weights = fusion.get("weights_used") or (
+        ledger = getattr(self, "prediction_ledger", None)
+        if ledger is None:
+            logger.warning("[OnlineCalibrator] PredictionLedger unavailable — skipping calibration update")
+            return
+        pred = ledger.consume_for_settlement(int(round_no), panel=int(panel), require_p_hat=True)
+        if pred is None:
+            logger.info(
+                f"🧠 [OnlineCalibrator] Skipped settlement round={round_no} panel={panel}: "
+                f"no matching frozen pre-round prediction (never falling back to latest fusion)"
+            )
+            return
+        p_hat = float(pred.p_hat)
+        contribs = pred.contributions_as_dicts()
+        weights = dict(pred.weights) or (
             getattr(self.module_fusion, "weights", None) if getattr(self, "module_fusion", None) else None
         )
         out = cal.observe_settlement(
@@ -4181,12 +4276,17 @@ class BettingManager:
             round_no=int(round_no),
             stake=float(stake),
         )
-        if out.get("promoted"):
+        _ol_live = (
+            self.intelligence_policy.online_learning_live_enabled
+            if getattr(self, "intelligence_policy", None) is not None
+            else False
+        )
+        if out.get("promoted") and _ol_live:
             logger.info(
                 f"🧠 [OnlineCalibrator] weights promoted acc={out.get('accuracy_estimate')} "
                 f"brier={out.get('last_brier')} updates={out.get('weight_updates')}"
             )
-            # Reload fusion weights if file changed
+            # Reload fusion weights only when online learning is explicitly promoted live
             try:
                 if getattr(self, "module_fusion", None) is not None:
                     self.module_fusion._load_weights_file()
@@ -4244,8 +4344,13 @@ class BettingManager:
         if not bool(prec.get("knobs_enabled", True)):
             return knobs
 
-        fusion = getattr(self, "_last_fusion", None) or {}
-        p_hat = float(fusion.get("p_hat", 0.5) or 0.5)
+        _pol = getattr(self, "intelligence_policy", None)
+        if decision_fusion_packet is not None and _pol is not None:
+            fusion = decision_fusion_packet(getattr(self, "_last_fusion", None), _pol)
+        else:
+            raw_f = getattr(self, "_last_fusion", None) or {}
+            fusion = raw_f if (isinstance(raw_f, dict) and raw_f.get("enabled") is True and not raw_f.get("shadow_mode", False)) else {}
+        p_hat = float(fusion.get("p_hat", 0.5) if fusion.get("p_hat") is not None else 0.5)
         score = float(fusion.get("action_score", 0.0) or 0.0)
         veto = bool(fusion.get("veto", False))
 
@@ -6902,14 +7007,25 @@ class BettingManager:
             engine = self.engine
             opportunity = getattr(self, "last_opportunity_decision", None)
             risk = getattr(self, "last_capital_risk_decision", None)
+            _nro_obj = getattr(engine, "neural_optimizer", None)
+            _pol = getattr(self, "intelligence_policy", None)
+            _fusion_raw = getattr(self, "_last_fusion", None)
+            _fusion_dec = (
+                decision_fusion_packet(_fusion_raw, _pol, expected_round=int(observed_round))
+                if (decision_fusion_packet is not None and _pol is not None)
+                else None
+            )
             trace = {
-                "schema_version": 1,
+                "schema_version": 2,
+                "trace_id": str(getattr(self, "_last_trace_id", "") or ""),
                 "decision_time_utc": datetime.now(timezone.utc).isoformat(),
                 "observed_through_round": int(observed_round),
                 "target_round": int(observed_round + 1),
                 "round_event_id": getattr(self, "_current_round_event_id", None),
                 "round_timestamp": getattr(self, "_current_round_timestamp", None),
                 "observed_crash_multiplier": float(observed_crash),
+                "feature_schema_hash": str(getattr(_nro_obj, "schema_hash", "unknown") or "unknown"),
+                "model_version": str(getattr(_nro_obj, "schema_version", "unknown") or "unknown"),
                 "causal_inputs": {
                     "recent_crashes": list(getattr(engine, "recent_crashes", []) or [])[-100:],
                     "cold_streak": int(getattr(engine, "current_streak", 0) or 0),
@@ -6922,13 +7038,15 @@ class BettingManager:
                 "decision": {
                     "raw_signal": str(getattr(self, "_agm_signal_at_observe", "")),
                     "final_action": str(getattr(self, "last_signal", "WAIT")),
+                    "proposed_stake": float(getattr(self, "_agm_stake_at_observe", 0.0) or 0.0),
                     "stake": float(getattr(self, "last_stake", 0.0) or 0.0),
                     "reason": str(getattr(self, "last_reason", "")),
                     "reason_code": str(getattr(self, "_last_reason_code", "")),
                     "last_gate": str(getattr(self, "_last_gate", "")),
                     "opportunity": json_safe(opportunity),
                     "capital_risk": json_safe(risk),
-                    "fusion": json_safe(getattr(self, "_last_fusion", None)),
+                    "fusion_shadow_telemetry": json_safe(_fusion_raw),
+                    "fusion_decision_packet": json_safe(_fusion_dec),
                     "intel_reasons": json_safe(list(getattr(self, "_intel_reasons", []) or [])[:24]),
                 },
                 "mode": "dry_run" if bool(getattr(self, "dry_run", True)) else "live",
@@ -8049,7 +8167,7 @@ class BettingManager:
                             self.last_opportunity_decision.quality, "value",
                             str(getattr(self.last_opportunity_decision, "quality", "NONE")),
                         ),
-                        "score": float(getattr(self.last_opportunity_decision, "score", 0.0) or 0.0),
+                        "score": float(getattr(self.last_opportunity_decision, "opportunity_score", 0.0) or 0.0),
                     }
                     if self.last_opportunity_decision
                     else {
@@ -8989,7 +9107,15 @@ class BettingManager:
                 "hazard": seq_hazard if isinstance(seq_hazard, dict) else {},
                 "iid": self._safe_iid_state(ended_streak_len),
                 "trajectory": self._safe_trajectory_state(cra_bal),
-                "fusion": getattr(self, "_last_fusion", None) or {},
+                "fusion": (
+                    decision_fusion_packet(
+                        getattr(self, "_last_fusion", None),
+                        self.intelligence_policy,
+                        expected_round=int(round_no),
+                    )
+                    if (decision_fusion_packet is not None and getattr(self, "intelligence_policy", None) is not None)
+                    else {}
+                ),
                 "opportunity": (
                     {
                         "selected_target": getattr(self.last_opportunity_decision, "selected_target", 2.0),
@@ -8998,7 +9124,7 @@ class BettingManager:
                             self.last_opportunity_decision.quality, "value",
                             str(getattr(self.last_opportunity_decision, "quality", "NONE")),
                         ),
-                        "score": float(getattr(self.last_opportunity_decision, "score", 0.0) or 0.0),
+                        "score": float(getattr(self.last_opportunity_decision, "opportunity_score", 0.0) or 0.0),
                     }
                     if self.last_opportunity_decision
                     else {"selected_target": 2.0, "fire": False, "quality": "NONE", "score": 0.0}
@@ -9183,7 +9309,7 @@ class BettingManager:
                 T=int(getattr(self.engine, "current_T", 8)),
                 M=int(getattr(self.engine, "current_M", 8)),
                 sequence_step=int(primary_step),
-                opportunity_score=float(getattr(opp, "score", 0.50) if opp else 0.50),
+                opportunity_score=float(getattr(opp, "opportunity_score", 0.50) if opp else 0.50),
                 opportunity_quality=str(getattr(opp.quality, "value", str(getattr(opp, "quality", "MEDIUM")))) if opp else "MEDIUM",
                 iid_state=str(iid_st.get("state", "NORMAL")),
                 iid_evidence=float(iid_st.get("evidence", 0.0)),

@@ -21,9 +21,23 @@ import json
 import logging
 import math
 import os
+import tempfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from intelligence_policy import (
+        CANONICAL_EVIDENCE_SCHEMA,
+        IntelligencePolicy,
+        ModuleMode,
+        decision_fusion_packet,
+    )
+except Exception:
+    CANONICAL_EVIDENCE_SCHEMA = {}
+    IntelligencePolicy = None  # type: ignore
+    ModuleMode = None  # type: ignore
+    decision_fusion_packet = None  # type: ignore
 
 logger = logging.getLogger("ModuleFusion")
 
@@ -68,15 +82,21 @@ class ModuleEvidence:
     reason: str = ""
     tags: List[str] = field(default_factory=list)
     extra: Dict[str, Any] = field(default_factory=dict)
+    round_no: Optional[int] = None
+    observed_at: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
             "module_id": self.module_id,
-            "score": round(float(self.score), 4),
-            "confidence": round(float(self.confidence), 4),
+            "score": round(float(self.score), 4) if math.isfinite(float(self.score)) else None,
+            "confidence": round(float(self.confidence), 4) if math.isfinite(float(self.confidence)) else None,
             "reason": self.reason,
             "tags": list(self.tags),
         }
+        if self.round_no is not None:
+            d["round_no"] = int(self.round_no)
+        if self.observed_at is not None:
+            d["observed_at"] = str(self.observed_at)
         if self.extra:
             d["extra"] = self.extra
         return d
@@ -92,6 +112,13 @@ class FusionResult:
     veto_reason: str
     weights_used: Dict[str, float]
     timestamp: str
+    shadow_mode: bool = False
+    round_no: Optional[int] = None
+    observed_through_round: Optional[int] = None
+    target_event: str = "crash>=2.0x"
+    calibration_status: str = "uncalibrated_sigmoid_heuristic"
+    manifest: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    critical_missing: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -103,6 +130,15 @@ class FusionResult:
             "veto_reason": self.veto_reason,
             "weights_used": dict(self.weights_used),
             "timestamp": self.timestamp,
+            "shadow_mode": bool(self.shadow_mode),
+            "enabled": not bool(self.shadow_mode),
+            "mode": "SHADOW" if self.shadow_mode else "ACTIVE",
+            "round_no": self.round_no,
+            "observed_through_round": self.observed_through_round,
+            "target_event": self.target_event,
+            "calibration_status": self.calibration_status,
+            "manifest": dict(self.manifest),
+            "critical_missing": bool(self.critical_missing),
         }
 
 
@@ -152,13 +188,23 @@ class ModuleFusion:
 
     def save_weights(self) -> None:
         try:
-            os.makedirs(os.path.dirname(WEIGHTS_PATH) or ".", exist_ok=True)
+            parent = os.path.dirname(os.path.abspath(WEIGHTS_PATH)) or "."
+            os.makedirs(parent, exist_ok=True)
             payload = {
                 "weights": self.weights,
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            with open(WEIGHTS_PATH, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+            fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp_fw_", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, WEIGHTS_PATH)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+                raise
         except Exception as e:
             logger.debug(f"[ModuleFusion] save weights fail: {e}")
 
@@ -174,9 +220,19 @@ class ModuleFusion:
         self.weights[module_id] = max(lo, min(hi, float(value)))
         self._normalize_weights()
 
-    def fuse(self, evidences: List[Any]) -> FusionResult:
+    def fuse(
+        self,
+        evidences: List[Any],
+        *,
+        round_no: Optional[int] = None,
+        max_staleness_rounds: int = 1,
+        policy: Optional[Any] = None,
+        require_critical: bool = False,
+    ) -> FusionResult:
         """
         evidences: list of ModuleEvidence or dicts with module_id/score/confidence/reason
+        Returns FusionResult with explicit manifest (accepted/missing/stale/rejected/shadow_only/disabled).
+        Non-finite, malformed, or stale evidence is REJECTED instead of silently coerced.
         """
         reasons: List[str] = []
         contribs: List[Dict[str, Any]] = []
@@ -184,6 +240,15 @@ class ModuleFusion:
         weight_total = 0.0
         veto = False
         veto_reason = ""
+        manifest: Dict[str, List[Dict[str, Any]]] = {
+            "accepted": [],
+            "missing": [],
+            "stale": [],
+            "rejected": [],
+            "shadow_only": [],
+            "disabled": [],
+        }
+        seen_ids = set()
 
         if not self.enabled:
             res = FusionResult(
@@ -195,39 +260,129 @@ class ModuleFusion:
                 veto_reason="",
                 weights_used=dict(self.weights),
                 timestamp=datetime.now(timezone.utc).isoformat(),
+                shadow_mode=bool(self.shadow_mode),
+                round_no=round_no,
+                observed_through_round=round_no,
+                manifest=manifest,
             )
             self.last_result = res
             return res
 
         for raw in evidences or []:
-            if isinstance(raw, ModuleEvidence):
-                ev = raw
-            elif isinstance(raw, dict):
-                ev = ModuleEvidence(
-                    module_id=str(raw.get("module_id") or raw.get("id") or "UNK"),
-                    score=float(raw.get("score", 0.0) or 0.0),
-                    confidence=float(raw.get("confidence", 0.0) or 0.0),
-                    reason=str(raw.get("reason") or ""),
-                    tags=list(raw.get("tags") or []),
-                    extra={k: v for k, v in raw.items() if k not in (
-                        "module_id", "id", "score", "confidence", "reason", "tags"
-                    )},
-                )
-            else:
+            try:
+                if isinstance(raw, ModuleEvidence):
+                    ev = raw
+                elif isinstance(raw, dict):
+                    mid = str(raw.get("module_id") or raw.get("id") or "").strip()
+                    if not mid:
+                        manifest["rejected"].append({"module_id": "UNK", "reason": "missing_module_id"})
+                        continue
+                    raw_score = raw.get("score")
+                    raw_conf = raw.get("confidence")
+                    if raw_score is None or raw_conf is None or isinstance(raw_score, bool) or isinstance(raw_conf, bool):
+                        manifest["rejected"].append({"module_id": mid, "reason": "missing_score_or_confidence"})
+                        continue
+                    rno = raw.get("round_no")
+                    ev = ModuleEvidence(
+                        module_id=mid,
+                        score=float(raw_score),
+                        confidence=float(raw_conf),
+                        reason=str(raw.get("reason") or ""),
+                        tags=list(raw.get("tags") or []),
+                        round_no=(None if rno is None else int(rno)),
+                        observed_at=raw.get("observed_at"),
+                        extra={k: v for k, v in raw.items() if k not in (
+                            "module_id", "id", "score", "confidence", "reason", "tags", "round_no", "observed_at"
+                        )},
+                    )
+                else:
+                    manifest["rejected"].append({"module_id": "UNK", "reason": "invalid_evidence_type"})
+                    continue
+            except (TypeError, ValueError) as exc:
+                mid_err = getattr(raw, "module_id", None) or (raw.get("module_id") if isinstance(raw, dict) else "UNK")
+                manifest["rejected"].append({"module_id": str(mid_err or "UNK"), "reason": f"parse_error:{exc}"})
                 continue
 
-            score = max(-1.0, min(1.0, float(ev.score)))
-            conf = max(0.0, min(1.0, float(ev.confidence)))
+            mid = str(ev.module_id or "").strip()
+            if not mid:
+                manifest["rejected"].append({"module_id": "UNK", "reason": "empty_module_id"})
+                continue
+
+            # Guard against NaN/Inf BEFORE clamping (min(1.0, nan) silently yields 1.0 in Python!)
+            try:
+                raw_s = float(ev.score)
+                raw_c = float(ev.confidence)
+            except (TypeError, ValueError):
+                manifest["rejected"].append({"module_id": mid, "reason": "non_numeric_score_or_conf"})
+                continue
+            if not math.isfinite(raw_s) or not math.isfinite(raw_c):
+                manifest["rejected"].append({"module_id": mid, "reason": "non_finite_score_or_conf"})
+                continue
+            if raw_c < 0.0 or raw_c > 1.0:
+                manifest["rejected"].append({"module_id": mid, "reason": f"confidence_out_of_range:{raw_c}"})
+                continue
+
+            # Freshness check when round numbers are provided
+            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            staleness_lim = spec.max_staleness_rounds if spec is not None else max_staleness_rounds
+            if round_no is not None and ev.round_no is not None:
+                age = int(round_no) - int(ev.round_no)
+                if age < 0:
+                    manifest["rejected"].append({
+                        "module_id": mid,
+                        "round_no": int(ev.round_no),
+                        "reason": f"future_evidence_lookahead(ev={ev.round_no}>cur={round_no})",
+                    })
+                    continue
+                if age > max(0, int(staleness_lim)):
+                    manifest["stale"].append({
+                        "module_id": mid,
+                        "round_no": int(ev.round_no),
+                        "reason": f"stale_age={age}>{staleness_lim}",
+                    })
+                    continue
+
+            seen_ids.add(mid)
+
+            # Explicit disabled / unwired module check
+            if spec is not None and not spec.wired_in_live_manager:
+                manifest["disabled"].append({"module_id": mid, "round_no": ev.round_no, "reason": "unwired_or_disabled"})
+                continue
+
+            # Check per-module mode if policy provided
+            if policy is not None and hasattr(policy, "mode_for"):
+                mode = policy.mode_for(mid)
+                mode_val = mode.value if hasattr(mode, "value") else str(mode).upper()
+                if mode_val == "DISABLED":
+                    manifest["disabled"].append({"module_id": mid, "round_no": ev.round_no, "reason": "policy_disabled"})
+                    continue
+                if mode_val == "SHADOW" and not self.shadow_mode:
+                    manifest["shadow_only"].append({
+                        "module_id": mid,
+                        "round_no": ev.round_no,
+                        "score": round(max(-1.0, min(1.0, raw_s)), 4),
+                        "confidence": round(raw_c, 4),
+                        "reason": "policy_shadow_excluded",
+                    })
+                    continue
+
+            score = max(-1.0, min(1.0, raw_s))
+            conf = max(0.0, min(1.0, raw_c))
             if conf < self.min_confidence and abs(score) < 0.05:
+                manifest["accepted"].append({
+                    "module_id": mid,
+                    "round_no": ev.round_no,
+                    "reason": "below_min_confidence_neutral",
+                })
                 continue
 
-            w = float(self.weights.get(ev.module_id, 0.08))
+            w = float(self.weights.get(mid, 0.08))
             effective_w = w * max(conf, 0.05)
             weighted_sum += score * effective_w
             weight_total += effective_w
 
             c = {
-                "module_id": ev.module_id,
+                "module_id": mid,
                 "score": round(score, 4),
                 "confidence": round(conf, 4),
                 "weight": round(w, 4),
@@ -235,19 +390,51 @@ class ModuleFusion:
                 "contribution": round(score * effective_w, 4),
                 "reason": ev.reason,
                 "tags": list(ev.tags),
+                "round_no": ev.round_no,
             }
             contribs.append(c)
+            manifest["accepted"].append({
+                "module_id": mid,
+                "round_no": ev.round_no,
+                "score": round(score, 4),
+                "confidence": round(conf, 4),
+                "reason": "accepted",
+            })
             if ev.reason:
                 reasons.append(ev.reason)
 
             # Hard veto from hazard / overload style modules
-            if ev.module_id in ("A4_HAZARD", "A7_OVERLOAD") and score <= -0.75 and conf >= 0.4:
+            if mid in ("A4_HAZARD", "A7_OVERLOAD") and score <= -0.75 and conf >= 0.4:
                 veto = True
-                veto_reason = ev.reason or f"{ev.module_id} hard veto"
+                veto_reason = ev.reason or f"{mid} hard veto"
+
+        # Record missing / unwired configured modules explicitly in manifest
+        critical_missing = False
+        all_configured = set(self.weights.keys()) | set(CANONICAL_EVIDENCE_SCHEMA.keys())
+        for mid in sorted(all_configured):
+            if mid in seen_ids:
+                continue
+            spec = CANONICAL_EVIDENCE_SCHEMA.get(mid)
+            if spec is not None and not spec.wired_in_live_manager:
+                manifest["disabled"].append({"module_id": mid, "reason": "no_live_producer"})
+            elif mid in self.weights:
+                manifest["missing"].append({
+                    "module_id": mid,
+                    "critical": bool(spec.critical) if spec else False,
+                    "reason": "not_supplied",
+                })
+                if spec is not None and spec.critical:
+                    critical_missing = True
 
         action_score = (weighted_sum / weight_total) if weight_total > 1e-9 else 0.0
         action_score = max(-1.0, min(1.0, action_score))
-        p_hat = _sigmoid(action_score * 2.2)  # stretch for readability
+        p_hat = _sigmoid(action_score * 2.2)  # Uncalibrated heuristic stretch — NOT proven P(>=2x)
+
+        if require_critical and critical_missing:
+            veto = True
+            if not veto_reason:
+                missing_crit = [m["module_id"] for m in manifest["missing"] if m.get("critical")]
+                veto_reason = f"missing_critical_evidence:{','.join(missing_crit)}"
 
         if action_score <= self.veto_score:
             veto = True
@@ -266,14 +453,34 @@ class ModuleFusion:
             veto_reason=veto_reason,
             weights_used=dict(self.weights),
             timestamp=datetime.now(timezone.utc).isoformat(),
+            shadow_mode=bool(self.shadow_mode),
+            round_no=round_no,
+            observed_through_round=round_no,
+            target_event="crash>=2.0x",
+            calibration_status="uncalibrated_sigmoid_heuristic",
+            manifest=manifest,
+            critical_missing=critical_missing,
         )
         self.last_result = res
         if self.shadow_mode:
             logger.info(
                 f"[ModuleFusion:shadow] score={action_score:.3f} p_hat={p_hat:.3f} "
-                f"veto={veto} modules={len(contribs)}"
+                f"veto={veto} accepted={len(manifest['accepted'])} "
+                f"missing={len(manifest['missing'])} stale={len(manifest['stale'])} "
+                f"rejected={len(manifest['rejected'])}"
             )
         return res
+
+    def to_decision_packet(self, policy: Optional[Any] = None, *, expected_round: Optional[int] = None) -> Dict[str, Any]:
+        """Admit last_result through the explicit activation policy boundary."""
+        raw = self.last_result.to_dict() if self.last_result is not None else None
+        if policy is None and IntelligencePolicy is not None:
+            policy = IntelligencePolicy(fusion_live_enabled=bool(self.enabled and not self.shadow_mode))
+        if decision_fusion_packet is not None and policy is not None:
+            return decision_fusion_packet(raw, policy, expected_round=expected_round)
+        if not self.enabled or self.shadow_mode or raw is None:
+            return {"enabled": False, "action_score": 0.0, "veto": False, "p_hat": None, "contributions": [], "reason": "fusion_shadow_only"}
+        return raw
 
     # ---- helpers to build evidence from existing system objects ----
 

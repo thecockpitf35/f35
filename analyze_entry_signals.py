@@ -112,6 +112,10 @@ def main() -> int:
     args = parser.parse_args()
     crashes = [event["crash"] for _, event in iter_events(args.input)]
     report = {
+        "diagnostic_only": True,
+        "not_for_promotion": True,
+        "excludes": ["stake_ladder", "bankroll", "compounding", "settlement", "fees", "slippage"],
+        "validation_note": "Descriptive screening only. Validate shortlisted T/M candidates via full event-driven replay with authoritative settlement ledger before promotion.",
         "source": str(args.input.resolve()),
         "source_order_preserved": True,
         "exact_duplicate_identity": ["round_number", "timestamp", "crash_multiplier"],
@@ -119,7 +123,7 @@ def main() -> int:
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Analyzed {len(crashes):,} unique events; wrote {args.output}")
+    print(f"[DIAGNOSTIC ONLY] Analyzed {len(crashes):,} unique events; wrote {args.output}")
     return 0
 
 

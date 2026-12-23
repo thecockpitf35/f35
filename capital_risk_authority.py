@@ -28,12 +28,23 @@
 
 from __future__ import annotations
 import logging
+import math
 from dataclasses import dataclass, asdict, field
 from enum import Enum
 from typing import Any, Dict, Optional
 from datetime import datetime, timezone
 
 logger = logging.getLogger("CapitalRiskAuthority")
+
+
+def _safe_finite(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        fv = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fv if math.isfinite(fv) else None
 
 
 class CapitalAction(str, Enum):
@@ -150,6 +161,7 @@ class CapitalRiskAuthority:
             cfg.get("active_inject_headroom_frac", 0.40) or 0.40
         )
         self.active_inject_headroom_frac = max(0.0, min(1.0, self.active_inject_headroom_frac))
+        self.reserve_floor: float = max(0.0, float(cfg.get("reserve_floor", 5.0) or 5.0))
 
         logger.info(
             f"🧠 [CapitalRiskAuthority] Initialized | Policy={self.POLICY_VERSION} | "
@@ -169,57 +181,109 @@ class CapitalRiskAuthority:
         - Active funded martingale sequences are never aborted solely on drawdown score
           unless abort_active_on_high=True or true insolvency occurs.
         """
-        balance = float(context.get("balance", 0.0) or 0.0)
-        peak_balance = float(context.get("peak_balance", balance) or balance)
-        drawdown_pct = float(context.get("drawdown_pct", 0.0) or 0.0)
+        reasons = []
+        risk_score = 0.0
+        invalid_critical = []
+
+        raw_balance = _safe_finite(context.get("balance", 0.0))
+        if raw_balance is None or raw_balance < 0.0:
+            invalid_critical.append("balance")
+            balance = 0.0
+        else:
+            balance = raw_balance
+
+        raw_peak = _safe_finite(context.get("peak_balance", balance))
+        peak_balance = balance if raw_peak is None or raw_peak < 0.0 else raw_peak
+
+        raw_dd = _safe_finite(context.get("drawdown_pct", 0.0))
+        if raw_dd is None or raw_dd < 0.0:
+            invalid_critical.append("drawdown_pct")
+            drawdown_pct = 1.0  # fail-closed
+        else:
+            drawdown_pct = raw_dd
+
         current_step = int(context.get("current_step", 0) or 0)
         active_sequence = bool(context.get("active_sequence", False))
-        proposed_stake = float(context.get("proposed_stake", 0.0) or 0.0)
-        secondary_proposed_stake = float(context.get("secondary_proposed_stake", 0.0) or 0.0)
-        injector_proposed_stake = float(context.get("injector_proposed_stake", 0.0) or 0.0)
+
+        raw_prop = _safe_finite(context.get("proposed_stake", 0.0))
+        raw_sec = _safe_finite(context.get("secondary_proposed_stake", 0.0))
+        raw_inj = _safe_finite(context.get("injector_proposed_stake", 0.0))
+        if raw_prop is None or raw_prop < 0.0:
+            invalid_critical.append("proposed_stake")
+            proposed_stake = 0.0
+        else:
+            proposed_stake = raw_prop
+        secondary_proposed_stake = 0.0 if (raw_sec is None or raw_sec < 0.0) else raw_sec
+        injector_proposed_stake = 0.0 if (raw_inj is None or raw_inj < 0.0) else raw_inj
+        if raw_sec is None or raw_inj is None:
+            invalid_critical.append("secondary_or_injector_stake")
         combined_proposed_stake = round(proposed_stake + secondary_proposed_stake + injector_proposed_stake, 2)
 
         hazard = context.get("hazard", {}) or {}
         hazard_level = str(hazard.get("hazard_level", "NORMAL")).upper()
-        hazard_cov = float(hazard.get("capital_coverage_ratio", 999.0) or 999.0)
-        hazard_fail_prob = float(hazard.get("prob_sequence_failure", 0.0) or 0.0)
+        _hz_cov = _safe_finite(hazard.get("capital_coverage_ratio", 999.0))
+        hazard_cov = 0.0 if _hz_cov is None else _hz_cov  # non-finite coverage -> conservative underfund
+        _hz_fail = _safe_finite(hazard.get("prob_sequence_failure", 0.0))
+        hazard_fail_prob = 1.0 if _hz_fail is None else max(0.0, min(1.0, _hz_fail))
 
         iid = context.get("iid", {}) or {}
         iid_state = str(iid.get("state", "NORMAL")).upper()
-        iid_evidence = float(iid.get("evidence", 0.0) or 0.0)
+        _iid_ev = _safe_finite(iid.get("evidence", 0.0))
+        iid_evidence = 0.0 if _iid_ev is None else _iid_ev
 
         trajectory = context.get("trajectory", {}) or {}
         trajectory_state = str(trajectory.get("state", "NORMAL")).upper()
-        trajectory_risk = float(trajectory.get("risk_score", 0.0) or 0.0)
+        _tr_risk = _safe_finite(trajectory.get("risk_score", 0.0))
+        trajectory_risk = 1.0 if _tr_risk is None else max(0.0, min(1.0, _tr_risk))
 
         opportunity = context.get("opportunity") or {}
-        raw_opp_score = opportunity.get("score")
-        opp_score = float(raw_opp_score) if raw_opp_score is not None else 0.0
+        raw_opp_score = _safe_finite(opportunity.get("score"))
+        opp_score = max(-1.0, min(1.0, raw_opp_score)) if raw_opp_score is not None else 0.0
         opp_quality = str(opportunity.get("quality") or "NONE").upper()
         opp_fire = bool(opportunity.get("fire", False))
 
         gov_posture = str(context.get("governor_posture", "BASELINE")).upper()
 
-        # Optional fusion packet from intelligence stack (soft influence only)
+        # Fusion packet: STRICT shadow isolation & finite guard (Issues #3, #18).
+        # Only explicitly promoted ACTIVE packets (enabled is True and mode != SHADOW)
+        # may influence CRA risk_score. Model confidence can NEVER reduce risk by more than 0.15
+        # and can NEVER offset drawdown/reserve/insolvency/invalid-input checks.
         fusion = context.get("fusion") or {}
-        fusion_score = float(fusion.get("action_score", 0.0) or 0.0) if isinstance(fusion, dict) else 0.0
-        fusion_veto = bool(fusion.get("veto", False)) if isinstance(fusion, dict) else False
+        fusion_admitted = (
+            isinstance(fusion, dict)
+            and fusion.get("enabled") is True
+            and not bool(fusion.get("shadow_mode", False))
+            and str(fusion.get("mode", "ACTIVE")).upper() != "SHADOW"
+            and str(fusion.get("reason", "")) != "fusion_shadow_only"
+        )
+        fusion_mode = "ACTIVE" if fusion_admitted else ("SHADOW_ISOLATED" if isinstance(fusion, dict) and fusion else "NONE")
+        fusion_score = 0.0
+        fusion_veto = False
+        if fusion_admitted:
+            _fs = _safe_finite(fusion.get("action_score"))
+            if _fs is not None:
+                fusion_score = max(-1.0, min(1.0, _fs))
+                fusion_veto = bool(fusion.get("veto", False))
+            else:
+                fusion_mode = "REJECTED_NON_FINITE"
 
         # ---------------------------------------------------------------------
         # 1. Multi-Dimensional Evidence Fusion
         # ---------------------------------------------------------------------
-        reasons = []
-        risk_score = 0.0
+        if invalid_critical:
+            risk_score += 4.0
+            reasons.append(f"invalid_critical_inputs={','.join(invalid_critical)}")
 
-        if fusion_veto and not active_sequence:
-            risk_score += 1.25
-            reasons.append(f"fusion_veto score={fusion_score:.3f}")
-        elif fusion_score <= -0.45 and not active_sequence:
-            risk_score += 0.6
-            reasons.append(f"fusion_bearish score={fusion_score:.3f}")
-        elif fusion_score >= 0.35:
-            risk_score -= 0.15  # mild relief only — never overrides freeze/high DD
-            reasons.append(f"fusion_bullish score={fusion_score:.3f}")
+        if fusion_admitted:
+            if fusion_veto and not active_sequence:
+                risk_score += 1.25
+                reasons.append(f"fusion_veto score={fusion_score:.3f}")
+            elif fusion_score <= -0.45 and not active_sequence:
+                risk_score += 0.6
+                reasons.append(f"fusion_bearish score={fusion_score:.3f}")
+            elif fusion_score >= 0.35:
+                risk_score -= 0.15  # mild relief only — never overrides freeze/high DD/reserve
+                reasons.append(f"fusion_bullish score={fusion_score:.3f}")
 
         # Drawdown severity
         if drawdown_pct >= self.freeze_drawdown:
@@ -316,7 +380,8 @@ class CapitalRiskAuthority:
         # ---------------------------------------------------------------------
         # 3. Derive Capital Action & Maximum Permitted Stake Ceiling
         # ---------------------------------------------------------------------
-        absolute_balance_ceiling = max(0.0, balance - 5.0)
+        absolute_balance_ceiling = max(0.0, balance - float(self.reserve_floor))
+        combined_exceeds_ceiling = combined_proposed_stake > absolute_balance_ceiling + 1e-9
 
         if not self.enabled:
             return CapitalRiskDecision(
@@ -412,6 +477,18 @@ class CapitalRiskAuthority:
             summary_reason = "Nominal risk equilibrium: standard risk budget permitted"
             reason_code = "CRA_NOMINAL"
 
+        # Enforce combined exposure ceiling (primary + secondary + injector) against balance reserve (Issue #19).
+        if combined_exceeds_ceiling and max_stake >= absolute_balance_ceiling:
+            max_stake = max(0.0, absolute_balance_ceiling)
+            if not active_sequence and secondary_proposed_stake > 0.0:
+                allow_sec = False
+            if "combined_exposure_capped" not in summary_reason:
+                summary_reason = f"{summary_reason} | combined_proposed={combined_proposed_stake:.2f}>ceil={absolute_balance_ceiling:.2f}"
+        if max_stake > absolute_balance_ceiling:
+            max_stake = absolute_balance_ceiling
+        if not math.isfinite(max_stake) or max_stake < 0.0:
+            max_stake = 0.0
+
         decision = CapitalRiskDecision(
             action=action,
             risk_level=risk_level,
@@ -431,11 +508,17 @@ class CapitalRiskAuthority:
                 "governor_posture": gov_posture,
                 "opportunity_quality": opp_quality,
                 "opportunity_fire": opp_fire,
+                "fusion_mode": fusion_mode,
+                "fusion_admitted": fusion_admitted,
+                "cra_shadow_mode": self.shadow_mode,
                 "abort_active_on_high": self.abort_active_on_high,
                 "proposed_stake": round(proposed_stake, 2),
                 "secondary_proposed_stake": round(secondary_proposed_stake, 2),
                 "injector_proposed_stake": round(injector_proposed_stake, 2),
                 "combined_proposed_stake": combined_proposed_stake,
+                "combined_exceeds_ceiling": combined_exceeds_ceiling,
+                "reserve_floor": float(self.reserve_floor),
+                "invalid_critical_inputs": invalid_critical,
             }
         )
         return decision

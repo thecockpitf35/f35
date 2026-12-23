@@ -2686,15 +2686,17 @@ class AGMEngine:
 
     def observe(self, crash: float, round_no: int, player_count=None, total_win=None,
                 ts_epoch: Optional[float] = None, gap_sec: Optional[float] = None):
-        # Update moving averages in the neural optimizer
-        self.neural_optimizer.update_moving_averages(player_count, total_win, crash)
-
-        # 1. Record state for the round *before* the crash updates the state
+        # 1. Record pre-outcome NRO state strictly BEFORE round_no's crash updates any observer.
         self.neural_optimizer.record_state(round_no, self)
 
-        # Extract normalized state feature vector for sequence mining
-        feat_vec = self.neural_optimizer.build_features(self)
-        self.feature_history.append(feat_vec)
+        # Reuse the recorded pre-outcome feature vector (avoids mutating _class_stats_prev twice per round).
+        feat_vec = self.neural_optimizer.unsettled_rounds.get(int(round_no))
+        if feat_vec is None:
+            feat_vec = self.neural_optimizer.build_features(self)
+        self.feature_history.append(list(feat_vec))
+
+        # 2. Update moving averages & round-keyed threshold heads with round_no's settled crash.
+        self.neural_optimizer.update_moving_averages(player_count, total_win, crash, round_no=int(round_no))
 
         # If a qualifying crash multiplier occurred and we have enough preceding history, record trajectory
         if crash >= 2.0 and len(self.feature_history) > 10:

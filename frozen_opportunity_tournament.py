@@ -171,7 +171,12 @@ class FrozenTournamentHarness:
                 pass
 
         if not crashes:
-            print(f"[*] Generating {synthetic_count} empirical Aviator rounds (3.6% instant crash, P(>=x)=0.95/x)...")
+            if not force_synthetic:
+                raise FileNotFoundError(
+                    "No real historical crash dataset found (checked explicit --file, aviator_data.db, "
+                    "round_data/all_rounds.jsonl). Pass --synthetic explicitly for synthetic testing."
+                )
+            print(f"[*] [SYNTHETIC] Generating {synthetic_count} empirical Aviator rounds (3.6% instant crash, P(>=x)=0.95/x)...")
             random.seed(42)
             for _ in range(synthetic_count):
                 u = random.random()
@@ -246,82 +251,81 @@ class FrozenTournamentHarness:
             current_hot_streak = 0
             bankroll = 5000.0
 
+            prev_crash: Optional[float] = None
             for r in dataset:
                 crash = r.crash
                 round_no = r.round_no
 
-                # Update streaks
-                if crash >= 1.70:
-                    current_hot_streak += 1
-                    current_cold_streak = 0
-                else:
-                    current_cold_streak += 1
-                    current_hot_streak = 0
+                # PHASE A: Build observation & decision strictly from PRIOR history (rounds < round_no).
+                prior_hot_streak = current_hot_streak
+                prior_cold_streak = current_cold_streak
+                gov_posture = "DEFENSIVE" if prior_cold_streak >= 5 else ("AGGRESSIVE" if prior_hot_streak >= 2 else "BASELINE")
 
-                metrics.observe(crash)
-                osc_eng.observe(crash)
-
-                # Determine governor posture
-                gov_posture = "DEFENSIVE" if current_cold_streak >= 5 else ("AGGRESSIVE" if current_hot_streak >= 2 else "BASELINE")
-
-                # Build ObservationState
                 obs = ObservationState(
-                    round_no=round_no,
-                    last_crash=crash,
+                    round_no=round_no - 1,
+                    last_crash=(prev_crash if prev_crash is not None else 1.0),
                     recent_crashes=r.recent_crashes,
-                    cold_streak_len=current_cold_streak,
-                    hot_streak_len=current_hot_streak,
+                    cold_streak_len=prior_cold_streak,
+                    hot_streak_len=prior_hot_streak,
                     governor_posture=gov_posture,
-                    composite_cold_score=min(3.0, current_cold_streak * 0.5),
-                    composite_hot_score=min(3.0, current_hot_streak * 0.5)
+                    composite_cold_score=min(3.0, prior_cold_streak * 0.5),
+                    composite_hot_score=min(3.0, prior_hot_streak * 0.5)
                 )
 
                 opp_dec = opp_eng.evaluate_opportunity(obs, metrics, osc_eng.as_signal_record())
 
                 market_state = {
                     "bankroll": bankroll,
-                    "cold_streak_len": current_cold_streak,
-                    "hot_streak_len": current_hot_streak,
+                    "cold_streak_len": prior_cold_streak,
+                    "hot_streak_len": prior_hot_streak,
                     "governor_posture": gov_posture,
                     "confidence_score": opp_dec.confidence_score,
                     "garch_volatility": 0.45,
-                    "regime": "HOT" if current_hot_streak >= 2 else ("COLD" if current_cold_streak >= 3 else "NEUTRAL"),
+                    "regime": "HOT" if prior_hot_streak >= 2 else ("COLD" if prior_cold_streak >= 3 else "NEUTRAL"),
                     "opportunity_decision": opp_dec,
                     "recent_crashes": r.recent_crashes
                 }
 
-                # If idle and qualified, initiate Step 1
+                # PHASE B: Decide for round_no using ONLY prior-only prediction.
                 if p2.state == "IDLE":
                     if name in ("BASELINE_CONSECUTIVE_UNVAULTED", "FIXED_VAULTED_CONSECUTIVE"):
-                        # Legacy triggers periodically on hot rounds
-                        if current_hot_streak >= 1 and current_cold_streak == 0:
+                        if prior_hot_streak >= 1 and prior_cold_streak == 0:
                             p2.register_opportunity(round_no=round_no, seed_stake=self.seed_stake)
                     else:
-                        # Opportunistic sniper triggers when OpportunityEngine fires
                         if opp_dec.fire and gov_posture != "DEFENSIVE":
                             p2.register_opportunity(round_no=round_no, seed_stake=self.seed_stake)
 
+                # PHASE C: Reveal round_no outcome to settlement engine.
                 telemetry = p2.handle_round_outcome(round_no, crash, market_state)
 
                 if telemetry.get("bet_placed", False):
-                    stk = telemetry.get("stake", 0.0)
                     won_bet = telemetry.get("won", False)
-                    p2_pnl = telemetry.get("profit", 0.0)
+                    p2_pnl = float(telemetry.get("profit", 0.0) or 0.0)
                     bankroll += p2_pnl
-                    opp_eng.record_settlement(won=won_bet, prev_cluster_len=current_hot_streak)
+                    opp_eng.record_settlement(won=won_bet, prev_cluster_len=prior_hot_streak)
 
-            # Audit ledger invariant
+                # PHASE D: Update observers AFTER settlement so round_no informs round_no+1 only.
+                if crash >= 1.70:
+                    current_hot_streak += 1
+                    current_cold_streak = 0
+                else:
+                    current_cold_streak += 1
+                    current_hot_streak = 0
+                metrics.observe(crash)
+                osc_eng.observe(crash)
+                prev_crash = crash
+
+            # Audit ledger invariant (never pass vacuously when total_extracted is missing)
             seqs = p2.completed_sequences
             invariant_ok = True
             for s in seqs:
-                # Invariant: Net Profit == Total Extracted - Initial Seed
                 extracted = getattr(s, "total_extracted", None)
                 if extracted is not None:
                     expected_net = round(extracted - s.initial_seed_stake, 2)
                     if abs(s.net_sequence_profit - expected_net) > 0.05:
                         invariant_ok = False
                 else:
-                    invariant_ok = True
+                    invariant_ok = False
 
             stats = p2.get_summary_statistics()
             net_profit = p2.total_p2_net_profit
@@ -368,6 +372,7 @@ class FrozenTournamentHarness:
             inv_str = "PASS (100%)" if r.ledger_invariant_passed else "FAIL"
             print(f"{r.name:<28} | {r.net_pnl:>+11.2f} KES | {r.max_drawdown:>7.2f} KES | {r.calmar_ratio:>7.2f} | {r.roi_pct:>7.2f}% | {r.d2_survival_rate:>8.1f}% | {r.top_5pct_profit_share:>10.1f}% | {inv_str}")
         print(f"====================================================================================================================\n")
+        print(f"[PROVENANCE] POST_FIX_CAUSAL_REPLAY (prior-only decision lifecycle; supersedes pre-fix lookahead rankings)\n")
 
 
 def run_tournament_main(file_path: Optional[str] = None, synthetic: bool = False, count: int = 5000):

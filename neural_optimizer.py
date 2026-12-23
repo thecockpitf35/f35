@@ -25,6 +25,7 @@ import os
 import sys
 import json
 import hashlib
+import tempfile
 import time
 from collections import deque
 from typing import Optional, List, Dict, Tuple, Any, Union
@@ -271,7 +272,16 @@ class RealTimeNeuralOptimizer:
         self.prefix_feature_names = list(PREFIX_FEATURE_NAMES)
         self._promo_baseline_mae = None
         self.threshold_heads = None  # lazy init at first feature dim
-        self._last_feature_for_heads = None
+        self._last_feature_for_heads = None  # deprecated: kept only for legacy attribute readers
+        self.pending_head_rounds: Dict[int, List[float]] = {}
+        self.settled_head_rounds: set = set()
+        self._settled_head_order: deque = deque(maxlen=5000)
+        self.strict_feature_validation = False
+        self.last_non_finite_count = 0
+        self.quarantined = False
+        self.quarantine_reason = ""
+        self._last_good_checkpoint: Optional[Dict[str, Any]] = None
+        self.last_output: Dict[str, Any] = {}
         self.tier3_soft_gate_enabled = True
         self.tier3_min_p_ge_2x = 0.42
         self.tier3_train_heads = True
@@ -361,10 +371,52 @@ class RealTimeNeuralOptimizer:
         dim = len(features)
         if self.schema_dim is None:
             self.schema_dim = dim
-            # Stable hash of length + coarse fingerprint of first build
-            payload = f"{self.schema_version}|dim={dim}"
+            # Order-sensitive deterministic schema hash covering version, dim, and named prefix contract.
+            names_sig = ",".join(self.prefix_feature_names)
+            payload = f"{self.schema_version}|dim={dim}|prefix={names_sig}|classes=ZABCDEFGHIJKLMNOP:20,50,100"
             self.schema_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
             logger.info(f"🧠 [NRO] Schema locked dim={dim} hash={self.schema_hash}")
+
+    def _quarantine(self, reason: str) -> None:
+        self.quarantined = True
+        self.quarantine_reason = str(reason)
+        self.last_output = {
+            "fresh": False,
+            "quarantined": True,
+            "reason": self.quarantine_reason,
+            "schema_hash": self.schema_hash,
+            "model_version": self.schema_version,
+        }
+        logger.error(f"🛑 [NRO QUARANTINE] reason={self.quarantine_reason} — updates & inference halted")
+
+    def _capture_last_good_checkpoint(self) -> None:
+        if self.net is None or not self.net.weights_finite():
+            return
+        if not self.feature_means or not self.feature_stds:
+            return
+        if not all(math.isfinite(m) for m in self.feature_means) or not all(math.isfinite(s) and s > 0 for s in self.feature_stds):
+            return
+        self._last_good_checkpoint = {
+            "weights": [[list(row) for row in layer] for layer in self.net.weights],
+            "biases": [list(b) for b in self.net.biases],
+            "feature_means": list(self.feature_means),
+            "feature_stds": list(self.feature_stds),
+            "n_samples_seen": int(self.n_samples_seen),
+        }
+
+    def restore_last_good_checkpoint(self) -> bool:
+        ckpt = self._last_good_checkpoint
+        if ckpt is None or self.net is None:
+            return False
+        self.net.weights = [[list(row) for row in layer] for layer in ckpt["weights"]]
+        self.net.biases = [list(b) for b in ckpt["biases"]]
+        self.feature_means = list(ckpt["feature_means"])
+        self.feature_stds = list(ckpt["feature_stds"])
+        self.n_samples_seen = int(ckpt["n_samples_seen"])
+        self.quarantined = False
+        self.quarantine_reason = ""
+        logger.info("♻️ [NRO] Restored last known-good checkpoint")
+        return True
 
     def validate_features(self, features: List[float]) -> Tuple[bool, str]:
         if features is None:
@@ -466,36 +518,67 @@ class RealTimeNeuralOptimizer:
             f"🧠 [NRO] Bounds updated T=[{self.t_min},{self.t_max}] M=[{self.m_min},{self.m_max}]"
         )
 
-    def update_moving_averages(self, player_count, total_win, crash_val):
+    def record_head_outcome(self, round_no: int, crash_val: float) -> bool:
+        """
+        Round-keyed threshold-head training (Issue #6).
+        Consumes the exact pre-outcome feature snapshot recorded for `round_no`
+        and rejects duplicate or missing-round updates.
+        """
+        if self.quarantined or not getattr(self, "tier3_train_heads", True):
+            return False
+        rno = int(round_no)
+        if rno in self.settled_head_rounds:
+            logger.debug(f"🧠 [NRO] Duplicate threshold-head outcome ignored for round={rno}")
+            return False
+        features = self.pending_head_rounds.pop(rno, None)
+        if not features:
+            logger.debug(f"🧠 [NRO] No pending threshold-head features for round={rno} — skipped")
+            return False
+        try:
+            cval = float(crash_val)
+            if not math.isfinite(cval) or cval < 1.0:
+                return False
+            self._train_threshold_heads(features, cval)
+            self.settled_head_rounds.add(rno)
+            self._settled_head_order.append(rno)
+            if len(self.settled_head_rounds) > 5000:
+                old = self._settled_head_order.popleft()
+                self.settled_head_rounds.discard(old)
+            return True
+        except Exception as e:
+            logger.debug(f"threshold heads train note: {e}")
+            return False
+
+    def update_moving_averages(self, player_count, total_win, crash_val, round_no: Optional[int] = None):
         if player_count is not None and player_count != "":
             try:
                 val = float(player_count)
-                self.player_count_history.append(val)
-                self.last_player_count = val
+                if math.isfinite(val):
+                    self.player_count_history.append(val)
+                    self.last_player_count = val
             except ValueError:
                 pass
         if total_win is not None and total_win != "":
             try:
                 val = float(total_win)
-                self.total_win_history.append(val)
-                self.last_total_win = val
+                if math.isfinite(val):
+                    self.total_win_history.append(val)
+                    self.last_total_win = val
             except ValueError:
                 pass
         if crash_val is not None:
             val = float(crash_val)
-            if len(self.crash_history) >= 1 and self.last_crash_val > 0:
-                log_ret = math.log(max(1.0, val) / max(1.0, self.last_crash_val))
-                self.garch.update(log_ret)
-            self.crash_history.append(val)
-            self.last_crash_val = val
-            for neuron in self.neurons.values():
-                neuron.record_outcome(val)
-            # Tier-3: train nested probability heads on settled crash
-            if getattr(self, "tier3_train_heads", True) and self._last_feature_for_heads:
-                try:
-                    self._train_threshold_heads(self._last_feature_for_heads, val)
-                except Exception as e:
-                    logger.debug(f"threshold heads train note: {e}")
+            if math.isfinite(val) and val >= 1.0:
+                if len(self.crash_history) >= 1 and self.last_crash_val > 0:
+                    log_ret = math.log(max(1.0, val) / max(1.0, self.last_crash_val))
+                    self.garch.update(log_ret)
+                self.crash_history.append(val)
+                self.last_crash_val = val
+                for neuron in self.neurons.values():
+                    neuron.record_outcome(val)
+                # Tier-3 (Issue #6): pair threshold heads strictly by round_no (no mutable _last_feature_for_heads!)
+                if round_no is not None:
+                    self.record_head_outcome(int(round_no), val)
 
     def get_moving_averages(self):
         pc_ma = sum(self.player_count_history) / len(self.player_count_history) if self.player_count_history else 500.0
@@ -633,28 +716,32 @@ class RealTimeNeuralOptimizer:
                 self._class_stats_prev[prev_key] = {"mean": c_mean, "freq_ratio": freq_ratio}
                 features.extend([freq_ratio, c_mean, c_std, inc, dec])
 
-        # Sanitize before lock / init
+        # Track non-finite values explicitly instead of hiding them (Issue #11)
         clean = []
+        non_finite_count = 0
         for v in features:
             try:
                 fv = float(v)
                 if not math.isfinite(fv):
-                    fv = 0.0
+                    non_finite_count += 1
+                    fv = float("nan") if self.strict_feature_validation else 0.0
             except Exception:
-                fv = 0.0
+                non_finite_count += 1
+                fv = float("nan") if self.strict_feature_validation else 0.0
             clean.append(fv)
+        self.last_non_finite_count = non_finite_count
 
         # Tier-2: neutralize calendar / wall-clock influence (vector length unchanged)
         if getattr(self, "dampen_calendar_features", True):
             for idx, neutral in CALENDAR_FEATURE_INDICES.items():
-                if idx < len(clean):
+                if idx < len(clean) and math.isfinite(clean[idx]):
                     clean[idx] = float(neutral)
 
-        self._lock_schema(clean)
-        ok_init = self._ensure_network_initialized(len(clean))
-        if not ok_init and self.net is None:
-            # First-time failure fallback
-            self._ensure_network_initialized(len(clean))
+        if non_finite_count == 0:
+            self._lock_schema(clean)
+            ok_init = self._ensure_network_initialized(len(clean))
+            if not ok_init and self.net is None:
+                self._ensure_network_initialized(len(clean))
         return clean
 
     def _update_running_stats(self, x):
@@ -687,6 +774,8 @@ class RealTimeNeuralOptimizer:
         return norm_x
 
     def record_state(self, round_no, engine):
+        if self.quarantined:
+            return
         comp = getattr(engine, "last_composite", None)
         if comp and "quadrant" in comp:
             try:
@@ -698,13 +787,24 @@ class RealTimeNeuralOptimizer:
         if not ok:
             logger.debug(f"🧠 [NRO] record_state skip train buffer: {reason}")
             return
-        self.unsettled_rounds[round_no] = features
-        self._last_feature_for_heads = list(features)
-        self._ensure_threshold_heads(len(features))
-        self._update_running_stats(features)
+        rno = int(round_no)
+        feat_copy = list(features)
+        self.unsettled_rounds[rno] = feat_copy
+        # Round-keyed threshold-head pending ledger (Issue #6)
+        if rno not in self.settled_head_rounds and rno not in self.pending_head_rounds:
+            self.pending_head_rounds[rno] = list(feat_copy)
+            if len(self.pending_head_rounds) > 512:
+                oldest = min(self.pending_head_rounds.keys())
+                self.pending_head_rounds.pop(oldest, None)
+        self._last_feature_for_heads = feat_copy
+        self._ensure_threshold_heads(len(feat_copy))
+        self._update_running_stats(feat_copy)
 
     def process_outcome(self, round_no, actual_streak, median_gap):
-        features = self.unsettled_rounds.pop(round_no, None)
+        if self.quarantined:
+            logger.debug(f"🧠 [NRO] process_outcome skipped (quarantined: {self.quarantine_reason})")
+            return
+        features = self.unsettled_rounds.pop(int(round_no), None)
         if not features:
             return
 
@@ -715,10 +815,16 @@ class RealTimeNeuralOptimizer:
         if not self._ensure_network_initialized(len(features)):
             return
 
+        # Save last known-good snapshot before mutating weights (Issue #23)
+        self._capture_last_good_checkpoint()
+
         target_disparity = actual_streak - median_gap
         target_disparity = max(-4.0, min(4.0, target_disparity))
 
         norm_features = self.normalize(features)
+        if not all(math.isfinite(v) for v in norm_features):
+            self._quarantine("non_finite_normalized_features")
+            return
         self.training_buffer.append((norm_features, target_disparity))
 
         activations, net_inputs = self.net.forward(norm_features)
@@ -764,7 +870,9 @@ class RealTimeNeuralOptimizer:
         self._train_diagnostics.append(diag)
         self._append_jsonl(getattr(self, "diagnostics_path", DIAGNOSTICS_PATH), diag)
         if not finite:
-            logger.warning("🧠 [NRO] Non-finite weights detected after update — consider warm restart")
+            self._quarantine("non_finite_weights_after_update")
+        else:
+            self._capture_last_good_checkpoint()
 
     def _zero_adjustment(self, reason: str, predicted_disparity: float = 0.0):
         snap = {
@@ -790,8 +898,10 @@ class RealTimeNeuralOptimizer:
         """
         Infer regime disparity → discrete T adjustment.
         Tier-1: m_adj always 0 (never reduce martingale depth via NRO).
-        Invalid features / schema → fail closed (0, 0, 0).
+        Invalid features / schema / quarantine → fail closed (0, 0, 0).
         """
+        if self.quarantined:
+            return self._zero_adjustment(f"quarantined:{self.quarantine_reason}")
         round_id = getattr(engine, "total_rounds", None)
         if round_id is not None:
             if not hasattr(self, "_inference_cache"):
@@ -821,12 +931,14 @@ class RealTimeNeuralOptimizer:
             return self._zero_adjustment("network_not_ready")
 
         if not self.net.weights_finite():
+            self._quarantine("non_finite_weights_at_inference")
             return self._zero_adjustment("non_finite_weights")
 
         norm_features = self.normalize(features)
         try:
             predicted_disparity = float(self.net.predict(norm_features))
             if not math.isfinite(predicted_disparity):
+                self._quarantine("non_finite_prediction")
                 return self._zero_adjustment("non_finite_prediction")
         except Exception as e:
             return self._zero_adjustment(f"predict_error:{e}")
@@ -902,6 +1014,20 @@ class RealTimeNeuralOptimizer:
             "threshold_probs": thr_audit,
         }
         self.last_decision_snapshot = snap
+        self.last_output = {
+            "round_no": round_id,
+            "fresh": True,
+            "quarantined": False,
+            "predicted_disparity": snap["predicted_disparity"],
+            "t_adj": int(t_adj),
+            "m_adj": int(m_adj),
+            "p_ge_2x": (thr_audit or {}).get("p_ge_2x") if thr_audit else None,
+            "mae": self.rolling_mae(50),
+            "schema_hash": self.schema_hash,
+            "model_version": self.schema_version,
+            "class": str(action),
+            "timestamp": snap["timestamp"],
+        }
         self.decision_log.append(snap)
         self._append_jsonl(getattr(self, "snapshot_path", SNAPSHOT_PATH), snap)
 
@@ -952,17 +1078,22 @@ class RealTimeNeuralOptimizer:
 
     def predict_threshold_probabilities(self, engine=None) -> Optional[ModelPrediction]:
         """
-        Nested P(>=2/3/5/10). Uses last features or builds from engine.
-        Does not affect T/M disparity path.
+        Nested P(>=2/3/5/10). Does not affect T/M disparity path.
+        Quarantined or unavailable features return None (never fall back to mutable hidden state).
         """
+        if self.quarantined:
+            return None
         features = None
         if engine is not None:
             try:
                 features = self.build_features(engine)
             except Exception:
-                features = self._last_feature_for_heads
+                return None
         else:
-            features = self._last_feature_for_heads
+            if not self.pending_head_rounds:
+                return None
+            latest_key = max(self.pending_head_rounds.keys())
+            features = self.pending_head_rounds.get(latest_key)
         if not features:
             return None
         ok, _ = self.validate_features(features)
@@ -1064,22 +1195,33 @@ class RealTimeNeuralOptimizer:
             "prediction": pred.to_dict(),
         }
 
+    def _atomic_write_json(self, path: str, payload: Dict[str, Any]) -> None:
+        parent = os.path.dirname(os.path.abspath(path)) or "."
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp_nro_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
     def save_threshold_heads(self, path: Optional[str] = None) -> bool:
         path = path or getattr(self, "tier4_heads_path", "logs/nro_threshold_heads.json")
         if not self.threshold_heads:
             return False
         try:
-            directory = os.path.dirname(path) or "."
-            if directory and not os.path.exists(directory):
-                os.makedirs(directory, exist_ok=True)
             payload = {
                 "schema_version": self.schema_version,
                 "schema_hash": self.schema_hash,
                 "saved_at": time.time(),
                 "heads": self.threshold_heads.to_state(),
             }
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(payload, f)
+            self._atomic_write_json(path, payload)
             return True
         except Exception as e:
             logger.debug(f"save_threshold_heads: {e}")
@@ -1092,6 +1234,20 @@ class RealTimeNeuralOptimizer:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 payload = json.load(f)
+            saved_ver = payload.get("schema_version")
+            saved_hash = payload.get("schema_hash")
+            if saved_ver and saved_ver != self.schema_version:
+                logger.warning(
+                    f"🧠 [NRO Tier-4] Refusing heads load: schema_version mismatch "
+                    f"(saved={saved_ver}, live={self.schema_version})"
+                )
+                return False
+            if self.schema_hash and saved_hash and saved_hash != self.schema_hash:
+                logger.warning(
+                    f"🧠 [NRO Tier-4] Refusing heads load: schema_hash mismatch "
+                    f"(saved={saved_hash}, live={self.schema_hash})"
+                )
+                return False
             state = payload.get("heads") or {}
             dim = int(state.get("dim") or self.schema_dim or 284)
             self._ensure_threshold_heads(dim)
@@ -1103,6 +1259,98 @@ class RealTimeNeuralOptimizer:
             return True
         except Exception as e:
             logger.debug(f"load_threshold_heads: {e}")
+            return False
+
+    def save_checkpoint(self, path: str = "logs/nro_checkpoint.json") -> bool:
+        """Atomic versioned checkpoint for restart recovery (Issue #22)."""
+        try:
+            payload = {
+                "checkpoint_version": 1,
+                "schema_version": self.schema_version,
+                "schema_hash": self.schema_hash,
+                "schema_dim": self.schema_dim,
+                "saved_at": time.time(),
+                "n_samples_seen": int(self.n_samples_seen),
+                "feature_means": list(self.feature_means or []),
+                "feature_stds": list(self.feature_stds or []),
+                "quarantined": bool(self.quarantined),
+                "quarantine_reason": str(self.quarantine_reason),
+                "net": (
+                    {
+                        "input_dim": int(self.net.input_dim),
+                        "hidden_dims": list(self.net.hidden_dims),
+                        "lr": float(self.net.lr),
+                        "weights": self.net.weights,
+                        "biases": self.net.biases,
+                    }
+                    if self.net is not None
+                    else None
+                ),
+                "threshold_heads": self.threshold_heads.to_state() if self.threshold_heads else None,
+                "pending_head_rounds": {str(k): v for k, v in self.pending_head_rounds.items()},
+                "settled_head_rounds": list(self._settled_head_order),
+                "unsettled_rounds": {str(k): v for k, v in self.unsettled_rounds.items()},
+            }
+            self._atomic_write_json(path, payload)
+            return True
+        except Exception as e:
+            logger.error(f"🧠 [NRO] save_checkpoint failed: {e}")
+            return False
+
+    def load_checkpoint(self, path: str = "logs/nro_checkpoint.json") -> bool:
+        """Validated restore from versioned checkpoint; rejects incompatible or non-finite state (Issues #22, #23)."""
+        if not path or not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+            if payload.get("checkpoint_version") != 1:
+                return False
+            if payload.get("schema_version") != self.schema_version:
+                logger.warning("🧠 [NRO] Checkpoint schema_version mismatch — refusing load")
+                return False
+            if self.schema_hash and payload.get("schema_hash") and payload["schema_hash"] != self.schema_hash:
+                logger.warning("🧠 [NRO] Checkpoint schema_hash mismatch — refusing load")
+                return False
+
+            net_data = payload.get("net")
+            if net_data is not None:
+                dim = int(net_data["input_dim"])
+                hidden = list(net_data.get("hidden_dims") or [32, 16])
+                lr = float(net_data.get("lr", self.base_lr))
+                net = MLPNetwork(input_dim=dim, hidden_dims=hidden, learning_rate=lr)
+                net.weights = net_data["weights"]
+                net.biases = net_data["biases"]
+                if not net.weights_finite():
+                    self._quarantine("checkpoint_contains_non_finite_weights")
+                    return False
+                self.net = net
+                self.schema_dim = dim
+            self.schema_hash = payload.get("schema_hash") or self.schema_hash
+            self.feature_means = list(payload.get("feature_means") or [])
+            self.feature_stds = list(payload.get("feature_stds") or [])
+            if self.feature_means and not all(math.isfinite(x) for x in self.feature_means):
+                self._quarantine("checkpoint_non_finite_means")
+                return False
+            if self.feature_stds and not all(math.isfinite(x) and x > 0 for x in self.feature_stds):
+                self._quarantine("checkpoint_invalid_stds")
+                return False
+            self.n_samples_seen = int(payload.get("n_samples_seen", 0))
+            heads_data = payload.get("threshold_heads")
+            if heads_data:
+                self._ensure_threshold_heads(int(heads_data.get("dim") or self.schema_dim or DEFAULT_EXPECTED_DIM))
+                self.threshold_heads.load_state(heads_data)
+            self.pending_head_rounds = {int(k): list(v) for k, v in (payload.get("pending_head_rounds") or {}).items()}
+            self._settled_head_order = deque(int(x) for x in (payload.get("settled_head_rounds") or []))
+            self.settled_head_rounds = set(self._settled_head_order)
+            self.unsettled_rounds = {int(k): list(v) for k, v in (payload.get("unsettled_rounds") or {}).items()}
+            self.quarantined = bool(payload.get("quarantined", False))
+            self.quarantine_reason = str(payload.get("quarantine_reason", ""))
+            if not self.quarantined:
+                self._capture_last_good_checkpoint()
+            return True
+        except Exception as e:
+            logger.error(f"🧠 [NRO] load_checkpoint failed: {e}")
             return False
 
     def get_last_snapshot(self) -> Dict[str, Any]:

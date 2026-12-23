@@ -349,8 +349,9 @@ class SimulatedBot:
         round_profit = 0.0
         base_unit = getattr(params, "base_stake", 1.0) or 1.0
 
-        # Record queue at start of round
+        # Record queue and prior streak BEFORE round_no's crash outcome is applied
         q_start = self.queue
+        prior_p1_streak = int(self.p1_streak)
 
         # ====================================================================
         # 1. PANEL 1 EXECUTION (Martingale Ladder with Queue Absorption)
@@ -447,18 +448,19 @@ class SimulatedBot:
                 p2_target = getattr(params, "sec_target_min", 1.5) or 1.5
 
         elif self.p2_mode == "compounding" and self.compounding_engine is not None:
+            # Causal decision: use prior_p1_streak only (never current round's crash/post-update streak!)
             market_state = {
                 "round_no": round_no,
-                "crash": crash,
-                "composite_action": "EXPLOIT_AGGRESSIVE" if self.p1_streak == 0 else "STANDARD",
+                "composite_action": "EXPLOIT_AGGRESSIVE" if prior_p1_streak == 0 else "STANDARD",
                 "governor_posture": "BASELINE",
                 "tail_momentum_active": (self.scheduled_tm_event is not None and self.scheduled_tm_event.execution_round == round_no),
-                "confidence_score": 0.80 if self.p1_streak == 0 else 0.55
+                "confidence_score": 0.80 if prior_p1_streak == 0 else 0.55,
+                "observed_through_round": round_no - 1,
             }
             if self.compounding_engine.state == "IDLE":
                 if self.scheduled_tm_event is not None and self.scheduled_tm_event.execution_round == round_no:
                     self.compounding_engine.register_opportunity(round_no, 1.0, f"TM_OPP_{round_no}")
-                elif self.p1_streak == 0:
+                elif prior_p1_streak == 0:
                     self.compounding_engine.register_opportunity(round_no, 1.0, f"P1_OPP_{round_no}")
 
             p2_telemetry = self.compounding_engine.handle_round_outcome(round_no, crash, market_state)

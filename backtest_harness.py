@@ -35,6 +35,17 @@ class RoundResult:
 
 
 @dataclass
+class SettlementEntry:
+    round_no: int
+    crash: float
+    bankroll_before: float
+    delta: float
+    bankroll_after: float
+    discrepancy: float
+    bet_placed: bool
+
+
+@dataclass
 class BacktestReport:
     strategy_name: str
     n_rounds: int
@@ -56,6 +67,11 @@ class BacktestReport:
     longest_losing_streak: int
     equity_curve: List[float]
     round_results: List[RoundResult]
+    ledger_sum_deltas: float = 0.0
+    ledger_max_discrepancy: float = 0.0
+    ledger_reconciled: bool = True
+    settlement_ledger: List[SettlementEntry] = field(default_factory=list)
+    data_provenance: str = "caller_supplied"
 
     def summary(self) -> str:
         return (
@@ -94,10 +110,12 @@ class BacktestHarness:
         crashes: List[float],
         starting_bankroll: float = 5000.0,
         stop_on_bust: bool = True,
+        data_provenance: str = "unspecified",
     ):
         self.crashes = crashes
         self.starting_bankroll = starting_bankroll
         self.stop_on_bust = stop_on_bust
+        self.data_provenance = str(data_provenance)
 
     def run(self, strategy: Strategy) -> BacktestReport:
         strategy.reset(self.starting_bankroll)
@@ -106,33 +124,56 @@ class BacktestHarness:
 
         n_bets = 0
         n_wins = 0
+        n_losses = 0
         wins_sum = 0.0
         losses_sum = 0.0
         pnl_series: List[float] = []
         longest_losing = 0
         current_losing = 0
+        settlement_ledger: List[SettlementEntry] = []
+        max_discrepancy = 0.0
+        prev_bankroll = float(strategy.bankroll())
 
         for i, crash in enumerate(self.crashes):
             round_no = i + 1
             history = self.crashes[:i]
 
+            # Causal separation: decide strictly from prior history self.crashes[:i]
             decisions = strategy.decide(round_no, history) or []
-            round_pnl = strategy.settle(crash, round_no)
+            bet_placed = any(d.action == "BET" and d.stake > 0 for d in decisions)
+
+            # Settle outcome and record authoritative ledger entry
+            round_pnl = float(strategy.settle(crash, round_no))
+            bal = float(strategy.bankroll())
+            discrepancy = abs((prev_bankroll + round_pnl) - bal)
+            max_discrepancy = max(max_discrepancy, discrepancy)
+            settlement_ledger.append(
+                SettlementEntry(
+                    round_no=round_no,
+                    crash=float(crash),
+                    bankroll_before=prev_bankroll,
+                    delta=round_pnl,
+                    bankroll_after=bal,
+                    discrepancy=discrepancy,
+                    bet_placed=bet_placed,
+                )
+            )
+            prev_bankroll = bal
             pnl_series.append(round_pnl)
 
-            for d in decisions:
-                if d.action == "BET" and d.stake > 0:
-                    n_bets += 1
-                    if crash >= d.target:
-                        n_wins += 1
-                        wins_sum += d.stake * (d.target - 1.0)
-                        current_losing = 0
-                    else:
-                        losses_sum += d.stake
-                        current_losing += 1
-                        longest_losing = max(longest_losing, current_losing)
+            # Derive win/loss metrics from authoritative settled delta (NOT reconstructed payout!)
+            if bet_placed:
+                n_bets += 1
+                if round_pnl > 1e-12:
+                    n_wins += 1
+                    wins_sum += round_pnl
+                    current_losing = 0
+                elif round_pnl < -1e-12:
+                    n_losses += 1
+                    losses_sum += abs(round_pnl)
+                    current_losing += 1
+                    longest_losing = max(longest_losing, current_losing)
 
-            bal = strategy.bankroll()
             equity.append(bal)
             results.append(RoundResult(round_no, crash, decisions, round_pnl, bal))
 
@@ -140,17 +181,21 @@ class BacktestHarness:
                 logger.warning(f"Strategy {strategy.name} busted at round {round_no}")
                 break
 
+        ledger_sum_deltas = sum(e.delta for e in settlement_ledger)
         ending = equity[-1] if equity else self.starting_bankroll
         total_pnl = ending - self.starting_bankroll
-        total_pnl_pct = (total_pnl / self.starting_bankroll) * 100.0
+        end_discrepancy = abs((self.starting_bankroll + ledger_sum_deltas) - ending)
+        max_discrepancy = max(max_discrepancy, end_discrepancy)
+        ledger_reconciled = max_discrepancy <= 0.02
+        total_pnl_pct = (total_pnl / self.starting_bankroll) * 100.0 if self.starting_bankroll > 0 else 0.0
 
         win_rate = n_wins / n_bets if n_bets else 0.0
         avg_win = wins_sum / n_wins if n_wins else 0.0
-        avg_loss = losses_sum / (n_bets - n_wins) if n_bets > n_wins else 0.0
-        profit_factor = wins_sum / losses_sum if losses_sum > 0 else float("inf")
+        avg_loss = losses_sum / n_losses if n_losses else 0.0
+        profit_factor = wins_sum / losses_sum if losses_sum > 0 else (float("inf") if wins_sum > 0 else 0.0)
 
         # Max drawdown
-        peak = -float("inf")
+        peak = self.starting_bankroll
         max_dd = 0.0
         for v in equity:
             peak = max(peak, v)
@@ -172,7 +217,7 @@ class BacktestHarness:
         else:
             sharpe = sortino = 0.0
 
-        calmar = (total_pnl / max_dd) if max_dd > 0 else float("inf")
+        calmar = (total_pnl / max_dd) if max_dd > 0 else (float("inf") if total_pnl > 0 else 0.0)
 
         return BacktestReport(
             strategy_name=strategy.name,
@@ -195,4 +240,9 @@ class BacktestHarness:
             longest_losing_streak=longest_losing,
             equity_curve=equity,
             round_results=results,
+            ledger_sum_deltas=round(ledger_sum_deltas, 6),
+            ledger_max_discrepancy=round(max_discrepancy, 6),
+            ledger_reconciled=ledger_reconciled,
+            settlement_ledger=settlement_ledger,
+            data_provenance=self.data_provenance,
         )

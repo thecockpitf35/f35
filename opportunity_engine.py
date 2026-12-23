@@ -437,8 +437,25 @@ class OpportunityEngine:
             self.persistence_rounds = 0
             fire = False
 
-        reason = (f"Qualified opportunity at target {best_target:.2f}x (EV={best_fc.expected_value:+.4f}, Score={best_score:+.4f}, Status={self.opportunity_status.value})"
-                  if fire else f"Score {best_score:+.4f} sub-threshold or posture defensive (Status={self.opportunity_status.value})")
+        # Explicit EV provenance & authorizing-rule classification (Issue #15):
+        # Never present a negative-EV policy exception as a proven positive edge.
+        ev_val = float(best_fc.expected_value)
+        if not fire:
+            ev_auth_rule = "hold"
+        elif ev_val > 0.0:
+            ev_auth_rule = "positive_ev"
+        elif ev_val > -0.06:
+            ev_auth_rule = "negative_ev_policy_exception_gt_-0.06"
+        else:
+            ev_auth_rule = "negative_ev_score_offset_override"
+
+        reason = (
+            f"Qualified opportunity at target {best_target:.2f}x "
+            f"(EV={best_fc.expected_value:+.4f}, Score={best_score:+.4f}, "
+            f"Rule={ev_auth_rule}, Status={self.opportunity_status.value})"
+            if fire
+            else f"Score {best_score:+.4f} sub-threshold or posture defensive (Status={self.opportunity_status.value})"
+        )
 
         # Construct FSSV for transparency
         fssv = self.build_fssv(state, metrics, best_target)
@@ -471,7 +488,14 @@ class OpportunityEngine:
                 "fssv_delta": fssv.rate_deviation_delta,
                 "fssv_rate_pressure_z": fssv.rate_pressure_z,
                 "post_hit_cond_rate": fssv.post_hit_conditional_rate,
-                "post_hit_p_val": fssv.post_hit_p_val
+                "post_hit_p_val": fssv.post_hit_p_val,
+                "ev_authorizing_rule": ev_auth_rule,
+                "ev_payout_basis": "win=T-1, loss=-1 (excludes fees/slippage)",
+                "ev_estimate": round(ev_val, 5),
+                "ev_prob_estimate": round(float(best_fc.conditional_prob), 4),
+                "ev_uncertainty": round(float(best_fc.uncertainty), 3),
+                "ev_calibrated": False,
+                "score_offset_applied": 0.15,
             },
             decision_reason=reason,
             opportunity_status=self.opportunity_status,
