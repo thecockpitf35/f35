@@ -34,6 +34,9 @@ class RoundRecord:
     hour_utc: Optional[int]
     weekday_utc: Optional[int]
     month_utc: Optional[str]
+    source: str = "UNKNOWN"
+    integrity_status: str = "UNSPECIFIED"
+    is_non_live: bool = False
 
 
 def parse_timestamp(raw: Any) -> Optional[float]:
@@ -123,6 +126,7 @@ def _iter_sqlite_rows(path: Path) -> Tuple[List[Dict[str, Any]], int, Dict[str, 
             "round_number", "timestamp", "crash_multiplier", "round_end_time",
             "total_bets_placed", "player_count_final", "player_count_peak",
             "round_event_id", "server_round_id", "source", "integrity_status",
+            "crash_detected_source", "reconciled_gap",
         ]
         present = [c for c in want if c in cols]
         sql = f"SELECT {', '.join(present)} FROM rounds ORDER BY rowid ASC"
@@ -183,12 +187,87 @@ def compare_available_sources(repo_root: Path) -> Dict[str, Any]:
 
     sq_n = (out["sqlite"] or {}).get("row_count", -1)
     jl_n = (out["jsonl"] or {}).get("line_count", -1)
+    out["counts_differ"] = bool(sq_n >= 0 and jl_n >= 0 and sq_n != jl_n)
     if sq_n >= 0 and jl_n >= 0:
         out["recommended_primary"] = "sqlite" if sq_n >= jl_n else "jsonl"
     elif sq_n >= 0:
         out["recommended_primary"] = "sqlite"
     elif jl_n >= 0:
         out["recommended_primary"] = "jsonl"
+    return out
+
+
+def filter_rounds_live_only(
+    rounds: List[RoundRecord],
+    gap_censor_sec: float = GAP_CENSOR_SEC,
+) -> List[RoundRecord]:
+    """
+    Return a copy containing only LIVE or UNSPECIFIED rounds (excluding explicitly tagged
+    non-LIVE rows such as RECONCILED / recovery_salvage), recomputing gap_sec, is_gap_break,
+    break_reason, seq_idx, and segment_id cleanly so causal engines never bridge across removed rows.
+    """
+    out: List[RoundRecord] = []
+    seg_id = -1
+    prev_ts: Optional[float] = None
+    prev_rnum: Optional[int] = None
+    for r in rounds:
+        if r.is_non_live:
+            continue
+        gap_sec = 0.0
+        is_break = False
+        reason = ""
+        if not out:
+            is_break = True
+            reason = "START"
+            seg_id = 0
+        else:
+            if r.ts_epoch is not None and prev_ts is not None:
+                gap_sec = r.ts_epoch - prev_ts
+                if gap_sec < 0.0:
+                    is_break = True
+                    reason = "TS_REWIND"
+                    gap_sec = 0.0
+                elif gap_sec > gap_censor_sec:
+                    is_break = True
+                    reason = "GAP_GT_180S"
+            if prev_rnum is not None and r.raw_round_number > 0:
+                if r.raw_round_number <= prev_rnum:
+                    if not is_break:
+                        is_break = True
+                        reason = "ROUND_RESET"
+                elif r.raw_round_number - prev_rnum > 1:
+                    if not is_break:
+                        is_break = True
+                        reason = "ROUND_JUMP"
+            if is_break:
+                seg_id += 1
+        out.append(
+            RoundRecord(
+                seq_idx=len(out),
+                raw_round_number=r.raw_round_number,
+                ts_epoch=r.ts_epoch,
+                ts_str=r.ts_str,
+                crash=r.crash,
+                total_bets=r.total_bets,
+                player_count=r.player_count,
+                vol_valid=r.vol_valid,
+                player_valid=r.player_valid,
+                gap_sec=round(gap_sec, 3),
+                is_gap_break=is_break,
+                break_reason=reason,
+                segment_id=seg_id,
+                hour_utc=r.hour_utc,
+                weekday_utc=r.weekday_utc,
+                month_utc=r.month_utc,
+                source=r.source,
+                integrity_status=r.integrity_status,
+                is_non_live=False,
+            )
+        )
+        if r.ts_epoch is not None:
+            prev_ts = r.ts_epoch
+        if r.raw_round_number > 0:
+            prev_rnum = r.raw_round_number
     return out
 
 
@@ -401,7 +480,8 @@ def audit_raw_rows(
 
         source_counts_retained[src] = source_counts_retained.get(src, 0) + 1
         integrity_counts_retained[integ] = integrity_counts_retained.get(integ, 0) + 1
-        if integ.upper() not in ("LIVE", "UNSPECIFIED"):
+        non_live_flag = integ.upper() not in ("LIVE", "UNSPECIFIED")
+        if non_live_flag:
             flagged_non_live_retained += 1
 
         hour_utc: Optional[int] = None
@@ -435,6 +515,9 @@ def audit_raw_rows(
                 hour_utc=hour_utc,
                 weekday_utc=weekday_utc,
                 month_utc=month_utc,
+                source=src,
+                integrity_status=integ,
+                is_non_live=non_live_flag,
             )
         )
         if ts_ep is not None:

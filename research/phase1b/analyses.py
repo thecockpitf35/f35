@@ -17,7 +17,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 # Real production imports (verified zero write/network/DB side effects)
 from backbone_guardian import TriangleShadowScorer
-from cockpit_config import LiveDynamicConfig, compute_loss_free_step_stake
+from cockpit_config import LiveDynamicConfig, compute_loss_free_step_stake, get_config_manager
 from triangle_acd import (
     DeepColdRadar,
     STATE_X1_X2,
@@ -72,13 +72,46 @@ UNLISTED_UNTESTABLE: List[str] = [
 MIN_ROUNDS_FOR_SECTION_A_CONFIRMED = 200_000
 
 
+REQUIRED_ACD_STATE_KEYS: Tuple[str, ...] = (
+    "continuity_guard_active",
+    "ema_slope_prev",
+    "hit_w24",
+    "ma20_sieve_active",
+    "cur_cold_prev",
+    "square_state",
+    "regime_state",
+)
+
+
+def _load_production_config() -> Tuple[LiveDynamicConfig, str]:
+    """
+    Load live config matching chartpro995.py:57 (`get_config_manager()` -> `config_enhanced.yaml`),
+    falling back to LiveDynamicConfig() defaults only if config manager cannot load a file.
+    """
+    try:
+        cm = get_config_manager()
+        loaded = str(getattr(cm, "_loaded_path", "") or "")
+        if loaded:
+            return cm.live, loaded
+        return cm.live, "LiveDynamicConfig_default"
+    except Exception:
+        return LiveDynamicConfig(), "LiveDynamicConfig_default"
+
+
 def _live_acd_kwargs() -> Dict[str, Any]:
-    """Read authoritative defaults directly from cockpit_config.LiveDynamicConfig."""
-    cfg = LiveDynamicConfig()
+    """
+    Read authoritative parameters matching production `chartpro995.py:1206, 1264-1267, 4624-4632`:
+      - `_base = float(_CONFIG_MGR.live.start_bet_amount)` (config_enhanced.yaml:46 -> 11.0)
+      - `_acd_u = float(kwargs["acd_base_u"]) if ... else max(1.0, float(base_unit))` (chartpro995.py:1206)
+      - `TriangleACDController(base_T=int(base_T), base_M=int(base_M), base_u=_acd_u, ...)`
+    `base_u` is the KES unit stake scaling ladder caps & recommended target stakes (triangle_acd.py:290,666-776).
+    """
+    cfg, _ = _load_production_config()
+    acd_base_u = max(1.0, float(cfg.start_bet_amount))
     return {
         "base_T": int(cfg.base_T),
         "base_M": int(cfg.base_M),
-        "base_u": 1.0,  # config_enhanced.yaml strategy.base_unit: 1.0
+        "base_u": acd_base_u,
         "x12_eff_t": int(cfg.x12_eff_t),
         "x12_m": int(cfg.x12_m),
         "x12_scale_mode": str(cfg.x12_scale_mode),
@@ -196,15 +229,23 @@ def _classify_with_slope_thr(ctrl: TriangleACDController, slope_thr: float) -> T
 
 
 def run_parity_checks(rounds: Sequence[RoundRecord]) -> Dict[str, Any]:
-    """Verify exact parity with LiveDynamicConfig, TriangleACDController._classify_with_square, and compute_loss_free_step_stake."""
-    cfg = LiveDynamicConfig()
-    kw = _live_acd_controller_check = _live_acd_kwargs()
+    """
+    Verify exact parity with production configuration (`config_enhanced.yaml` via
+    `get_config_manager()`), `chartpro995.py:1206,1264-1267,4624-4632`, 100% of replayed rounds
+    against `TriangleACDController._classify_with_square()`, required `get_state()` keys, and
+    the full production `compute_loss_free_step_stake` call ladder (`chartpro995.py:3010-3018`).
+    """
+    cfg, cfg_source = _load_production_config()
+    kw = _live_acd_kwargs()
+    expected_base_u = max(1.0, float(cfg.start_bet_amount))
     acd = TriangleACDController(**kw)
     radar = DeepColdRadar(gap_censor_sec=180.0)
 
+    missing_keys = sorted(set(REQUIRED_ACD_STATE_KEYS) - set(acd.get_state().keys()))
     kw_matches = (
         acd.base_T == int(cfg.base_T)
         and acd.base_M == int(cfg.base_M)
+        and abs(acd.base_u - expected_base_u) < 1e-12
         and acd.x12_eff_t == int(cfg.x12_eff_t)
         and acd.x12_m == int(cfg.x12_m)
         and acd.x12_scale_mode == str(cfg.x12_scale_mode)
@@ -218,11 +259,13 @@ def run_parity_checks(rounds: Sequence[RoundRecord]) -> Dict[str, Any]:
         and abs(acd.cube_distortion_max - float(cfg.cube_distortion_max)) < 1e-12
         and acd.dynamic_m_enabled == bool(cfg.dynamic_m_enabled)
         and acd.require_fdr_edge_gate == bool(cfg.require_fdr_edge_gate)
+        and not missing_keys
     )
 
+    # Check 100% of rounds (NO 5,000-round cap!)
     mismatches = 0
     checked = 0
-    for i, r in enumerate(rounds[: min(len(rounds), 5000)]):
+    for i, r in enumerate(rounds):
         real_pair = acd._classify_with_square()
         mir_pair = _classify_with_slope_thr(acd, -0.05)
         checked += 1
@@ -231,25 +274,71 @@ def run_parity_checks(rounds: Sequence[RoundRecord]) -> Dict[str, Any]:
         dc = radar.observe(r.crash, i + 1, ts_epoch=r.ts_epoch, gap_sec=r.gap_sec)
         acd.observe(r.crash, i + 1, ts_epoch=r.ts_epoch, gap_sec=r.gap_sec, deep_cold_status=dc)
 
-    # Verify compute_loss_free_step_stake args match chartpro995.py:3010-3018 defaults
-    lf_sample = compute_loss_free_step_stake(
-        cum_seq_spent=3100.0,
-        nominal_stake=3200.0,
-        target_mult=1.95,
-        min_target_profit=100.0,
-        min_stake=100.0,
-        integer_stakes_only=bool(cfg.integer_stakes_only),
-        require_net_positive=bool(cfg.require_net_positive_step_recovery),
-    )
-    lf_ok = (lf_sample * 1.95 - (3100.0 + lf_sample)) >= 100.0
+    # Full production-call ladder check mirroring chartpro995.py:3000-3018
+    lf_checks_run = 0
+    lf_failures: List[str] = []
+    min_st = max(1.0, float(cfg.min_stake))
+    target_p = max(min_st, float(cfg.start_bet_amount))
+    int_only = bool(cfg.integer_stakes_only)
+    req_net_pos = bool(cfg.require_net_positive_step_recovery)
+    for t_mult in (1.95, 2.0):
+        cum_spent = 0.0
+        for step in range(6):
+            nominal = round(target_p * (2 ** step), 2)
+            st_val = compute_loss_free_step_stake(
+                cum_seq_spent=cum_spent,
+                nominal_stake=nominal,
+                target_mult=t_mult,
+                min_target_profit=max(min_st, target_p),
+                min_stake=min_st,
+                integer_stakes_only=int_only,
+                require_net_positive=req_net_pos,
+            )
+            lf_checks_run += 1
+            if step == 0:
+                if st_val < max(min_st, nominal) - 1e-9:
+                    lf_failures.append(f"T={t_mult},step=0:st={st_val}<nom={nominal}")
+            else:
+                win_net = st_val * t_mult - (cum_spent + st_val)
+                if req_net_pos and win_net + 1e-6 < max(min_st, target_p):
+                    lf_failures.append(f"T={t_mult},step={step}:net={win_net:.2f}<target={max(min_st, target_p):.2f}")
+            if int_only and abs(st_val - round(st_val)) > 1e-9:
+                lf_failures.append(f"T={t_mult},step={step}:non_integer={st_val}")
+            cum_spent += st_val
+        # Also verify require_net_positive=False bypass preserves nominal rounding
+        bypass = compute_loss_free_step_stake(
+            cum_seq_spent=3100.0,
+            nominal_stake=3200.0,
+            target_mult=t_mult,
+            min_target_profit=max(min_st, target_p),
+            min_stake=min_st,
+            integer_stakes_only=int_only,
+            require_net_positive=False,
+        )
+        lf_checks_run += 1
+        if abs(bypass - 3200.0) > 1e-9:
+            lf_failures.append(f"T={t_mult}:bypass={bypass}!=3200")
+
+    lf_ok = (len(lf_failures) == 0)
+    coverage_ok = (checked == len(rounds))
     return {
+        "config_source": cfg_source,
+        "production_base_u_cite": "chartpro995.py:4626,1206,1264-1267 -> triangle_acd.py:262,290",
+        "production_loss_free_cite": "chartpro995.py:3000-3018 -> cockpit_config.py:1524-1552",
         "live_config_kwargs_match": bool(kw_matches),
+        "missing_acd_state_keys": missing_keys,
+        "acd_base_T": acd.base_T,
         "acd_base_M": acd.base_M,
         "acd_base_u": acd.base_u,
+        "expected_base_u": expected_base_u,
+        "mirror_classifier_total_rounds": len(rounds),
         "mirror_classifier_checked_rounds": checked,
+        "mirror_classifier_100pct_covered": bool(coverage_ok),
         "mirror_classifier_mismatches": mismatches,
+        "loss_free_checks_run": lf_checks_run,
+        "loss_free_failures": lf_failures,
         "loss_free_stake_parity_ok": bool(lf_ok),
-        "all_ok": bool(kw_matches and mismatches == 0 and lf_ok),
+        "all_ok": bool(kw_matches and coverage_ok and mismatches == 0 and lf_ok),
     }
 
 
@@ -690,7 +779,15 @@ def _eval_split_section_e(
 
             if ser_name == "cumulative_winloss_walk":
                 for k in PIVOT_KS:
-                    tp = evaluate_swing_high_take_profit(ser_vals, breaks, k=k, horizon=20)
+                    tp = evaluate_swing_high_take_profit(
+                        ser_vals,
+                        breaks,
+                        k=k,
+                        horizon=20,
+                        unit_stake=100.0,
+                        random_seed=20261222,
+                        alpha_corr=0.05 / float(len(PIVOT_KS)),
+                    )
                     dec = tp["decided"]
                     p_tp, lo_tp, hi_tp = wilson_ci(tp["hit_swing_high_tp"], dec)
                     swing_high_tp[f"{ser_name}|k={k}"] = {
@@ -763,10 +860,14 @@ def _eval_split_section_e(
                         _add("macd_hist_bear_cross", i)
 
             # Combined Method: Environment + Discount Location (0.705/0.788/0.886) + Confirmation
+            # Assert required real TriangleACDController.get_state() keys exist — NO silent defaults!
+            missing = set(REQUIRED_ACD_STATE_KEYS) - set(st.keys())
+            if missing:
+                raise KeyError(f"TriangleACDController.get_state() missing required keys: {sorted(missing)}")
             env_bull = (
-                (not bool(st.get("continuity_guard_active")))
-                and float(st.get("ema_slope_prev", 0.0) or 0.0) > 0.0
-                and float(st.get("hit_w24", 0.0) or 0.0) >= 0.50
+                (not bool(st["continuity_guard_active"]))
+                and float(st["ema_slope_prev"]) > 0.0
+                and float(st["hit_w24"]) >= 0.50
                 and cd < 6
             )
             fz = fib_zones_k3[p_idx] if fib_zones_k3 is not None else None
@@ -861,6 +962,72 @@ def _eval_split_section_e(
     }
 
 
+def apply_global_multiplicity(
+    sec_c: Dict[str, Any],
+    sec_e: Dict[str, Any],
+    alpha: float = 0.05,
+) -> Dict[str, Any]:
+    """
+    ONE primary pass rule across ALL 6 targets and ALL signal-testing sections (C + E).
+    Pools every holdout signal record from Section C (acd_square, acd_regime, scorer_conf,
+    scorer_t2) and Section E into a single family of size `M_global`, runs BH-FDR +
+    Bonferroni-corrected Wilson CI globally, and updates every record in-place.
+    """
+    pooled: List[Dict[str, Any]] = []
+    breakdown: Dict[str, int] = {}
+
+    for key in ("acd_square_states", "acd_regime_states", "scorer_confidence_bands", "scorer_target2_bands"):
+        cnt = 0
+        for tk in sec_c[key]["holdout"]:
+            for r in sec_c[key]["holdout"][tk]:
+                r["section"] = f"C:{key}"
+                pooled.append(r)
+                cnt += 1
+        breakdown[f"C:{key}"] = cnt
+
+    e_cnt = 0
+    for tk in sec_e["holdout"]:
+        for r in sec_e["holdout"][tk]:
+            r["section"] = "E:signals"
+            pooled.append(r)
+            e_cnt += 1
+    breakdown["E:signals"] = e_cnt
+
+    if pooled:
+        apply_pass_rule(pooled, alpha=alpha)
+
+    # Recompute Section E holdout summary strictly from GLOBAL primary pass rule
+    e_recs = [r for r in pooled if r.get("section") == "E:signals"]
+    e_passed = [r for r in e_recs if r["passed"]]
+    e_abstain = [r for r in e_recs if r.get("abstain_candidate")]
+    c_recs = [r for r in pooled if str(r.get("section", "")).startswith("C:")]
+    c_passed = [r for r in c_recs if r["passed"]]
+    c_abstain = [r for r in c_recs if r.get("abstain_candidate")]
+
+    status_counts = {"PASS": 0, "rejected": 0, "inconclusive": 0}
+    for r in e_recs:
+        status_counts[r["status"]] = status_counts.get(r["status"], 0) + 1
+
+    sec_e["global_family_size"] = len(pooled)
+    sec_e["holdout_status_counts"] = status_counts
+    sec_e["n_passed_holdout"] = len(e_passed)
+    sec_e["passed_holdout_signals"] = e_passed
+    sec_e["abstain_candidates_holdout"] = e_abstain
+
+    global_summary = {
+        "primary_rule": "full_family_global_all_targets_C_and_E",
+        "sensitivity_only_rule": "discovery_shortlist_per_target",
+        "alpha": alpha,
+        "m_global": len(pooled),
+        "breakdown": breakdown,
+        "total_passed": len(e_passed) + len(c_passed),
+        "total_abstain": len(e_abstain) + len(c_abstain),
+        "passed_signals": c_passed + e_passed,
+        "abstain_signals": c_abstain + e_abstain,
+    }
+    return global_summary
+
+
 def run_section_e(
     rounds: Sequence[RoundRecord],
     split_idx: int,
@@ -871,7 +1038,7 @@ def run_section_e(
     disc_res, disc_meta = _eval_split_section_e(rounds[:split_idx], baseline_by_target, include_patterns=include_patterns, targets=targets)
     hold_res, hold_meta = _eval_split_section_e(rounds[split_idx:], baseline_by_target, include_patterns=include_patterns, targets=targets)
 
-    # Explicit Discovery -> Holdout shortlist (n>=30 and raw p<0.05 on discovery!)
+    # Discovery shortlist — STRICTLY SENSITIVITY ONLY (NOT primary pass rule!)
     shortlist_names: Dict[str, List[str]] = {}
     shortlist_holdout: Dict[str, List[Dict[str, Any]]] = {}
     for T in targets:
@@ -882,6 +1049,8 @@ def run_section_e(
         sub = [dict(r) for r in hold_res[T] if r["name"] in chosen_set]
         if sub:
             apply_pass_rule(sub)
+            for srec in sub:
+                srec["sensitivity_only"] = True
         shortlist_holdout[tk] = sub
 
     passed_holdout = [r for T in targets for r in hold_res[T] if r["passed"]]
@@ -899,10 +1068,12 @@ def run_section_e(
         "pivot_ks": list(PIVOT_KS),
         "targets_tested": [float(T) for T in targets],
         "n_tests_holdout_per_target": {str(T): len(hold_res[T]) for T in targets},
+        "global_family_size": sum(len(hold_res[T]) for T in targets),
         "holdout_status_counts": status_counts,
         "n_passed_holdout": len(passed_holdout),
         "passed_holdout_signals": passed_holdout,
         "abstain_candidates_holdout": abstain_holdout,
+        "shortlist_role": "sensitivity_only",
         "discovery_shortlist_names": shortlist_names,
         "shortlist_holdout": shortlist_holdout,
         "discovery": {str(T): disc_res[T] for T in targets},
@@ -986,49 +1157,69 @@ def run_section_f(
     sim_e = run_section_e(sim, int(0.70 * len(sim)), {2.0: sum(1 for r in sim if r.crash >= 2.0) / len(sim)}, include_patterns=include_patterns, targets=ctrl_targets)
     sim_h2 = sim_e["holdout"]["2.0"]
 
-    # 3. Positive controls: small (+4 pp), medium (+7 pp), large (+13.5 pp) cold-depth planted edges over n_seeds
+    # 3. Positive controls: small (+4 pp), medium (+7 pp), large (+13.5 pp) cold-depth planted edges
+    # Run through the FULL Section E path (including patterns when include_patterns=True) & real 70/30 holdout split!
     pos_cold_summary: Dict[str, Any] = {}
     pos_n = max(12000, min(20000, max(n, 12000)))
     for label, p_boost in (("small_0.525", 0.525), ("medium_0.555", 0.555), ("large_0.620", 0.620)):
         detected = 0
         seed_rates: List[float] = []
+        fam_sizes: List[int] = []
         for si in range(n_seeds):
             pos = generate_planted_signal_rounds(pos_n, seed=seed + 200 + si, base_p_ge_2=0.485, cold_trigger=3, boosted_p_ge_2=p_boost)
             pb = {2.0: sum(1 for r in pos if r.crash >= 2.0) / len(pos)}
-            pe = run_section_e(pos, int(0.70 * len(pos)), pb, include_patterns=False, targets=ctrl_targets)
-            matches = [r for r in pe["holdout"]["2.0"] if r["name"] in ("cold_depth_3", "cold_depth_4", "cold_depth_5")]
+            pe = run_section_e(pos, int(0.70 * len(pos)), pb, include_patterns=include_patterns, targets=ctrl_targets)
+            h_list = pe["holdout"]["2.0"]
+            fam_sizes.append(len(h_list))
+            matches = [r for r in h_list if r["name"] in ("cold_depth_3", "cold_depth_4", "cold_depth_5")]
             if matches:
                 seed_rates.append(matches[0]["hit_rate"])
             if any(r["passed"] for r in matches):
                 detected += 1
         pos_cold_summary[label] = {
             "n_rounds": pos_n,
+            "holdout_n": pos_n - int(0.70 * pos_n),
             "boosted_p": p_boost,
+            "include_patterns": bool(include_patterns),
+            "mean_family_size": round(statistics.mean(fam_sizes), 1) if fam_sizes else 0.0,
             "seeds_run": n_seeds,
             "detected_pass_count": detected,
             "detection_rate": round(detected / float(n_seeds), 3),
             "mean_cold3_holdout_rate": round(statistics.mean(seed_rates), 4) if seed_rates else 0.0,
         }
 
-    # 4. Planted chart-pattern breakout positive control (bullish_double_bottom)
-    pat_detected = 0
-    pat_rates: List[float] = []
-    pat_ns: List[int] = []
-    for si in range(n_seeds):
-        pd_rounds = _generate_planted_double_bottom_rounds(8000, seed=seed + 400 + si, boosted_p=0.65, base_p=0.485)
-        cs = [r.crash for r in pd_rounds]
-        br = [r.is_gap_break for r in pd_rounds]
-        ser = build_three_series(cs, br, target_mult=2.0)["cumulative_winloss_walk"]
-        hits_arr = [1 if c >= 2.0 else 0 for c in cs]
-        st_pat, _ = scan_causal_patterns_for_series(ser, br, k=2, hits_by_target={2.0: hits_arr})
-        h_db, n_db = st_pat[2.0]["bullish_double_bottom"]
-        pat_ns.append(n_db)
-        if n_db > 0:
-            pat_rates.append(h_db / float(n_db))
-            rec = evaluate_signal_stats("bullish_double_bottom", h_db, n_db, 0.485, 2.0)
-            apply_pass_rule([rec])
-            if rec["passed"]:
-                pat_detected += 1
+    # 4. Planted chart-pattern breakout positive controls (bullish_double_bottom)
+    # Run through the FULL Section E path (70/30 holdout split + full signal family, NO family-of-1 shortcut!)
+    pos_pat_summary: Dict[str, Any] = {}
+    pat_n = max(12000, min(20000, max(n, 12000)))
+    for label, p_boost in (("medium_0.560", 0.560), ("large_0.650", 0.650)):
+        pat_detected = 0
+        pat_rates: List[float] = []
+        pat_ns: List[int] = []
+        pat_fams: List[int] = []
+        for si in range(n_seeds):
+            pd_rounds = _generate_planted_double_bottom_rounds(pat_n, seed=seed + 400 + si, boosted_p=p_boost, base_p=0.485)
+            pb = {2.0: sum(1 for r in pd_rounds if r.crash >= 2.0) / len(pd_rounds)}
+            pe = run_section_e(pd_rounds, int(0.70 * len(pd_rounds)), pb, include_patterns=True, targets=ctrl_targets)
+            h_list = pe["holdout"]["2.0"]
+            pat_fams.append(len(h_list))
+            matches = [r for r in h_list if r["name"] == "pat|cumulative_winloss_walk|k=2|bullish_double_bottom"]
+            if matches:
+                pat_ns.append(matches[0]["n"])
+                pat_rates.append(matches[0]["hit_rate"])
+                if matches[0]["passed"]:
+                    pat_detected += 1
+        pos_pat_summary[label] = {
+            "n_rounds": pat_n,
+            "holdout_n": pat_n - int(0.70 * pat_n),
+            "boosted_p": p_boost,
+            "mean_family_size": round(statistics.mean(pat_fams), 1) if pat_fams else 0.0,
+            "seeds_run": n_seeds,
+            "detected_pass_count": pat_detected,
+            "detection_rate": round(pat_detected / float(n_seeds), 3),
+            "mean_breakout_count": round(statistics.mean(pat_ns), 1) if pat_ns else 0.0,
+            "mean_hit_rate": round(statistics.mean(pat_rates), 4) if pat_rates else 0.0,
+        }
 
     # MDE table across sample sizes for T=2.0 and T=1.95
     m_fam = max(1, shuf_runs[0]["n_signals"] if shuf_runs else 1)
@@ -1059,13 +1250,8 @@ def run_section_f(
             "passed_breakeven_gate": sum(1 for r in sim_h2 if r["passed"]),
         },
         "positive_control_cold_depth_multiseed": pos_cold_summary,
-        "positive_control_planted_double_bottom": {
-            "seeds_run": n_seeds,
-            "detected_pass_count": pat_detected,
-            "detection_rate": round(pat_detected / float(n_seeds), 3),
-            "mean_breakout_count": round(statistics.mean(pat_ns), 1) if pat_ns else 0.0,
-            "mean_hit_rate": round(statistics.mean(pat_rates), 4) if pat_rates else 0.0,
-        },
+        "positive_control_planted_double_bottom_multiseed": pos_pat_summary,
+        "positive_control_planted_double_bottom": pos_pat_summary["large_0.650"],
         "family_size_for_mde": m_fam,
         "mde_table_80pct_power": mde_table,
     }
@@ -1102,14 +1288,18 @@ def build_turbo_ladder(s: float, m: int, target_mult: float, sizing: str) -> Lis
 def exact_window_depth_loss_prob(p: float, t: int, m: int, r: int, w: int) -> float:
     """
     Exact DP probability of suffering a depth-`m` loss for an `r`-round Turbo window
-    with trigger `t` and win cap `w`, WHERE AN OPEN SEQUENCE AT ROUND `r` MUST FINISH
-    (win or bust). At p=0.485, t=1, m=6, r=20, w=5 this equals ~0.0856 (8.56%).
+    with trigger `t` and win cap `w`:
+      - A trigger firing on the final round `r` with NO bet yet placed does NOT open a sequence.
+      - Any sequence that already entered before round `r` (so at least 1 bet placed on <= r)
+        MUST finish (win or bust).
+    At p=0.485, t=1, m=6, r=20, w=5 this equals 0.083956 (~8.40%).
     """
     q = 1.0 - p
     dp: Dict[Tuple[int, int, int], float] = {(0, 0, 0): 1.0}
     prob_loss = 0.0
 
-    for _ in range(r):
+    for step_idx in range(r):
+        is_last = (step_idx == r - 1)
         nxt: Dict[Tuple[int, int, int], float] = defaultdict(float)
         for (wins, phase, cnt), pr in dp.items():
             if wins >= w:
@@ -1117,7 +1307,11 @@ def exact_window_depth_loss_prob(p: float, t: int, m: int, r: int, w: int) -> fl
             if phase == 0:
                 nxt[(wins, 0, 0)] += pr * p
                 if cnt + 1 >= t:
-                    nxt[(wins, 1, 0)] += pr * q
+                    if is_last:
+                        # Trigger fired on last round with no bet placed -> do NOT open a sequence!
+                        nxt[(wins, 0, cnt + 1)] += pr * q
+                    else:
+                        nxt[(wins, 1, 0)] += pr * q
                 else:
                     nxt[(wins, 0, cnt + 1)] += pr * q
             else:
@@ -1130,7 +1324,7 @@ def exact_window_depth_loss_prob(p: float, t: int, m: int, r: int, w: int) -> fl
                     nxt[(wins, 1, cnt + 1)] += pr * q
         dp = nxt
 
-    # Complete any open sequence still active after round r!
+    # Complete ONLY sequences that already opened before round r (phase == 1)
     for (wins, phase, cnt), pr in dp.items():
         if wins < w and phase == 1:
             prob_loss += pr * (q ** (m - cnt))
@@ -1149,8 +1343,10 @@ def _simulate_turbo_window(
 ) -> Tuple[float, bool, float, bool]:
     """
     Simulate one Turbo session window starting at `start` for up to `r_len` rounds.
-    If a martingale sequence is OPEN when `start + r_len` is reached, it CONTINUES
-    until it wins or busts (or hits the end of the continuous segment).
+      - If a trigger fires on the final entry round (`end_entry - 1`) with NO bet yet placed,
+        do NOT open a new sequence.
+      - If a martingale sequence is ALREADY open when `start + r_len` is reached, it CONTINUES
+        until it wins or busts (or hits the end of the continuous segment).
     Returns (net_pnl, hit_depth_m_loss, max_drawdown, truncated_at_seg_end).
     """
     end_entry = len(seg_crashes) if r_len is None else min(len(seg_crashes), start + r_len)
@@ -1167,6 +1363,7 @@ def _simulate_turbo_window(
     while idx < len(seg_crashes):
         if idx >= end_entry and not active:
             break
+        is_last_entry = (idx == end_entry - 1)
         hit = seg_crashes[idx] >= target_mult
         idx += 1
 
@@ -1176,6 +1373,8 @@ def _simulate_turbo_window(
             else:
                 cold += 1
                 if cold >= t:
+                    if is_last_entry:
+                        break
                     active = True
                     step = 0
             continue
@@ -1409,6 +1608,8 @@ def render_report_md(results: Dict[str, Any]) -> str:
     f = results["section_f"]
     g = results["section_g"]
     par = results.get("parity_checks", {})
+    gm = results.get("global_multiplicity", {})
+    nl_sens = results.get("non_live_sensitivity")
     verdicts = results["verdicts"]
 
     lines: List[str] = []
@@ -1418,7 +1619,9 @@ def render_report_md(results: Dict[str, Any]) -> str:
         lines.append(f"> **DATASET NOTICE:** Executed on **`{data_label}`** — NOT the production 210k+ round database. Run `research\\phase1b\\run_phase1b.ps1` locally to produce production verdicts.")
         lines.append("")
     lines.append(f"- **Seed:** `{results['run_meta']['seed']}` | **Indicator backend:** `{e['meta']['indicator_backend']}` | **Patterns tested:** `{e['meta']['patterns_tested']}`")
-    lines.append(f"- **Retained rounds:** `{a['retained_rounds']:,}` (discovery `{results['run_meta']['split_idx']:,}` [70%] / holdout `{a['retained_rounds'] - results['run_meta']['split_idx']:,}` [30%])")
+    lines.append(f"- **Primary dataset policy:** `{results['run_meta'].get('non_live_policy', 'LIVE_only_primary_all_rows_sensitivity')}`")
+    lines.append(f"- **Retained rounds (primary):** `{results['run_meta'].get('n_retained', a['retained_rounds']):,}` (discovery `{results['run_meta']['split_idx']:,}` [70%] / holdout `{results['run_meta'].get('n_retained', a['retained_rounds']) - results['run_meta']['split_idx']:,}` [30%])")
+    lines.append(f"- **Primary pass rule:** Global BH-FDR (`q < 0.05`) + Bonferroni-Wilson LCB `> 1/T` across ALL 6 targets & Sections C+E (`M_global={gm.get('m_global', e.get('global_family_size', 'N/A'))}`). Discovery shortlist is **sensitivity only**.")
     lines.append(f"- **Cash-out targets:** `{[float(t) for t in TARGETS]}`")
     lines.append(f"- **Untestable excluded inputs:** GEX, order-book/traded delta, footprint absorption.")
     lines.append("")
@@ -1432,13 +1635,17 @@ def render_report_md(results: Dict[str, Any]) -> str:
 
     # A
     lines.append("## A. Data Soundness")
-    lines.append(f"- Raw read: `{a['raw_records_read']:,}`, Retained: `{a['retained_rounds']:,}`, Excluded: `{a['excluded_total']:,}`")
+    lines.append(f"- Raw read: `{a['raw_records_read']:,}`, Retained (all valid): `{a['retained_rounds']:,}`, Excluded: `{a['excluded_total']:,}`")
     lines.append(f"- Ordering: `{a['ordering']['method']}` (`reordered={a['ordering']['reordered_from_raw_order_count']}`, raw rewinds=`{a['ordering']['raw_timestamp_rewinds_before_sort']}`, post-sort rewinds=`{a['ordering']['timestamp_rewinds_after_sort']}`)")
     lines.append(f"- Source counts (retained): `{a['source_counts_retained']}`")
     lines.append(f"- Integrity status counts (retained): `{a['integrity_status_counts_retained']}` (flagged non-LIVE=`{a['flagged_non_live_retained']}`)")
     lines.append(f"- Overlapping same-second ts+crash: `{a['overlapping_same_second_ts_crash_count']}`")
     if a.get("meta", {}).get("source_comparison"):
         lines.append(f"- Source comparison (DB vs JSONL): `{a['meta']['source_comparison']}`")
+    if nl_sens is not None:
+        lines.append(f"- **Non-LIVE sensitivity:** `{nl_sens}`")
+    else:
+        lines.append("- **Non-LIVE sensitivity:** `0` non-LIVE rows present; primary (LIVE-only) and all-rows sensitivity are identical.")
     lines.append(f"- Date range (UTC): `{a['date_range_utc']['min']}` → `{a['date_range_utc']['max']}` (`{a['date_range_utc']['span_days']}` days)")
     lines.append(f"- Segments: `{a['continuity']['n_segments']}` | Gaps >180s: `{a['continuity']['gaps_gt_180s']}` | Missing jumps: `{a['continuity']['missing_round_jumps']}` | Resets: `{a['continuity']['round_resets_lt_prev']}` | Stalls: `{a['continuity']['round_stalls_le_prev']}`")
     lines.append("")
@@ -1458,8 +1665,8 @@ def render_report_md(results: Dict[str, Any]) -> str:
     lines.append("")
 
     # C
-    lines.append("## C. Production Engines Replay (Holdout 30%, `shadow_mode=True`)")
-    lines.append("| State (`T=2.0`) | n | Hit Rate | Corr Wilson CI | Diff vs Base | BH q | Status | Abstain? |")
+    lines.append("## C. Production Engines Replay (Holdout 30%, `shadow_mode=True`, Global `M_global` CI)")
+    lines.append("| State (`T=2.0`) | n | Hit Rate | Corr Wilson CI | Diff vs Base | Global BH q | Status | Abstain? |")
     lines.append("| :--- | ---: | ---: | :--- | ---: | ---: | :--- | :--- |")
     for r in c["acd_square_states"]["holdout"]["2.0"]:
         lines.append(f"| `{r['name']}` | {r['n']} | {r['hit_rate']:.4%} | [{r['corr_wilson_lo']:.3%}, {r['corr_wilson_hi']:.3%}] | {r['diff_vs_baseline']:+.4%} | {r['bh_q']:.4g} | `{r['status']}` | `{r['abstain_candidate']}` |")
@@ -1468,49 +1675,91 @@ def render_report_md(results: Dict[str, Any]) -> str:
     lines.append("")
 
     # D
-    lines.append("## D. Cost of Phase 1 Audit Findings")
+    lines.append("## D. Cost of Phase 1 Audit Findings & Production Parity")
     lines.append(f"- **D1 Missing `ts_epoch`/`gap_sec`:** `{d['d1_missing_ts_gap_in_scorer']['rounds_confidence_changed']}` scorer rounds changed (`{d['d1_missing_ts_gap_in_scorer']['pct_rounds_changed']}%`).")
     lines.append(f"- **D2 `round_idx` stall:** `{d['d2_round_idx_stall_in_acd']['rounds_silently_skipped']}` ACD rounds skipped; `{d['d2_round_idx_stall_in_acd']['rounds_square_state_mismatch']}` state mismatches.")
     lines.append(f"- **D3 `ema_slope_prev > 0.0` vs `> -0.05`:** `{d['d3_ema_slope_threshold_delta']['disagree_total_rounds']}` rounds disagreed.")
     d4 = d["d4_train_clim_vs_oos_clim_pvalue"]
     lines.append(f"- **D4 Walk-forward climatology:** train_clim `{d4['mean_train_clim']:.5f}` (`p={d4['pooled_p_vs_train_clim']:.4g}`) vs oos_clim `{d4['pooled_oos_clim']:.5f}` (`p={d4['pooled_p_vs_oos_clim']:.4g}`).")
     lines.append(f"- **D5 Scorer eviction jumps:** `{d['d5_scorer_base_vertex_jumps']['window_eviction_jumps']}` / `{d['d5_scorer_base_vertex_jumps']['continuous_round_pairs']}` (`{d['d5_scorer_base_vertex_jumps']['pct_pairs_eviction_jump']}%`).")
-    lines.append(f"- **Parity checks:** `{par}`")
+    lines.append(f"- **Parity checks (100% of rounds, stops run on failure):** `{par}`")
     lines.append("")
 
-    # E
-    lines.append("## E. Patterns, Combined Method, Indicators & Abstain Candidates")
-    lines.append(f"- Patterns tested: **`{e['meta']['patterns_tested']}`** | Holdout status counts across all targets: `{e['holdout_status_counts']}`")
-    lines.append(f"- Discovery shortlist counts: `{ {k: len(v) for k, v in e['discovery_shortlist_names'].items()} }`")
-    lines.append(f"- Abstain (reliably worse than baseline) candidates on holdout: **`{len(e['abstain_candidates_holdout'])}`**")
+    # E — Full lists of PASS, Abstain, Shortlist (sensitivity), and Swing-High TP
+    lines.append("## E. Patterns, Combined Method, Indicators, PASS/Abstain Lists & Shortlist (Sensitivity)")
+    lines.append(f"- Patterns tested: **`{e['meta']['patterns_tested']}`** | Global family `M_global`: **`{gm.get('m_global', e.get('global_family_size', 0))}`** (breakdown: `{gm.get('breakdown', {})}`)")
+    lines.append(f"- Section E holdout status counts (global primary rule): `{e['holdout_status_counts']}`")
+    lines.append("")
+    lines.append("### Every PASS Signal (Global Primary Rule — All Targets & Sections C+E)")
+    all_pass = gm.get("passed_signals", e.get("passed_holdout_signals", []))
+    if all_pass:
+        lines.append("| Section | Target | Signal | n | Hits | Hit Rate | Corr Wilson CI | Global BH q | Diff vs 1/T |")
+        lines.append("| :--- | ---: | :--- | ---: | ---: | ---: | :--- | ---: | ---: |")
+        for r in all_pass:
+            lines.append(f"| `{r.get('section', 'E')}` | `{r['target_mult']}` | `{r['name']}` | {r['n']} | {r['hits']} | {r['hit_rate']:.4%} | [{r['corr_wilson_lo']:.3%}, {r['corr_wilson_hi']:.3%}] | {r['bh_q']:.4g} | {r['diff_vs_breakeven']:+.4%} |")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("### Every Abstain Candidate (Reliably Worse Than Baseline — Global Primary Rule)")
+    all_abs = gm.get("abstain_signals", e.get("abstain_candidates_holdout", []))
+    if all_abs:
+        lines.append("| Section | Target | Signal | n | Hits | Hit Rate | Corr Wilson CI | Global BH q | Diff vs Base |")
+        lines.append("| :--- | ---: | :--- | ---: | ---: | ---: | :--- | ---: | ---: |")
+        for r in all_abs:
+            lines.append(f"| `{r.get('section', 'E')}` | `{r['target_mult']}` | `{r['name']}` | {r['n']} | {r['hits']} | {r['hit_rate']:.4%} | [{r['corr_wilson_lo']:.3%}, {r['corr_wilson_hi']:.3%}] | {r['bh_q']:.4g} | {r['diff_vs_baseline']:+.4%} |")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("### Discovery Shortlist Holdout Results (`sensitivity_only` — NOT primary pass rule)")
+    sl_rows = [(tk, r) for tk, lst in e.get("shortlist_holdout", {}).items() for r in lst]
+    if sl_rows:
+        lines.append("| Target | Signal | n | Hit Rate | Shortlist Corr CI | Shortlist BH q | Shortlist Status |")
+        lines.append("| :--- | :--- | ---: | ---: | :--- | ---: | :--- |")
+        for tk, r in sl_rows[:80]:
+            lines.append(f"| `{tk}` | `{r['name']}` | {r['n']} | {r['hit_rate']:.4%} | [{r['corr_wilson_lo']:.3%}, {r['corr_wilson_hi']:.3%}] | {r['bh_q']:.4g} | `{r['status']}` |")
+        if len(sl_rows) > 80:
+            lines.append(f"- *(Showing first 80 of {len(sl_rows)} shortlisted rows; full list in `phase1b_results.json`.)*")
+    else:
+        lines.append("- None.")
+    lines.append("")
+    lines.append("### Swing-High Take-Profit (Holdout, Money Terms `unit_stake=100`, `horizon=20` vs Matched Random)")
     if e["meta"].get("swing_high_tp"):
-        lines.append(f"- Swing-high take-profit (holdout, next 20 continuous rounds): `{e['meta']['swing_high_tp']}`")
+        lines.append("| Series / k | Trades | TP/SL/Unres | Total PnL | Mean PnL | Corr CI | Random Mean PnL | p vs Random | Status |")
+        lines.append("| :--- | ---: | :--- | ---: | ---: | :--- | ---: | ---: | :--- |")
+        for key, tp in e["meta"]["swing_high_tp"].items():
+            lines.append(
+                f"| `{key}` | {tp['n_trades']} | {tp['hit_swing_high_tp']}/{tp['hit_swing_low_sl']}/{tp['unresolved']} | "
+                f"{tp['total_money_pnl']:+.0f} | {tp['mean_money_pnl']:+.2f} | [{tp['corr_ci_money_pnl'][0]:+.1f}, {tp['corr_ci_money_pnl'][1]:+.1f}] | "
+                f"{tp['random_baseline_mean_money_pnl']:+.2f} | {tp['p_vs_random']:.4g} | `{tp['status']}` |"
+            )
+    else:
+        lines.append("- Not tested (`--skip-patterns`).")
     lines.append("")
 
     # F
-    lines.append("## F. Multi-Seed Controls & Detection Rates")
+    lines.append("## F. Multi-Seed Controls & Detection Rates (Full Section E Path + Real 70/30 Holdout)")
     lines.append(f"- **Shuffled null ({f['negative_control_shuffled_multiseed']['n_seeds']} seeds):** mean raw FP rate=`{f['negative_control_shuffled_multiseed']['mean_raw_fp_rate']:.2%}`, total break-even FP passes=**`{f['negative_control_shuffled_multiseed']['total_passed_breakeven_fp']}`**")
     lines.append(f"- **Simulated memoryless null:** break-even FP passes=**`{f['negative_control_memoryless_sim']['passed_breakeven_gate']}`**")
     for lbl, info in f["positive_control_cold_depth_multiseed"].items():
-        lines.append(f"- **Positive control cold-depth `{lbl}`:** detected **`{info['detected_pass_count']}/{info['seeds_run']}`** (`{info['detection_rate']:.0%}`, mean holdout hr=`{info['mean_cold3_holdout_rate']:.4f}`)")
-    pdb = f["positive_control_planted_double_bottom"]
-    lines.append(f"- **Positive control `bullish_double_bottom` breakout:** detected **`{pdb['detected_pass_count']}/{pdb['seeds_run']}`** (`{pdb['detection_rate']:.0%}`, mean count=`{pdb['mean_breakout_count']}`, mean hr=`{pdb['mean_hit_rate']:.4f}`)")
+        lines.append(f"- **Positive control cold-depth `{lbl}` (full family M={info.get('mean_family_size')}):** detected **`{info['detected_pass_count']}/{info['seeds_run']}`** (`{info['detection_rate']:.0%}`, mean holdout hr=`{info['mean_cold3_holdout_rate']:.4f}`)")
+    for lbl, pdb in f.get("positive_control_planted_double_bottom_multiseed", {"large_0.650": f["positive_control_planted_double_bottom"]}).items():
+        lines.append(f"- **Positive control `bullish_double_bottom` `{lbl}` (full family M={pdb.get('mean_family_size')}):** detected **`{pdb['detected_pass_count']}/{pdb['seeds_run']}`** (`{pdb['detection_rate']:.0%}`, mean count=`{pdb['mean_breakout_count']}`, mean hr=`{pdb['mean_hit_rate']:.4f}`)")
     lines.append("")
 
-    # G
-    lines.append("## G. Turbo Mode Risk Grid (`s=100, w=5`, open sequences finished)")
-    lines.append("| Target | Sizing | Capital Req | Step-6 Win Net | Theo Bust % | Emp Bust % | Truncated | Worst DD |")
-    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    # G — Restored Mean Net column!
+    lines.append("## G. Turbo Mode Risk Grid (`s=100, w=5`, trigger on final round without bet does NOT open)")
+    lines.append("| Target | Sizing | Capital Req | Step-6 Win Net | Theo Bust % | Emp Bust % | Mean Net | Truncated | Worst DD |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for row in g["grid"]:
         if row["t"] == 1 and row["r"] == 20 and row["m"] == 6:
-            lines.append(f"| `{row['target_mult']}` | `{row['sizing']}` | {row['capital_required_single_seq']:.0f} | {row['step_m_win_net']:+.0f} | {row['theoretical_window_loss_prob']:.3%} | {row['empirical_bust_rate']:.3%} | {row['n_truncated_at_segment_end']} | {row['worst_drawdown']:.0f} |")
+            lines.append(f"| `{row['target_mult']}` | `{row['sizing']}` | {row['capital_required_single_seq']:.0f} | {row['step_m_win_net']:+.0f} | {row['theoretical_window_loss_prob']:.3%} | {row['empirical_bust_rate']:.3%} | {row['net_mean']:+.2f} | {row['n_truncated_at_segment_end']} | {row['worst_drawdown']:.0f} |")
     lines.append("")
     lines.append("## Phase 2 Recommendation")
     if data_label != "REAL_DATA":
         lines.append("- **Pending real-data run:** Do not make Phase 2 decisions from synthetic self-check output.")
-    elif e["n_passed_holdout"] == 0 and verdicts["C_current_engines"]["verdict"] != "confirmed":
-        lines.append("- **Nothing passed the strict holdout break-even gate.** Keep `triangle_acd_shadow_mode=True`; focus Phase 2 on fixing Section D defects and defining Turbo Mode risk caps from Section G.")
+    elif gm.get("total_passed", 0) == 0:
+        lines.append("- **Nothing passed the global holdout break-even gate.** Keep `triangle_acd_shadow_mode=True`; focus Phase 2 on fixing Section D defects and defining Turbo Mode risk caps from Section G.")
     else:
-        lines.append("- Advance **only** signals with `status == PASS` to Phase 2.")
+        lines.append("- Advance **only** signals with `status == PASS` under the global primary rule to Phase 2.")
     lines.append("")
     return "\n".join(lines)

@@ -369,21 +369,65 @@ def evaluate_swing_high_take_profit(
     breaks: Sequence[bool],
     k: int = 3,
     horizon: int = 20,
-) -> Dict[str, int]:
+    unit_stake: float = 100.0,
+    random_seed: int = 20261222,
+    alpha_corr: float = 0.05 / 3.0,
+) -> Dict[str, Any]:
     """
-    Strictly causal take-profit-at-previous-swing-high test:
-    When a confirmed up-structure swing (last_low < last_high) pulls back below last_high
-    (still above last_low), evaluate inside the next `horizon` continuous rounds whether
-    `values` hits `last_high` before `last_low` (or hits neither).
+    Strictly causal take-profit-at-previous-swing-high test in MONEY TERMS (`unit_stake` per
+    +1/-1 step on `cumulative_winloss_walk`, i.e., flat betting at T=2.0):
+      - Enter when a confirmed up-structure swing (last_low < last_high) pulls back strictly
+        between `last_low` and `last_high` (once per `(ll.idx, lh.idx)` formation).
+      - Exit at `last_high` (TP: `+(lh.val - entry) * unit_stake`), `last_low` (SL:
+        `-(entry - ll.val) * unit_stake`), or mark-to-market at `min(seg_end, i + horizon)`
+        (`(values[exit_idx] - entry) * unit_stake`).
+      - Matched random-entry baseline: for each signal entry with distances `(tp_dist, sl_dist)`,
+        draw a deterministic random continuous bar index inside the same segment length envelope
+        and resolve the exact same `(tp_dist, sl_dist, horizon)` barrier trade.
+      - Pass rule: `n >= 30`, `mean_money_pnl > 0`, lower bound of corrected CI
+        `mean - z_corr * se > 0`, AND beats matched random-entry mean PnL (`z_diff > 0`,
+        two-sided `p_vs_random < alpha_corr`).
     """
+    import random as _rand
+    from .stats_core import norm_ppf, norm_sf_two_sided
+
     n = len(values)
     highs: Deque[Pivot] = deque(maxlen=4)
     lows: Deque[Pivot] = deque(maxlen=4)
     seg_start = 0
     fired: Set[Tuple[int, int]] = set()
+
+    # Precompute segment end for every index so random draws never cross breaks
+    seg_end_for_idx: List[int] = [n] * n
+    cur_end = n
+    for idx in range(n - 1, -1, -1):
+        seg_end_for_idx[idx] = cur_end
+        if breaks[idx]:
+            cur_end = idx
+
+    def _run_barrier(entry_idx: int, tp_dist: float, sl_dist: float) -> Tuple[int, float]:
+        entry_v = values[entry_idx]
+        tp_lvl = entry_v + tp_dist
+        sl_lvl = entry_v - sl_dist
+        lim = min(seg_end_for_idx[entry_idx], entry_idx + 1 + horizon)
+        last_v = entry_v
+        for j in range(entry_idx + 1, lim):
+            last_v = values[j]
+            if last_v >= tp_lvl:
+                return 1, (tp_lvl - entry_v) * unit_stake
+            if last_v <= sl_lvl:
+                return -1, (sl_lvl - entry_v) * unit_stake
+        return 0, (last_v - entry_v) * unit_stake
+
     hit_tp = 0
     hit_sl = 0
     unresolved = 0
+    pnls: List[float] = []
+    rand_pnls: List[float] = []
+    rng = _rand.Random(random_seed + k)
+
+    # Collect valid continuous start indices per segment (length > 1)
+    valid_starts: List[int] = [idx for idx in range(n) if seg_end_for_idx[idx] - idx > 1]
 
     for i in range(n):
         if breaks[i]:
@@ -408,23 +452,73 @@ def evaluate_swing_high_take_profit(
             continue
         if ll.val < values[i] < lh.val:
             fired.add(key)
-            outcome = 0  # 1=TP, -1=SL, 0=neither
-            end_j = min(n, i + 1 + horizon)
-            for j in range(i + 1, end_j):
-                if breaks[j]:
-                    break
-                if values[j] >= lh.val:
-                    outcome = 1
-                    break
-                if values[j] <= ll.val:
-                    outcome = -1
-                    break
+            tp_dist = lh.val - values[i]
+            sl_dist = values[i] - ll.val
+            outcome, pnl = _run_barrier(i, tp_dist, sl_dist)
+            pnls.append(pnl)
             if outcome == 1:
                 hit_tp += 1
             elif outcome == -1:
                 hit_sl += 1
             else:
                 unresolved += 1
+            if valid_starts:
+                r_idx = valid_starts[rng.randrange(len(valid_starts))]
+                _, r_pnl = _run_barrier(r_idx, tp_dist, sl_dist)
+                rand_pnls.append(r_pnl)
 
     decided = hit_tp + hit_sl
-    return {"hit_swing_high_tp": hit_tp, "hit_swing_low_sl": hit_sl, "unresolved": unresolved, "decided": decided}
+    n_tr = len(pnls)
+
+    def _mean_se(xs: List[float]) -> Tuple[float, float]:
+        if not xs:
+            return 0.0, 0.0
+        m_v = sum(xs) / float(len(xs))
+        if len(xs) < 2:
+            return m_v, 0.0
+        var_v = sum((x - m_v) ** 2 for x in xs) / float(len(xs) - 1)
+        return m_v, math.sqrt(max(0.0, var_v) / float(len(xs)))
+
+    mean_p, se_p = _mean_se(pnls)
+    mean_r, se_r = _mean_se(rand_pnls)
+    z_corr = norm_ppf(1.0 - alpha_corr / 2.0)
+    ci_lo = mean_p - z_corr * se_p
+    ci_hi = mean_p + z_corr * se_p
+    se_diff = math.sqrt(se_p * se_p + se_r * se_r)
+    z_vs_rand = ((mean_p - mean_r) / se_diff) if se_diff > 1e-12 else 0.0
+    p_vs_rand = norm_sf_two_sided(z_vs_rand) if se_diff > 1e-12 else 1.0
+
+    passed = (
+        n_tr >= 30
+        and mean_p > 0.0
+        and ci_lo > 0.0
+        and (mean_p - mean_r) > 0.0
+        and p_vs_rand < alpha_corr
+    )
+    if passed:
+        status = "PASS"
+    elif n_tr >= 30 and ci_hi <= 0.0:
+        status = "rejected"
+    else:
+        status = "inconclusive"
+
+    return {
+        "n_trades": n_tr,
+        "unit_stake": unit_stake,
+        "horizon": horizon,
+        "hit_swing_high_tp": hit_tp,
+        "hit_swing_low_sl": hit_sl,
+        "unresolved": unresolved,
+        "decided": decided,
+        "total_money_pnl": round(sum(pnls), 2),
+        "mean_money_pnl": round(mean_p, 2),
+        "se_money_pnl": round(se_p, 2),
+        "corr_ci_money_pnl": [round(ci_lo, 2), round(ci_hi, 2)],
+        "random_baseline_n": len(rand_pnls),
+        "random_baseline_mean_money_pnl": round(mean_r, 2),
+        "diff_vs_random_money_pnl": round(mean_p - mean_r, 2),
+        "z_vs_random": round(z_vs_rand, 4),
+        "p_vs_random": p_vs_rand,
+        "passed": bool(passed),
+        "status": status,
+    }

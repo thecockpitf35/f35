@@ -215,22 +215,25 @@ def evaluate_signal_stats(
 def apply_pass_rule(
     records: List[Dict[str, Any]],
     alpha: float = 0.05,
-    reject_mde_threshold: float = 0.05,
+    family_size: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Apply Benjamini-Hochberg FDR + strict break-even Pass Rule across a family of records.
     Three-way status:
       - PASS: n>=30, BH q<alpha, diff_vs_baseline>0, corr_wilson_lo > break-even (1/T)
-      - rejected: not PASS AND adequately powered (corr_wilson_hi <= break-even OR mde_corr_80pct <= reject_mde_threshold)
-      - inconclusive: neither PASS nor adequately powered to rule out a >=5 pp edge above break-even
+      - rejected: not PASS AND n>=30 AND corr_wilson_hi <= break-even (1/T)
+      - inconclusive: otherwise (including profitable-looking signals whose CI still straddles 1/T)
     Also flags symmetric negative-edge `abstain_candidate`:
       - n>=30, BH q<alpha, diff_vs_baseline<0, corr_wilson_hi < baseline_p
+    When `family_size` is provided (> len(records)), Bonferroni z and MDE use `family_size`
+    (BH-FDR is always computed over the passed `records` family, so pass the full pooled family
+    to apply global BH-FDR + Bonferroni together).
     """
     if not records:
         return records
     pvals = [float(r.get("p_vs_baseline", 1.0)) for r in records]
     qvals = benjamini_hochberg(pvals)
-    m = len(records)
+    m = max(len(records), int(family_size)) if family_size is not None else len(records)
     z_corr = corrected_z_for_family(m, alpha=alpha)
     for r, q in zip(records, qvals):
         n_i = int(r["n"])
@@ -238,6 +241,7 @@ def apply_pass_rule(
         be = float(r["breakeven"])
         base_p = float(r.get("baseline_p", be))
         _, clo, chi = wilson_ci(h_i, n_i, z=z_corr)
+        r["family_size_used"] = int(m)
         r["corr_z"] = round(z_corr, 4)
         r["corr_wilson_lo"] = round(clo, 6)
         r["corr_wilson_hi"] = round(chi, 6)
@@ -258,10 +262,12 @@ def apply_pass_rule(
             and float(r.get("diff_vs_baseline", 0.0)) < 0.0
             and chi < base_p
         )
-        powered_to_reject = min_n_ok and (chi <= be or (math.isfinite(mde_corr) and mde_corr <= reject_mde_threshold))
+        # Reject ONLY when the Bonferroni-corrected upper bound is <= break-even (1/T).
+        # Never reject profitable-looking signals purely because MDE <= 0.05!
+        rejected = (not passed) and min_n_ok and (chi <= be)
         if passed:
             status = "PASS"
-        elif powered_to_reject:
+        elif rejected:
             status = "rejected"
         else:
             status = "inconclusive"

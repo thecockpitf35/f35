@@ -1,193 +1,138 @@
 # Phase 1B Pre-Registration Specification
 
-**Status:** LOCKED BEFORE EXECUTION  
+**Status:** LOCKED BEFORE EXECUTION (Reconciled to Deviation Log D-01 through D-25)  
 **Created:** 2026-12-22  
+**Revised (pre-run, holdout looks = 0):** 2026-12-22 (Round 2 review)  
 **Random Seed (Default):** `20261222`  
 **Scope:** Empirical evidence suite under `research/phase1b/` — zero edits to existing source, config, or database.
 
-Do **not** modify any threshold, hypothesis, split rule, or pass rule below after seeing real-data results. Log any post-hoc deviation in the **Deviation Log** at the bottom of this file.
+Do **not** modify any threshold, hypothesis, split rule, or pass rule below after seeing real-data results. Every revision below was made **strictly before any run on the production database** (**holdout looks = `0`**).
 
 ---
 
-## 1. Data Access, Read-Only Guarantees & Exclusions
+## 1. Data Access, Source Policy, Non-`LIVE` Policy & Exclusions
 
-- **Sources (priority order):**
-  1. Explicit `--db <path>` or `--jsonl <path>` CLI argument.
-  2. `F35_DB_PATH` / `aviator_data.db` opened strictly via SQLite read-only URI `file:<abs_path>?mode=ro` (no writes, no schema migration, no WAL checkpoint).
-  3. `F35_ROUNDS_FILE` / `AVIATOR_JSONL_PATH` / `round_data/all_rounds.jsonl` opened strictly with `"r"` / `"rb"`.
+- **Sources & mismatch guard:**
+  1. Explicit `--db <path>` or `--jsonl <path>` CLI argument opens that source strictly read-only (`file:<abs_path>?mode=ro` via `Path.as_uri()` for SQLite; `"r"`/`"rb"` for JSONL).
+  2. When no explicit source flag is passed, `compare_available_sources(repo_root)` checks both `aviator_data.db` (or `F35_DB_PATH`) and `round_data/all_rounds.jsonl` (or `F35_ROUNDS_FILE` / `AVIATOR_JSONL_PATH`).
+  3. **If both exist and their row counts differ**, the runner **stops with exit code `4`** and asks the user to pass `--db` or `--jsonl` explicitly (unless `--allow-source-mismatch` is passed to accept `recommended_primary`).
+  4. When counts match (or only one source exists), the runner follows `recommended_primary`.
+- **SQLite columns loaded (when present in `PRAGMA table_info(rounds)`):**
+  `round_number`, `timestamp`, `crash_multiplier`, `round_end_time`, `total_bets_placed`, `player_count_final`, `player_count_peak`, `round_event_id`, `server_round_id`, `source`, `integrity_status`, **`crash_detected_source`**, **`reconciled_gap`**.
 - **Untestable inputs explicitly excluded (no unlabelled proxies):**
   - `GEX` (options gamma exposure)
   - `order-book / traded delta`
   - `footprint absorption`
-- **Ordering:** SQLite rows ordered by `rowid` (preserving ingestion order when `round_number` resets); JSONL lines ordered by file line order. Both are audited for non-monotonic `round_number` and timestamps.
+- **Ordering:** Sorted **chronologically by parsed UTC timestamp** with raw ingestion order as tie-breaker (`reordered_from_raw_order_count`, `raw_timestamp_rewinds_before_sort`, and `timestamp_rewinds_after_sort` all reported separately from `gap > 180s`).
 - **Exclusion rules (recorded verbatim in `section_a_soundness.json`):**
   1. Decoding error (unparseable JSON line / non-dict record).
   2. Missing or non-numeric `crash_multiplier`, `NaN`, `Inf`, or `crash_multiplier < 1.0`.
   3. Exact duplicate identity: repeated non-empty `server_round_id`, repeated non-empty `round_event_id`, or duplicate `(round_number, timestamp, crash_multiplier)`.
-- **Segment breaks (NOT excluded, used to reset causal state):**
-  - `gap_sec > 180.0` between consecutive retained timestamps, **or**
-  - `round_number` decreases (`r_i <= r_{i-1}`, i.e. reset/rewind), **or**
-  - `round_number` jumps forward by `> 1` (`r_i - r_{i-1} > 1`, missing round gap).
+- **Non-`LIVE` rows policy (explicit decision):**
+  - **Primary dataset:** `LIVE`-only (+ `UNSPECIFIED` rows where the source omits `integrity_status`). Explicitly tagged non-`LIVE` rows (`RECONCILED`, `recovery_salvage`, `reconciled_interior`, `reconciled_tail`, etc.) are **excluded** from the primary run, and `gap_sec`, `is_gap_break`, `segment_id`, and `seq_idx` are recomputed so causal engines never bridge across removed rows.
+  - **Sensitivity analysis:** Whenever `flagged_non_live_retained > 0`, an all-rows sensitivity pass (LIVE + non-`LIVE`) is executed and reported side-by-side (`p_ge_2`, memoryless null rejections, `M_global`, total PASS, total abstain). When `0` non-`LIVE` rows exist, `REPORT.md` states primary and sensitivity are identical.
+- **Overlapping records:** Same-second `(timestamp, crash_multiplier)` pairs across distinct `round_number` or source are counted separately as `overlapping_same_second_ts_crash_count`.
+- **Segment breaks (NOT excluded; used to reset causal state):**
+  - `gap_sec > 180.0`, **or** timestamp rewind (`gap_sec < 0`), **or** `round_number` reset/stall (`r_i <= r_{i-1}`), **or** missing-round jump (`r_i - r_{i-1} > 1`).
 - **Time-ordered train/test split:**
-  - **Discovery / tuning split:** first **70%** of retained rounds (`0 .. floor(0.70 * N) - 1`).
-  - **Held-out validation split:** last **30%** of retained rounds (`floor(0.70 * N) .. N - 1`), executed **once** with thresholds locked from pre-registration / discovery.
-  - Note: a segment break is forced at the discovery→holdout boundary for fresh indicator/pattern evaluation, or noted transparently when running continuous causal replay for production engines (`TriangleACDController`, `TriangleShadowScorer`). Both continuous-state-at-boundary and cold-reset holdout metrics are not double-counted; primary holdout reporting uses the causal state carried strictly from `< split_idx` with zero future leakage.
+  - **Discovery split:** first **70%** of retained primary rounds (`0 .. floor(0.70 * N) - 1`).
+  - **Held-out validation split:** last **30%** of retained primary rounds (`floor(0.70 * N) .. N - 1`), evaluated **once**.
+- **Section A confirmation threshold:** `A_data_soundness` is marked `confirmed` only when `retained_rounds >= 200,000` and `decode_errors == 0`; otherwise `inconclusive`.
 
 ---
 
-## 2. Canonical Definitions & Targets
+## 2. Canonical Definitions, Targets & Production Parity
 
-- **Targets evaluated:** `T = 1.95` and `T = 2.00`.
-- **Break-even hit rates (`1 / T`):**
-  - At `T = 2.00`: **`0.500000`** (`50.0%`).
-  - At `T = 1.95`: **`0.512821`** (`51.28%`, rounded `51.3%` in brief).
-- **Hit indicator at round `t`:** `hit_T[t] = 1` if `crash[t] >= T` else `0`.
-- **Implied house edge:** `1 - T * P(crash >= T)` (also theoretical Aviator `~0.03` / `3%` reference reported alongside observed).
+- **Cash-out targets evaluated (all 6):** `T in {1.5, 1.95, 2.0, 3.0, 5.0, 10.0}`.
+  - **Break-even hit rate per target:** `1 / T` (`0.666667`, `0.512821`, `0.500000`, `0.333333`, `0.200000`, `0.100000`).
+- **Hit indicator:** `hit_T[t] = 1` if `crash[t] >= T` else `0`.
+- **Production parity (enforced; run ABORTS with exit code `3` on failure):**
+  - Config loaded via `cockpit_config.get_config_manager()` (`config_enhanced.yaml` when present), matching `chartpro995.py:57`.
+  - `base_u`: `config_enhanced.yaml:46` sets `bot.start_bet_amount: 11.0` (`strategy.base_unit: 1.0` on line 84 is NOT what production passes to `AGMEngine`); `chartpro995.py:4626,4632` passes `_base = float(_CONFIG_MGR.live.start_bet_amount)` as `base_unit`; `chartpro995.py:1206` computes `_acd_u = float(kwargs["acd_base_u"]) if ... else max(1.0, float(base_unit))`; `chartpro995.py:1264-1267` passes `base_u=_acd_u` into `TriangleACDController`; `triangle_acd.py:262,290` stores `self.base_u = max(1.0, float(base_u))` as the KES unit stake scaling ladder caps and recommended target stakes (`triangle_acd.py:666-776`).
+  - `run_parity_checks` explicitly asserts `abs(acd.base_u - max(1.0, float(cfg.start_bet_amount))) < 1e-12`, all other live kwargs, required `TriangleACDController.get_state()` keys (`continuity_guard_active`, `ema_slope_prev`, `hit_w24`, `ma20_sieve_active`, `cur_cold_prev`, `square_state`, `regime_state`), **100% of replayed rounds** matching `TriangleACDController._classify_with_square()`, and a full `step=0..5` ladder + `require_net_positive=False` bypass check mirroring `chartpro995.py:3000-3018` for both `T=1.95` and `T=2.0`.
 - **Canonical 18 chart patterns (deduplicated from Attachment 1):**
-  1. `bearish_double_top`
-  2. `bearish_head_and_shoulders`
-  3. `bearish_rising_wedge`
-  4. `bearish_expanding_triangle`
-  5. `bearish_triple_top`
-  6. `bullish_double_bottom`
-  7. `bullish_inverted_head_and_shoulders`
-  8. `bullish_falling_wedge`
-  9. `bullish_expanding_triangle`
-  10. `bullish_triple_bottom`
-  11. `bullish_flag`
-  12. `bullish_pennant`
-  13. `ascending_triangle`
-  14. `symmetrical_triangle`
-  15. `bearish_flag`
-  16. `bearish_pennant`
-  17. `descending_triangle`
-  18. `symmetrical_expanding_triangle`
-- **Excluded duplicates (not double-counted):** second occurrences of *Bearish Rising Wedge* and *Bullish Falling Wedge* on Attachment 1.
-- **Series tested for Section E patterns:**
-  1. `cumulative_winloss_walk`: `S[t] = S[t-1] + (+1 if crash[t] >= 2.0 else -1)`, reset to `0.0` at segment breaks.
-  2. `cumulative_flat_profit`: `P[t] = P[t-1] + ((2.0 - 1.0) if crash[t] >= 2.0 else -1.0)` (identical increment on `T=2.0`, separately implemented for `T=1.95`: `+(1.95 - 1.0)` vs `-1.0`), reset to `0.0` at segment breaks.
-  3. `log2_multiplier`: `L[t] = log2(max(1.0, crash[t]))`.
-- **Causal swing pivot definition (`k in {2, 3, 5}`):**
-  - Evaluated strictly inside each continuous segment.
-  - A candidate index `p` is a **pivot high** iff `y[p] > max(y[p-k..p-1])` and `y[p] >= max(y[p+1..p+k])` (strictly left, weak right to avoid ties creating dual pivots; symmetric for **pivot low**).
-  - Crucially, pivot `p` is **only revealed and usable at decision round `t >= p + k + 1`** (when forecasting `round[t]`, rounds `0..t-1` are known, so `p + k <= t - 1`).
-- **Fib retracement levels (second-hand AI summary of video):**
-  - After a confirmed pivot low → pivot high up-structure swing `[low_val, high_val]` with range `R = high_val - low_val > 0`:
-    - Retracement depth `d = (high_val - y[t-1]) / R`.
-    - `fib_705_zone`: `0.665 <= d < 0.746` (centered on `0.705`)
-    - `fib_788_zone`: `0.746 <= d < 0.837` (centered on `0.788`)
-    - `fib_886_zone`: `0.837 <= d <= 0.886` (centered on `0.886`)
-    - `fib_invalidated`: `d > 0.886`
-  - Tolerance boundaries are the midpoints between `0.705`, `0.788`, `0.886` (symmetric `±0.04` around `0.705`).
-- **Direction hypothesis for each pattern / indicator:**
-  - All signals are evaluated for predicting **next-round `crash[t] >= T`** (two-sided vs baseline for descriptive stats; **one-sided LCB > break-even** for the Pass Rule).
+  1. `bearish_double_top`, 2. `bearish_head_and_shoulders`, 3. `bearish_rising_wedge`, 4. `bearish_expanding_triangle`, 5. `bearish_triple_top`, 6. `bullish_double_bottom`, 7. `bullish_inverted_head_and_shoulders`, 8. `bullish_falling_wedge`, 9. `bullish_expanding_triangle`, 10. `bullish_triple_bottom`, 11. `bullish_flag`, 12. `bullish_pennant`, 13. `ascending_triangle`, 14. `symmetrical_triangle`, 15. `bearish_flag`, 16. `bearish_pennant`, 17. `descending_triangle`, 18. `symmetrical_expanding_triangle`.
+  - Excluded duplicates: second occurrences of *Bearish Rising Wedge* and *Bullish Falling Wedge*.
+- **Pattern geometry & breakout rules:**
+  - Patterns 1–6 (double/triple tops & bottoms, H&S & inverted H&S) require neckline cross and fire **once** per pivot tuple.
+  - Patterns 7–18 (wedges, triangles, flags, pennants) require geometric convergence (`w_end < 0.92 * w_start`), divergence (`w_end > 1.08 * w_start`), or parallel channel consistency (`0.75 * w_start <= w_end <= 1.25 * w_start`), prior impulse pole check for flags/pennants, an actual trendline cross/breakout on bar `i`, and fire **once** per `(pattern_name, pivot_indices)` tuple.
+- **Series tested (deduplicated per target):**
+  1. `cumulative_winloss_walk`: `+1` / `-1` per round vs `T=2.0`, reset at segment breaks.
+  2. `log2_multiplier`: `log2(max(1.0, crash[t]))`.
+  3. `cumulative_flat_profit_T{T}`: `+(T - 1)` / `-1` per round for each **`T != 2.0`** (excluded at `T = 2.0`, where it is mathematically identical to `cumulative_winloss_walk`).
+- **Causal swing pivot definition (`k in {2, 3, 5}`):** strict left extremum, weak right extremum inside each continuous segment; pivot `p` is observable only at decision round `i >= p + k` (forecasting `i + 1`).
+- **Fib retracement levels (second-hand summary):** `fib_705_zone` (`0.665 <= d < 0.746`), `fib_788_zone` (`0.746 <= d < 0.837`), `fib_886_zone` (`0.837 <= d <= 0.886`), `fib_invalidated` (`d > 0.886`).
+- **Swing-high take-profit (money terms, `unit_stake = 100.0`, `horizon = 20`):**
+  - On `cumulative_winloss_walk` (`k in {2, 3, 5}`), enter once per confirmed `(last_low, last_high)` up-structure pullback (`last_low < values[i] < last_high`).
+  - Exit at `last_high` (TP: `+(last_high - entry) * 100`), `last_low` (SL: `-(entry - last_low) * 100`), or mark-to-market at `min(seg_end, i + 20)`.
+  - Compare against **matched random entries** with identical `(tp_dist, sl_dist, horizon=20)` inside continuous segments (seed `20261222 + k`).
+  - **Pass rule (separate family of 3 tests, `alpha_corr = 0.05 / 3`):** `n_trades >= 30`, `mean_money_pnl > 0`, lower bound of corrected CI `mean - z_corr * se > 0`, AND beats matched random-entry mean PnL (`mean_money_pnl > random_mean` and two-sided `p_vs_random < 0.05 / 3`). `rejected` only when `n_trades >= 30` and `ci_hi <= 0`; else `inconclusive`.
 
 ---
 
-## 3. Section-by-Section Test Definitions
+## 3. Section-by-Section Specifications
 
-### Section A — Data Soundness
-Report exact raw count, retained count, date range (min/max timestamp), decoding errors, impossible values, duplicates by key, missing round numbers, gaps `> 180.0s`, `round_idx` resets/stalls, volume/player valid coverage, and full exclusion table.
-
-### Section B — Baseline & Memoryless Checks
-- `P(crash >= T)` and 95% Wilson CI for `T = 1.95` and `T = 2.00`, implied house edge.
-- Autocorrelation `r_k` for lags `k = 1..20` on `hit_2.0`, `hit_1.95`, and `log2(crash)` + Ljung-Box `Q(20)` p-value.
-- Wald-Wolfowitz runs test on `hit_2.0` and `hit_1.95` (continuous segments only, pooled Z).
-- Markov order 1–5 transition contingency tests (G-test / chi-square with exact `df = 2^m - 1`, continuous segments only) on binary `hit_2.0`.
-- Cold-streak (`< 2.0x`) and hot-streak (`>= 2.0x`) length distributions vs geometric `p*(1-p)^(L-1)` (chi-square goodness-of-fit pooling expected `< 5`, plus max CDF discrepancy KS-like metric).
-- Drift across hour-of-day (0–23 UTC/local as stored), day-of-week (0–6), and calendar month (`YYYY-MM`) via Pearson chi-square homogeneity test.
-
-### Section C — Production Engines Replay (Separately)
-Import **real** `triangle_acd.TriangleACDController`, `triangle_acd.DeepColdRadar`, and `backbone_guardian.TriangleShadowScorer`.
-- Keep `triangle_acd_shadow_mode = True`.
-- Record state/score **strictly before** calling `observe()` / `observe_and_score()` on round `t` (forecasting `t` from `< t`).
-- `TriangleACDController` states: `square_state` in `("x0", "x1", "x2", "x3", "xp")` (**`x3` evaluated separately!**) and `regime_state`. Also compute `x3 vs x2` two-proportion difference z-test to decide whether data can distinguish them.
-- `TriangleShadowScorer` bands on `shadow_confidence` and `per_target_score[2.0]`: `[0.0, 0.25)`, `[0.25, 0.45)`, `[0.45, 0.65)`, `[0.65, 0.85)`, `[0.85, 1.0]`.
-- Per state/band: `n`, `hits`, `hit_rate`, 95% Wilson CI, corrected Wilson CI, `diff_vs_baseline`, `z_vs_baseline`, `p_vs_baseline`, `bh_q`, and Pass-Rule status.
-
-### Section D — Cost of Audit Findings
-1. **Missing `ts_epoch`/`gap_sec` in `chartpro995.py:2854–2862`:** replay `TriangleShadowScorer` with real `(ts_epoch, gap_sec)` vs without them; count rounds where internal segment/buffer/score differs (`|delta_conf| > 1e-9` or `dx` differs).
-2. **`round_idx` stall (`triangle_acd.py:495–500`):** replay `TriangleACDController` with raw `round_number` vs strictly monotonic synthetic sequence index; count rounds silently skipped and state mismatches.
-3. **Docstring vs code (`ema_slope_prev > 0.0` vs `> -0.05`):** count rounds where `_classify_with_square()` changes state/regime under `> 0.0` vs `> -0.05`, and compare hit rates on the disagreement slice.
-4. **OOS-fold climatology quirk (`triangle_acd.py:1821–1823`):** compare `two_proportion_z_pvalue` using `mean_train_clim` (current code) vs OOS-fold unconditional hit rate across expanding walk-forward folds (5 folds, `purge=250`).
-5. **Sliding-window base-vertex jumps (`backbone_guardian.py:1499`):** count consecutive continuous rounds where `base_round_idx = r_idx - dx` changes while neither a new lower low occurred nor a gap break occurred (pure rolling-window eviction jump).
-
-### Section E — Patterns, Retracements & Indicators
-Evaluate strictly causally inside continuous segments on both Discovery (70%) and Holdout (30%):
-- All 18 canonical patterns × 3 series × `k in {2, 3, 5}` (`18 × 3 × 3 = 162` pattern signals, active on the round immediately following pattern completion / breakout trigger).
-- Fib retracements (`705`, `788`, `886`, `invalidated`) on `cumulative_winloss_walk` and `log2_multiplier` (`k in {2, 3, 5}`).
-- MA20 sieve (`ma20_sieve_active` from `TriangleACDController`), plus standalone mean-reversion flags.
-- Standard `chart_indicators.py` (or exact stdlib mirror when `numpy`/`pandas` unavailable):
-  - `MACD(12, 26, 9)`: `macd_above_signal`, `macd_below_signal`, `hist_bull_cross`, `hist_bear_cross`, `macd_positive`, `macd_negative`
-  - `Wilder RSI(14)`: `<30`, `30-45`, `45-55`, `55-70`, `>70`
-  - `Bollinger Bands(20, 2.0)`: `below_lower`, `inside`, `above_upper`
-  - `Volume (total_bets_placed) vs MA(20)` (dropout-safe): `<0.8x`, `0.8-1.2x`, `>1.2x`, `>1.5x`
-  - `Player count vs MA(20)` (dropout-safe): `<0.8x`, `0.8-1.2x`, `>1.2x`, `>1.5x`
-- Cold-depth monitors: `cur_cold_prev` buckets (`0, 1, 2, 3, 4, 5, 6-8, 9-11, 12+`) and `DeepColdRadar` warning levels (`NONE`, `ELEVATED_12PLUS`, `EXTREME_15PLUS`, `CEILING_BREAK_RISK`).
-
-### Section F — Pipeline Trust / Calibration
-- **Negative control 1 (Shuffled):** Fisher-Yates shuffle of retained crash values (seed `20261222`); re-run key Section B/C/E tests; report empirical false-positive rate at raw `p < 0.05` and BH-FDR `q < 0.05`.
-- **Negative control 2 (Simulated Memoryless):** i.i.d. draws calibrated to observed `P(crash >= 2.0)` / Pareto-like Aviator multiplier distribution (fixed seed `20261222 + 1`); verify null false-positive control.
-- **Positive control (Planted Signal):** synthetic sequence with baseline `p = 0.485`, elevated to `p = 0.62` immediately after a 3-round cold streak (clearly observable, beats break-even `0.50`/`0.513` by `+10.7%–13.5%`); confirm the pipeline detects it AND passes the holdout break-even Pass Rule.
-- **Multiple testing & MDE:**
-  - Benjamini-Hochberg FDR (`q < 0.05`) across the full family of tested signals (`M_tests`).
-  - Bonferroni-corrected two-sided Wilson CI using `alpha_corr = 0.05 / M_tests` (equivalently `z_corr = Phi^{-1}(1 - alpha_corr / 2)`).
-  - Minimum detectable effect (MDE) above break-even at 80% power, two-sided `alpha = 0.05` (and corrected `alpha_corr`), tabulated for `n in {50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 60000}`.
-
-### Section G — Turbo Mode Risk Grid
-Parameters:
-- `t in {1, 2, 3, 4, 5}` (entry trigger: consecutive `< T` rounds before entering)
-- `m in {3, 4, 5, 6, 7, 8}` (max martingale depth)
-- `r in {20, 50}` (max session rounds)
-- `w = 5` (max winning sequences / cycle cap per session)
-- `s = 100` (base stake unit, integer stakes)
-- Targets: `T in {1.95, 2.00}`
-- Sizing methods:
-  1. `plain_doubling`: `stake_step = s * 2**step`
-  2. `compute_loss_free_step_stake`: calling the real `cockpit_config.compute_loss_free_step_stake(cum_seq_spent, nominal_stake, target_mult=T, min_target_profit=s, min_stake=s, integer_stakes_only=True, require_net_positive=True)`
-- Metrics per cell `(T, sizing, t, m, r, w)`:
-  - Exact theoretical probability of hitting a depth-`m` loss in a single sequence (`q^m`, where `q = 1 - p`), theoretical expected value per sequence, exact theoretical probability of ≥1 depth-`m` loss across `w` sequences (`1 - (1 - q^m)^w`) and approximate per `r`-round non-overlapping window.
-  - Empirical non-overlapping continuous-segment windows of length `r` (respecting `gap > 180s` breaks; stopping at `w` winning sequences, depth-`m` loss, or `r` rounds): `n_windows`, `depth_m_loss_rate`, net PnL distribution (`mean, median, p5, p25, p75, p95, min, max`), `worst_drawdown`, `capital_required_single_seq` (cumulative sum of stakes `step 0..m-1`), and `step_m_win_net` (explicitly flagging negative step-`m` recoveries such as plain doubling at `1.95x`, `m=6`, `s=100` → `-60`).
+- **Section A — Data Soundness:** raw/retained/excluded counts, source & integrity counts, non-`LIVE` policy & sensitivity comparison, chronological reorder & rewind counts, overlapping same-second tuples, DB-vs-JSONL comparison, date range, gaps `> 180s`, missing-round jumps, resets/stalls, telemetry coverage.
+- **Section B — Memoryless Null Checks (`B_memoryless_null`):** across ALL 6 targets, BH-FDR over binary autocorrelation `Q(20)`, `log2(crash)` `Q(20)` (at `T=2.0`), Wald-Wolfowitz runs, Markov orders 1–5, **cold AND hot streak lengths vs geometric**, and hour/weekday/month chi-square homogeneity drift. Verdict labels: **`confirmed_memoryless`** (null NOT rejected after BH-FDR), **`departed_from_memoryless`** (null rejected), or **`inconclusive`** (`n < 1000`).
+- **Section C — Production Engines Replay (Separately, `shadow_mode=True`):** `TriangleACDController` (`x0, x1, x2, x3, xp` with `x3` separate + `x3 vs x2` test), `DeepColdRadar`, `TriangleShadowScorer` confidence & target-2 bands. Strictly causal (read state before `observe()`).
+- **Section D — Cost of Phase 1 Audit Findings:** (D1) missing `ts_epoch`/`gap_sec`, (D2) `round_idx` stall skips, (D3) `ema_slope_prev > 0.0` vs `> -0.05`, (D4) walk-forward train vs OOS climatology p-values, (D5) rolling-window base-vertex eviction jumps.
+- **Section E — Patterns, Combined Method, Indicators & Abstain Candidates:**
+  - 18 canonical patterns × distinct series × `k in {2, 3, 5}` (if `--skip-patterns`, `REPORT.md` explicitly states **patterns NOT tested**).
+  - Combined method (`env_bull + fib discount zone + confirm_ok`) plus individual layers and pairwise combos. `TriangleACDController.get_state()` required keys asserted explicitly (no silent defaults).
+  - Causal indicators (`MACD(12,26,9)`, `Wilder RSI(14)`, `BB(20,2.0)`, volume & player MA(20) ratios), `ma20_sieve_active`, `cur_cold_prev` buckets, `DeepColdRadar` warning levels.
+  - Symmetric `abstain_candidate` detection for states reliably worse than baseline.
+- **Section F — Calibration & Controls (5 seeds each, full Section E path + 70/30 holdout):**
+  - Shuffled negative control (5 seeds, full Section E path).
+  - Simulated i.i.d. memoryless negative control (full Section E path).
+  - Cold-depth positive controls (`small_0.525`, `medium_0.555`, `large_0.620`) run through **full Section E** (including patterns when enabled) with 70/30 holdout split & full signal family.
+  - Planted `bullish_double_bottom` breakout positive controls (`medium_0.560`, `large_0.650`, stochastic post-breakout draw — no extra hardcoded trailing win) run through **full Section E** with 70/30 holdout split & full signal family (NO family-of-1 shortcut).
+  - MDE table at 80% power across sample sizes `50..60,000`.
+- **Section G — Turbo Mode Risk Grid (`T in {1.95, 2.0}`, `t in 1..5`, `m in 3..8`, `r in {20, 50}`, `w = 5`, `s = 100`):**
+  - Plain doubling vs real `compute_loss_free_step_stake`.
+  - **End-of-session rule:** a trigger firing on the final round `r` with **no bet yet placed** does **NOT** open a sequence. Any sequence that already entered before round `r` (at least one bet placed on round `<= r`) **must finish** (win or bust). At `p=0.485, t=1, m=6, r=20, w=5`, exact DP depth-loss probability is **`0.083956` (`8.40%`)**.
+  - `REPORT.md` table includes `Capital Req`, `Step-6 Win Net`, `Theo Bust %`, `Emp Bust %`, **`Mean Net`**, `Truncated`, and `Worst DD`.
 
 ---
 
-## 4. Pass Rule (Strict)
+## 4. ONE Primary Pass Rule & Global Multiple-Testing Correction
 
-A signal **PASSES** if and only if, on the **30% held-out set** (evaluated once):
-1. Its sample size is `n >= 30`, **AND**
-2. Benjamini-Hochberg adjusted `q < 0.05` (vs baseline, in the positive direction), **AND**
-3. The **lower bound of its Bonferroni-corrected Wilson confidence interval** (`z = Phi^{-1}(1 - 0.05 / (2 * M_tests))`) for hit rate `P(crash >= T)` is strictly **above break-even**:
-   - `> 0.500000` at `T = 2.00`
-   - `> 1 / 1.95 = 0.512821` at `T = 1.95`
-
-Beating the baseline alone is **NOT** sufficient. Every signal that fails any condition above is labelled **`descriptive_only`**.
-
----
-
-## 5. Verdict Taxonomy (REPORT.md)
-
-Each question A–G receives exactly one verdict:
-- **`confirmed`**: hypothesis supported with held-out statistical evidence meeting pre-registered criteria.
-- **`rejected`**: hypothesis contradicted or fails to beat null / break-even with adequate power.
-- **`inconclusive`**: insufficient data, missing input file, or underpowered sample preventing confirmation or rejection.
+- **ONE primary pass rule (Full-Family Global Holdout):**
+  Pool **all** holdout signal hypotheses across **all 6 targets** and **all signal-testing sections (`C:acd_square`, `C:acd_regime`, `C:scorer_conf`, `C:scorer_t2`, and `E:signals`)** into ONE global family of size **`M_global`**.
+  Apply Benjamini-Hochberg FDR (`q < 0.05`) and Bonferroni-corrected two-sided Wilson CI (`z = Phi^{-1}(1 - 0.05 / (2 * M_global))`) globally across all `M_global` records.
+- **3-way signal status (NO MDE rejection shortcut!):**
+  - **`PASS`:** `n >= 30` AND global BH `q < 0.05` AND `diff_vs_baseline > 0` AND `corr_wilson_lo > 1/T`.
+  - **`rejected`:** NOT `PASS` AND `n >= 30` AND **`corr_wilson_hi <= 1/T`** (never reject a profitable-looking signal whose CI still straddles `1/T`, e.g., 52% at `n=2,500` or 53% at `n=3,000` in a 300-test family).
+  - **`inconclusive`:** otherwise.
+- **Symmetric `abstain_candidate`:** `n >= 30` AND global BH `q < 0.05` AND `diff_vs_baseline < 0` AND `corr_wilson_hi < baseline_p`.
+- **Sensitivity analysis only:** Discovery shortlist (`n >= 30` and raw `p < 0.05` on discovery 70%, re-evaluated on holdout 30%) is reported strictly as **`sensitivity_only`** and never overrides the primary pass rule.
+- **`REPORT.md` mandatory tables:** every `PASS` signal, every `abstain_candidate` signal, discovery shortlist (`sensitivity_only`) results, swing-high TP money-terms table vs random, and Turbo table with `Mean Net`.
 
 ---
 
-## 6. Deviation Log
+## 5. Deviation Log (ALL Logged Pre-Run — Holdout Looks = `0`)
 
-All entries below were logged **strictly BEFORE any run on the production database** (holdout looks = `0`).
-
-- **D-01 (2026-12-22 — Duplicate series fix):** `cumulative_flat_profit` is now constructed per cash-out target `T` (`+(T-1)` vs `-1`). At `T = 2.0`, where it is mathematically identical to `cumulative_winloss_walk`, `cumulative_flat_profit` is excluded from scanning so test counts are exact and zero duplicate hypotheses enter BH-FDR.
-- **D-02 (2026-12-22 — Pattern breakouts & fire-once):** Patterns 7–18 (wedges, triangles, flags, pennants) now require (a) geometric convergence (`width_end < 0.92 * width_start`), divergence (`width_end > 1.08 * width_start`), or parallel channel consistency, (b) an actual trendline cross/breakout on bar `i` (`prev` inside line, `cur` outside line), and (c) fire-once-per-formation deduplication keyed by `(pattern_name, pivot_indices)`.
-- **D-03 (2026-12-22 — Turbo open-sequence completion):** Both `_simulate_turbo_window` and `exact_window_depth_loss_prob` now finish any open martingale sequence after round `r` until it wins or hits depth-`m` loss (matching the brief's mid-sequence rule; at `p=0.485, t=1, m=6, r=20, w=5`, theoretical depth-loss probability is `~8.56%` rather than truncated `~6.90%`). Windows whose trailing open sequence hits a continuous-segment end are counted explicitly as `n_truncated_at_segment_end`.
-- **D-04 (2026-12-22 — Unambiguous memoryless verdict labels):** `B_baseline_memoryless` renamed to `B_memoryless_null` with explicit verdicts `confirmed_memoryless` (null NOT rejected after BH-FDR across autocorr binary+log2, runs, Markov 1–5, cold AND hot streaks vs geometric, and hour/weekday/month drift), `departed_from_memoryless` (null rejected, listing offending sub-tests), or `inconclusive`.
-- **D-05 (2026-12-22 — 3-way signal verdict & `--skip-patterns` honesty):** Section E signals now classify as `PASS` (passes strict break-even gate), `rejected` (fails to pass AND adequately powered: `mde_corr_80pct <= 0.05` OR `corr_wilson_hi <= 1/T`), or `inconclusive` (underpowered). When `--skip-patterns` is enabled, `REPORT.md` explicitly states patterns were NOT tested.
-- **D-06 (2026-12-22 — Data audit completeness):** `data_loader.py` now groups and reports counts by `source` and `integrity_status`, flags non-`LIVE` rows, sorts chronologically by parsed timestamp (reporting `reordered_from_rowid_count`), counts timestamp rewinds separately from `gap > 180s`, compares row counts of both `aviator_data.db` and `round_data/all_rounds.jsonl` when present, and marks Section A `inconclusive` below `200,000` retained rounds unless explicitly explained.
-- **D-07 (2026-12-22 — Expanded cash-out targets & swing-high take-profit):** Targets expanded from `(1.95, 2.0)` to **`(1.5, 1.95, 2.0, 3.0, 5.0, 10.0)`** (break-even `1/T`). Added previous-confirmed-swing-high take-profit test (next `H=20` continuous rounds: hit prior pivot high before prior pivot low).
-- **D-08 (2026-12-22 — Combined method):** Added explicit `combined_env_discount_confirm` evaluation (`environment: ema_slope_prev > 0 AND hit_w24 >= 0.50 AND cur_cold < 6 AND not CG` + `discount: fib_705/788/886 zone` + `confirmation: ma20_sieve_active OR macd_hist_bull_cross OR bar_bounce_up`) alongside individual layers and pairwise combos.
-- **D-09 (2026-12-22 — Premium / abstain testing):** All states/bands/patterns/indicators are also evaluated symmetrically for negative edge (`abstain_candidate`: `n >= 30`, BH `q < 0.05`, `diff_vs_baseline < 0`, Bonferroni-Wilson UCB `< baseline_p`).
-- **D-10 (2026-12-22 — Explicit discovery→holdout shortlist protocol):** Discovery (70%) freezes a shortlist of candidates (`n >= 30`, raw `p < 0.05` vs baseline). Holdout (30%) reports both (a) shortlist-corrected results (`K_short`) and (b) full-family sensitivity results (`M_all`).
-- **D-11 (2026-12-22 — Multi-seed controls & chart-pattern planted edge):** Shuffle negative control runs across 5 seeds. Positive controls test small (`+4 pp`), medium (`+7 pp`), and large (`+13.5 pp`) cold-depth planted edges across 5 seeds each, plus a planted `bullish_double_bottom` breakout signal detected by the real `patterns.py` scanner across 5 seeds.
-- **D-12 (2026-12-22 — Production parity alignment & assertion):** `_make_acd_controller()` updated from `base_M=15, base_u=2.0` to live `LiveDynamicConfig` / `config_enhanced.yaml` defaults (`base_M=11, base_u=1.0`). Added runtime parity assertions verifying `_classify_with_slope_thr(-0.05)` matches `TriangleACDController._classify_with_square()` on 100% of replayed rounds, engine kwargs match `LiveDynamicConfig`, and `compute_loss_free_step_stake` kwargs match `chartpro995.py:3010–3018`.
-- **D-13 (2026-12-22 — Non-vacuous causality tests):** Unit tests updated to feed genuinely divergent futures into full un-truncated scans (`patterns.py` and `TriangleACDController` / `TriangleShadowScorer`) and compare all past outputs `<= t`.
-
+- **D-01 (2026-12-22):** Exclude mathematically duplicate `cumulative_flat_profit` at `T=2.0`; compute distinct per-target series for `T != 2.0`.
+- **D-02 (2026-12-22):** Patterns 7–18 require convergence/divergence/parallel geometry, prior impulse pole for flags/pennants, actual trendline breakout cross, and fire-once deduplication.
+- **D-03 (2026-12-22):** Initial Turbo open-sequence completion fix (later refined in **D-18** for final-round trigger with no bet yet placed).
+- **D-04 (2026-12-22):** Rename `B_baseline_memoryless` → `B_memoryless_null` with unambiguous labels (`confirmed_memoryless` / `departed_from_memoryless` / `inconclusive`), adding hot streaks, `log2` autocorr, drift, and BH-FDR.
+- **D-05 (2026-12-22):** Initial 3-way status + `--skip-patterns` honesty (MDE rejection branch removed in **D-14**).
+- **D-06 (2026-12-22):** Data audit completeness (source/integrity counts, chronological sort, separate rewinds, DB vs JSONL count comparison, `>= 200,000` gate for Section A).
+- **D-07 (2026-12-22):** Expand cash-out targets to `(1.5, 1.95, 2.0, 3.0, 5.0, 10.0)` and add swing-high take-profit (upgraded to money terms + random baseline + pass rule in **D-22**).
+- **D-08 (2026-12-22):** Add combined method (`env + discount + confirm`) plus individual layers and pairwise combos.
+- **D-09 (2026-12-22):** Add symmetric negative-edge `abstain_candidate` test.
+- **D-10 (2026-12-22):** Add discovery shortlist (demoted to `sensitivity_only` in **D-19**).
+- **D-11 (2026-12-22):** Multi-seed controls + planted double-bottom control (upgraded to full Section E path + holdout split in **D-17**).
+- **D-12 (2026-12-22):** Initial parity check helper (upgraded in **D-15**).
+- **D-13 (2026-12-22):** Non-vacuous divergent-future causality tests on patterns and production engines.
+- **D-14 (2026-12-22 — Round 2 #1):** Remove `mde_corr <= 0.05` rejection branch from `apply_pass_rule`; mark `rejected` **only** when `corr_wilson_hi <= 1/T`, else `inconclusive`.
+- **D-15 (2026-12-22 — Round 2 #2):** Load live config via `get_config_manager()` (`config_enhanced.yaml`), derive `base_u = max(1.0, float(cfg.start_bet_amount))` (`11.0`, citing `chartpro995.py:4626,1206,1264-1267 -> triangle_acd.py:262,290`), assert `base_u` in `kw_matches`, check mirror classifier on **100% of rounds**, check full `step=0..5` ladder + bypass for `compute_loss_free_step_stake` (`chartpro995.py:3000-3018`), and **abort run (exit code `3`) if parity fails**.
+- **D-16 (2026-12-22 — Round 2 #3):** Assert required keys (`continuity_guard_active`, `ema_slope_prev`, `hit_w24`, `ma20_sieve_active`, `cur_cold_prev`, `square_state`, `regime_state`) exist on real `TriangleACDController.get_state()` with zero silent defaults.
+- **D-17 (2026-12-22 — Round 2 #4):** Run both cold-depth (`0.525, 0.555, 0.620`) and planted `bullish_double_bottom` (`0.560, 0.650`, removing extra trailing hardcoded win) positive controls through the **full Section E path** with 70/30 holdout split and full signal family (no family-of-1 shortcut, no skipping patterns when enabled).
+- **D-18 (2026-12-22 — Round 2 #5):** Fix Turbo DP & simulator so a trigger on the final round `r` with no bet yet placed does NOT open a sequence (`p=0.485, t=1, m=6, r=20, w=5` → **`0.083956` = `8.40%`**, not `8.56%`).
+- **D-19 (2026-12-22 — Round 2 #6):** Designate full-family global holdout as the **ONE primary pass rule**; mark discovery shortlist strictly **`sensitivity_only`**.
+- **D-20 (2026-12-22 — Round 2 #7):** Implement `apply_global_multiplicity(sec_c, sec_e)` pooling all holdout tests across **all 6 targets** and **Sections C + E** into one `M_global` BH-FDR + Bonferroni-Wilson family.
+- **D-21 (2026-12-22 — Round 2 #8):** `REPORT.md` now lists every `PASS` signal, every `abstain_candidate`, discovery shortlist (`sensitivity_only`) results, and restores **`Mean Net`** in the Turbo table.
+- **D-22 (2026-12-22 — Round 2 #9):** Upgrade `evaluate_swing_high_take_profit` to money terms (`unit_stake=100`, TP/SL/mark-to-market), matched random-entry comparison over the same `(tp_dist, sl_dist, horizon=20)`, and explicit pass rule (`alpha_corr = 0.05/3`).
+- **D-23 (2026-12-22 — Round 2 #10):** Runner honors `recommended_primary` and **stops with exit code `4`** if both DB and JSONL exist with differing row counts (unless explicitly overridden). SQLite loader now also selects `crash_detected_source` and `reconciled_gap`.
+- **D-24 (2026-12-22 — Round 2 #11):** Explicit non-`LIVE` policy: **primary = LIVE-only (+ UNSPECIFIED)** with clean re-segmentation via `filter_rounds_live_only`; when non-`LIVE` rows exist, run and report all-rows sensitivity alongside primary.
+- **D-25 (2026-12-22 — Round 2 #12):** Restore & add unit tests covering indicator look-ahead, impossible/duplicate row exclusions, beats-baseline-but-not-break-even non-pass, `apply_pass_rule` MDE regression (`52%@2500`, `53%@3000` in 300-test family), full parity/abort, combined-method keys, Turbo `8.40%`, positive/negative control assertions, swing-high money TP + random baseline, source mismatch stop + SQLite extra columns, non-`LIVE` primary vs sensitivity, global multiplicity, and `REPORT.md` sections.
