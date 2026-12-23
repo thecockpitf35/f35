@@ -417,8 +417,8 @@ export function F35CockpitDashboard() {
       if (!isMounted || !data) return;
 
       setSourceConnected(true);
-      if (data.signal_stale !== undefined) {
-        setFeedStale(Boolean(data.signal_stale));
+      if (data.signal_stale !== undefined || data.cache_stale !== undefined) {
+        setFeedStale(Boolean(data.signal_stale || data.cache_stale));
       }
       if (data.signal_age_seconds !== null && data.signal_age_seconds !== undefined) {
         setLastHeartbeat(`${data.signal_age_seconds}s ago`);
@@ -657,15 +657,24 @@ export function F35CockpitDashboard() {
 
     const fetchLiveState = async () => {
       if (!isMounted || document.hidden) return;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 5000);
       try {
-        const res = await fetch('/api/state');
-        if (!res.ok) return;
+        const res = await fetch('/api/state', { signal: controller.signal });
+        if (!res.ok) {
+          if (isMounted) setSourceConnected(false);
+          return;
+        }
         const data = await res.json();
         applyTelemetryPayload(data);
       } catch {
         if (isMounted) setSourceConnected(false);
+      } finally {
+        clearTimeout(timeoutId);
       }
     };
+
+    let lastSseSeq = 0;
 
     const startFallback = () => {
       if (fallbackInterval || !isMounted || document.hidden) return;
@@ -694,8 +703,21 @@ export function F35CockpitDashboard() {
         eventSource.onmessage = (e) => {
           try {
             const payload = JSON.parse(e.data);
+            const rawSeq = Number(payload?.sse_seq ?? e.lastEventId ?? 0);
+            if (Number.isFinite(rawSeq) && rawSeq > 0) {
+              if (lastSseSeq > 0 && rawSeq > lastSseSeq + 1 && !payload?.sse_resync) {
+                fetchLiveState();
+              }
+              lastSseSeq = Math.max(lastSseSeq, rawSeq);
+            }
+            if (payload?.ok === false) {
+              setFeedStale(true);
+              return;
+            }
             applyTelemetryPayload(payload);
-          } catch {}
+          } catch {
+            if (isMounted) setFeedStale(true);
+          }
         };
         eventSource.onerror = () => {
           if (eventSource) {

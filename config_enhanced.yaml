@@ -576,6 +576,7 @@ intelligence:
     enabled: true
     shadow_mode: true
     require_critical_evidence: true
+    strict_registry: true
     min_confidence: 0.15
     veto_score: -0.55
     entry_score: 0.12

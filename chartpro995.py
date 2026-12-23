@@ -218,26 +218,90 @@ def _append_csv(path: str, row: dict, header: list):
 # Run:   python chartpro995.py --manual → manual mode (browser entry panel)
 MANUAL_MODE: bool = "--manual" in sys.argv
 
+# ── Fail-fast rendering dependency check (DASH-006) ─────────────────────────
+# Dummy fallback shims are restricted to explicit smoke-test mode only.
+# Normal startup fails fast naming exact missing packages and supported versions.
+_ALLOW_DUMMY_IMPORTS: bool = (
+    "--smoke" in sys.argv
+    or os.environ.get("CHARTPRO_ALLOW_DUMMY_IMPORTS", "0").strip().lower() in ("1", "true", "yes")
+)
+
+_SUPPORTED_RENDER_DEPS: Dict[str, str] = {
+    "pandas": ">=2.1.0",
+    "numpy": ">=1.26.0",
+    "dash": ">=2.14.0",
+    "plotly": ">=5.18.0",
+}
+
+_RENDER_STACK_STATUS: Dict[str, Any] = {
+    "initialized": False,
+    "using_dummy_stubs": False,
+    "missing_packages": [],
+    "versions": {},
+    "supported_versions": dict(_SUPPORTED_RENDER_DEPS),
+    "smoke_override": _ALLOW_DUMMY_IMPORTS,
+}
+
+_missing_deps: List[str] = []
 try:
     import pandas as pd
+    _RENDER_STACK_STATUS["versions"]["pandas"] = str(getattr(pd, "__version__", "unknown"))
+except ImportError:
+    pd = None  # type: ignore[assignment]
+    _missing_deps.append("pandas")
+
+try:
     import numpy as np
+    _RENDER_STACK_STATUS["versions"]["numpy"] = str(getattr(np, "__version__", "unknown"))
+except ImportError:
+    np = None  # type: ignore[assignment]
+    _missing_deps.append("numpy")
+
+try:
     import dash
     from dash import dcc, html, Input, Output, State
+    _RENDER_STACK_STATUS["versions"]["dash"] = str(getattr(dash, "__version__", "unknown"))
+except ImportError:
+    dash = None  # type: ignore[assignment]
+    _missing_deps.append("dash")
+
+try:
+    import plotly
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
+    _RENDER_STACK_STATUS["versions"]["plotly"] = str(getattr(plotly, "__version__", "unknown"))
 except ImportError:
+    go = None  # type: ignore[assignment]
+    make_subplots = None  # type: ignore[assignment]
+    _missing_deps.append("plotly")
+
+if _missing_deps:
+    _RENDER_STACK_STATUS["missing_packages"] = list(_missing_deps)
+    _missing_spec = ", ".join(f"{pkg}{_SUPPORTED_RENDER_DEPS[pkg]}" for pkg in _missing_deps)
+    if not _ALLOW_DUMMY_IMPORTS:
+        raise RuntimeError(
+            f"chartpro995 startup aborted (DASH-006): missing required rendering dependencies: "
+            f"{_missing_spec}. Install them with `pip install -r requirements.txt` "
+            f"(dummy stubs are disabled outside explicit --smoke / CHARTPRO_ALLOW_DUMMY_IMPORTS=1 mode)."
+        )
+    _RENDER_STACK_STATUS["using_dummy_stubs"] = True
+
     class _DummyPD:
         class DataFrame:
             def __init__(self, *args, **kwargs):
-                pass
+                self.empty = True
+                self.columns = list(kwargs.get("columns", []))
+            def __len__(self):
+                return 0
         class Series:
             def __init__(self, *args, **kwargs):
                 pass
         def __getattr__(self, name):
             return lambda *args, **kwargs: None
-    pd = _DummyPD()
-    np = None
-    
+
+    if pd is None:
+        pd = _DummyPD()
+
     class _DummyComponent:
         def __init__(self, *args, **kwargs):
             pass
@@ -262,17 +326,34 @@ except ImportError:
         Input = _DummyComponent()
         Output = _DummyComponent()
         State = _DummyComponent()
+        no_update = object()
         def __getattr__(self, name):
             return _DummyComponent()
 
-    dash = _DummyDashModule()
-    dcc = dash.dcc
-    html = dash.html
-    Input = dash.Input
-    Output = dash.Output
-    State = dash.State
-    go = _DummyComponent()
-    make_subplots = lambda *args, **kwargs: _DummyComponent()
+    if dash is None:
+        dash = _DummyDashModule()
+        dcc = dash.dcc
+        html = dash.html
+        Input = dash.Input
+        Output = dash.Output
+        State = dash.State
+    if go is None:
+        go = _DummyComponent()
+    if make_subplots is None:
+        make_subplots = lambda *args, **kwargs: _DummyComponent()
+else:
+    _RENDER_STACK_STATUS["initialized"] = True
+
+
+def get_render_stack_status() -> Dict[str, Any]:
+    return {
+        "initialized": bool(_RENDER_STACK_STATUS["initialized"]),
+        "using_dummy_stubs": bool(_RENDER_STACK_STATUS["using_dummy_stubs"]),
+        "missing_packages": list(_RENDER_STACK_STATUS["missing_packages"]),
+        "versions": dict(_RENDER_STACK_STATUS["versions"]),
+        "supported_versions": dict(_RENDER_STACK_STATUS["supported_versions"]),
+        "smoke_override": bool(_RENDER_STACK_STATUS["smoke_override"]),
+    }
 
 # =============================================================================
 # Streak Transition (Markov-based)
@@ -495,6 +576,266 @@ _NET_GUARDIAN = (
     else None
 )
 
+# ── DASH-001 / DASH-002 / DASH-003 Reliability Primitives ───────────────────
+MAX_LOADED_ROWS_CAP = MAX_ROWS_IN_MEMORY
+MAX_RENDER_POINTS = 1800
+MAX_INDICATOR_PERIOD = 500
+MAX_CHART_PAYLOAD_BYTES_EST = 4_000_000
+
+
+def _clamp_period(val: Any, default: int, min_v: int = 2, max_v: int = MAX_INDICATOR_PERIOD) -> int:
+    try:
+        parsed = int(val) if val is not None else int(default)
+    except (TypeError, ValueError):
+        parsed = int(default)
+    return max(min_v, min(max_v, parsed))
+
+
+def _clamp_points_limit(points_limit: Any, max_cap: int = MAX_LOADED_ROWS_CAP) -> int:
+    try:
+        parsed = int(points_limit) if points_limit is not None else max_cap
+    except (TypeError, ValueError):
+        parsed = max_cap
+    if parsed <= 0:
+        return max_cap
+    return max(50, min(max_cap, parsed))
+
+
+class _FeedHealthTracker:
+    """Thread-safe explicit feed refresh & staleness tracker (DASH-001)."""
+
+    def __init__(self, stale_after_sec: float = 45.0):
+        self._lock = threading.Lock()
+        self.stale_after_sec = float(stale_after_sec)
+        self.last_success_ts: Optional[float] = None
+        self.last_error_ts: Optional[float] = None
+        self.last_error: str = ""
+        self.consecutive_failures: int = 0
+        self.total_failures: int = 0
+        self.total_refreshes: int = 0
+        self.stale: bool = True
+        self.stale_reason: str = "not_yet_refreshed"
+        self.using_last_good: bool = False
+        self.feed_age_sec: float = -1.0
+        self.feed_version: int = 0
+        self.engine_state: str = "WAITING"
+        self.last_good_rows: int = 0
+
+    def record_success(
+        self,
+        rows: int,
+        feed_version: int,
+        feed_age_sec: float,
+        engine_state: str,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            self.total_refreshes += 1
+            self.last_success_ts = now
+            self.consecutive_failures = 0
+            self.using_last_good = False
+            self.feed_version = int(feed_version)
+            self.last_good_rows = int(rows)
+            self.feed_age_sec = float(feed_age_sec)
+            self.engine_state = str(engine_state or "WAITING")
+            if self.engine_state == "BACKOFF":
+                self.stale = True
+                self.stale_reason = "feed_engine_backoff"
+            elif self.engine_state == "STALE" or (
+                self.feed_age_sec >= 0 and self.feed_age_sec > self.stale_after_sec
+            ):
+                self.stale = True
+                self.stale_reason = f"feed_age_exceeded_{self.stale_after_sec:.0f}s"
+            elif self.engine_state == "WAITING" and rows == 0:
+                self.stale = True
+                self.stale_reason = "waiting_for_data"
+            else:
+                self.stale = False
+                self.stale_reason = ""
+                self.last_error = ""
+
+    def record_failure(self, exc: BaseException, last_good_rows: int = 0) -> None:
+        now = time.time()
+        with self._lock:
+            self.total_refreshes += 1
+            self.total_failures += 1
+            self.consecutive_failures += 1
+            self.last_error_ts = now
+            self.last_error = f"{type(exc).__name__}: {exc}"[:240]
+            self.stale = True
+            self.stale_reason = "refresh_exception"
+            self.using_last_good = bool(last_good_rows > 0)
+            self.last_good_rows = int(last_good_rows)
+            if self.last_success_ts is not None:
+                self.feed_age_sec = round(max(0.0, now - self.last_success_ts), 2)
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            now = time.time()
+            refresh_age = (
+                round(max(0.0, now - self.last_success_ts), 2)
+                if self.last_success_ts is not None
+                else None
+            )
+            return {
+                "engine_state": self.engine_state,
+                "stale": bool(self.stale),
+                "stale_reason": self.stale_reason,
+                "using_last_good": bool(self.using_last_good),
+                "last_success_ts": self.last_success_ts,
+                "last_refresh_age_sec": refresh_age,
+                "feed_age_sec": self.feed_age_sec,
+                "feed_version": self.feed_version,
+                "last_good_rows": self.last_good_rows,
+                "consecutive_failures": self.consecutive_failures,
+                "total_failures": self.total_failures,
+                "total_refreshes": self.total_refreshes,
+                "last_error_ts": self.last_error_ts,
+                "last_error": self.last_error,
+            }
+
+
+class _CallbackTelemetry:
+    """Thread-safe per-callback timing, sizing, and error telemetry (DASH-002)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._stats: Dict[str, Dict[str, Any]] = {}
+
+    def record(
+        self,
+        name: str,
+        duration_ms: float,
+        input_rows: int = 0,
+        rendered_points: int = 0,
+        feed_version: int = 0,
+        payload_est_bytes: int = 0,
+        stale: bool = False,
+        exc: Optional[BaseException] = None,
+    ) -> None:
+        now = time.time()
+        with self._lock:
+            entry = self._stats.setdefault(name, {
+                "calls": 0,
+                "exceptions": 0,
+                "last_duration_ms": 0.0,
+                "max_duration_ms": 0.0,
+                "last_input_rows": 0,
+                "last_rendered_points": 0,
+                "last_feed_version": 0,
+                "last_payload_est_bytes": 0,
+                "last_stale": False,
+                "last_error": "",
+                "last_success_ts": None,
+                "last_error_ts": None,
+            })
+            dur = round(max(0.0, float(duration_ms)), 3)
+            entry["calls"] += 1
+            entry["last_duration_ms"] = dur
+            if dur > entry["max_duration_ms"]:
+                entry["max_duration_ms"] = dur
+            entry["last_input_rows"] = int(input_rows)
+            entry["last_rendered_points"] = int(rendered_points)
+            entry["last_feed_version"] = int(feed_version)
+            entry["last_payload_est_bytes"] = int(payload_est_bytes)
+            entry["last_stale"] = bool(stale)
+            if exc is not None:
+                entry["exceptions"] += 1
+                entry["last_error"] = f"{type(exc).__name__}: {exc}"[:240]
+                entry["last_error_ts"] = now
+            else:
+                entry["last_success_ts"] = now
+
+    def snapshot(self) -> Dict[str, Dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._stats.items()}
+
+
+class _CoalescingScheduler:
+    """
+    Bounded O(1) coalescing refresh scheduler (DASH-003).
+    Never queues unbounded work: if N ticks arrive while a callback is running,
+    stores only the newest requested feed version and executes exactly one
+    follow-up pass after the in-flight execution finishes.
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+        self._lock = threading.Lock()
+        self._in_flight: bool = False
+        self._pending: bool = False
+        self._latest_version: int = 0
+        self.coalesced_count: int = 0
+        self.followup_runs: int = 0
+        self.completed_runs: int = 0
+        self.last_run_version: int = 0
+        self.dropped_count: int = 0
+
+    def try_enter(self, version: int) -> bool:
+        ver = int(version)
+        with self._lock:
+            if ver > self._latest_version:
+                self._latest_version = ver
+            if self._in_flight:
+                self._pending = True
+                self.coalesced_count += 1
+                return False
+            self._in_flight = True
+            self._pending = False
+            return True
+
+    def finish_or_take_followup(self) -> Tuple[bool, Optional[int]]:
+        with self._lock:
+            self.completed_runs += 1
+            if self._pending:
+                self._pending = False
+                self.followup_runs += 1
+                return True, self._latest_version
+            self._in_flight = False
+            return False, None
+
+    def run_coalesced(self, version: int, fn, no_update_value: Any = None) -> Any:
+        if not self.try_enter(version):
+            return no_update_value
+        cur_ver = int(version)
+        result = no_update_value
+        try:
+            while True:
+                with self._lock:
+                    self.last_run_version = cur_ver
+                result = fn(cur_ver)
+                has_more, next_ver = self.finish_or_take_followup()
+                if not has_more:
+                    return result
+                cur_ver = int(next_ver if next_ver is not None else cur_ver)
+        except Exception:
+            with self._lock:
+                self._in_flight = False
+                self._pending = False
+            raise
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "name": self.name,
+                "in_flight": self._in_flight,
+                "pending": self._pending,
+                "latest_version": self._latest_version,
+                "last_run_version": self.last_run_version,
+                "coalesced_count": self.coalesced_count,
+                "followup_runs": self.followup_runs,
+                "completed_runs": self.completed_runs,
+                "dropped_count": self.dropped_count,
+            }
+
+
+_feed_health = _FeedHealthTracker(stale_after_sec=STALE_AFTER_SECONDS)
+_CALLBACK_TELEMETRY = _CallbackTelemetry()
+_SCHEDULERS: Dict[str, _CoalescingScheduler] = {
+    name: _CoalescingScheduler(name)
+    for name in ("chart", "stats", "binary", "advisor", "counters", "agm", "csv", "nro", "dist")
+}
+
 # Thread-safe global callback output cache & non-blocking per-callback in-flight guards
 _cache_lock = threading.Lock()
 _HEAVY_CB_LOCK = threading.Lock()  # serialize heavy SHTC UI work
@@ -633,7 +974,7 @@ def refresh_data(requested_rows: Optional[int] = None) -> pd.DataFrame:
     """
     Non-blocking snapshot reader backed by the background FeedReliabilityEngine.
     Separates file I/O, deduplication, ordering, and chunked history paging from
-    Dash HTTP callbacks.
+    Dash HTTP callbacks while recording explicit feed health / stale / error state (DASH-001).
     """
     try:
         if "--smoke" not in sys.argv and "--backtest" not in sys.argv:
@@ -641,16 +982,27 @@ def refresh_data(requested_rows: Optional[int] = None) -> pd.DataFrame:
             if _feed_engine.get_version() == 0:
                 _feed_engine.poll_once()
             if requested_rows is not None:
-                _feed_engine.ensure_history_loaded(requested_rows)
-        df, _ = _feed_engine.get_dataframe_snapshot()
+                _feed_engine.ensure_history_loaded(_clamp_points_limit(requested_rows))
+        df, feed_ver = _feed_engine.get_dataframe_snapshot()
+        h = _feed_engine.get_health_fast()
         with _lock:
             _state["df"] = df
-            h = _feed_engine.get_health_fast()
             if h.last_ingest_epoch > 0:
                 _state["last_new_row_time"] = datetime.fromtimestamp(h.last_ingest_epoch)
+        _feed_health.record_success(
+            rows=len(df) if df is not None else 0,
+            feed_version=feed_ver,
+            feed_age_sec=h.last_data_age_sec,
+            engine_state=h.state,
+        )
         return df
-    except Exception:
-        return _state["df"]
+    except Exception as exc:
+        traceback.print_exc()
+        with _lock:
+            cached = _state.get("df")
+        last_rows = len(cached) if (cached is not None and hasattr(cached, "__len__")) else 0
+        _feed_health.record_failure(exc, last_good_rows=last_rows)
+        return cached
 
 
 # =============================================================================
@@ -4899,11 +5251,16 @@ install_auth(server, service_name="analytics", dashboard_port=int(os.environ.get
 @server.route("/healthz")
 def healthz():
     from flask import jsonify
+    rs = get_render_stack_status()
+    fh = _feed_health.snapshot()
+    healthy = bool(rs["initialized"] and not rs["using_dummy_stubs"])
     return jsonify({
-        "status": "ok",
+        "status": "ok" if healthy else "degraded",
         "service": "chartpro995",
         "port": int(os.environ.get("CHARTPRO_PORT", "8051")),
-    })
+        "render_stack": rs,
+        "feed_health": fh,
+    }), (200 if healthy else 503)
 
 
 @server.route("/cockpit-badge.png")
@@ -4949,14 +5306,20 @@ def _api_network_health():
 def _api_boot_status():
     from flask import jsonify
     fh = _feed_engine.get_health_fast()
+    rh = _feed_health.snapshot()
+    rs = get_render_stack_status()
     net = _NET_GUARDIAN.get_snapshot().to_dict() if _NET_GUARDIAN is not None else {"posture": "NET_GREEN", "score": 100}
     return jsonify({
         "feed_state": fh.state,
+        "feed_health": rh,
+        "render_stack": rs,
+        "callbacks": _CALLBACK_TELEMETRY.snapshot(),
+        "schedulers": {k: s.snapshot() for k, s in _SCHEDULERS.items()},
         "loaded_rows": int(fh.loaded_rows or 0),
         "total_indexed_rows": int(fh.total_indexed_rows or 0),
         "network_posture": net.get("posture", "NET_GREEN"),
         "network_score": net.get("score", 100),
-        "ready": bool(fh.state in ("ONLINE", "WAITING")),
+        "ready": bool(rs["initialized"] and not rs["using_dummy_stubs"] and fh.state in ("ONLINE", "WAITING")),
     })
 
 threshold_options = [{"label": f"≥ {t}", "value": t} for t in THRESHOLDS]
@@ -6877,12 +7240,24 @@ def update_status(n, theme, _vis=None):
         return html.Span(f"⏳ Waiting for crash log file at {os.path.basename(JSONL_PATH)}...",
                           style={"color": t["subtext"], "fontWeight": "bold"})
 
-    if h.state == "ONLINE":
+    fh_snap = _feed_health.snapshot()
+    if fh_snap.get("consecutive_failures", 0) > 0:
+        err_short = str(fh_snap.get("last_error") or "refresh error")[:90]
+        badge = html.Span(
+            f"🔴 FEED ERR (x{fh_snap['consecutive_failures']} · STALE)",
+            style={"color": t["down"], "fontWeight": "700", "fontSize": "13px"},
+        )
+        extra_err = f" | LastErr: {err_short}"
+    elif h.state == "ONLINE" and not fh_snap.get("stale", False):
         badge = html.Span("🟢 ONLINE", style={"color": t["up"], "fontWeight": "700", "fontSize": "13px"})
+        extra_err = ""
     elif h.state == "BACKOFF":
         badge = html.Span(f"🟠 RETRY ({h.backoff_sec:.1f}s)", style={"color": "#ff9800", "fontWeight": "700", "fontSize": "13px"})
+        extra_err = f" | Err: {str(h.last_error)[:60]}" if h.last_error else ""
     else:
-        badge = html.Span("🟡 STALE", style={"color": t["down"], "fontWeight": "700", "fontSize": "13px"})
+        reason = fh_snap.get("stale_reason") or h.state
+        badge = html.Span(f"🟡 STALE ({reason})", style={"color": t["down"], "fontWeight": "700", "fontSize": "13px"})
+        extra_err = ""
 
     data_clock = "—"
     try:
@@ -6901,7 +7276,7 @@ def update_status(n, theme, _vis=None):
         f"Dedup: {h.dedup_dropped} | ",
         f"Gaps: {gap_cnt} · VolDrop: {vdrop_cnt} | ",
         f"Data: {data_clock} {tz_lbl} ({age_txt}) | ",
-        f"UI: {now.strftime('%H:%M:%S')} {tz_lbl}",
+        f"UI: {now.strftime('%H:%M:%S')} {tz_lbl}{extra_err}",
     ], style={"color": t["text"]})
 
 
@@ -7066,8 +7441,15 @@ def _sync_shtc_and_guardian(df: pd.DataFrame) -> None:
     [Input("interval", "n_intervals"), Input("theme-store", "data"), Input("agm-visibility-store", "data")],
 )
 def update_counters(n, theme, _vis=None):
-    if not _COUNTERS_INFLIGHT_LOCK.acquire(blocking=False):
-        return dash.no_update
+    return _SCHEDULERS["counters"].run_coalesced(
+        _feed_engine.get_version(),
+        lambda _ver: _update_counters_impl(n, theme, _vis),
+        no_update_value=dash.no_update,
+    )
+
+
+def _update_counters_impl(n, theme, _vis=None):
+    t0 = time.monotonic()
     try:
         df = refresh_data()
         last_row_ts = df["timestamp"].iloc[-1] if not df.empty else None
@@ -7110,9 +7492,25 @@ def update_counters(n, theme, _vis=None):
 
         with _cache_lock:
             _callback_cache["update_counters"] = {"key": cache_key, "value": val}
+        _CALLBACK_TELEMETRY.record(
+            "update_counters",
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            input_rows=len(df) if df is not None else 0,
+            rendered_points=len(THRESHOLDS),
+            feed_version=_feed_engine.get_version(),
+            stale=bool(_feed_health.snapshot().get("stale")),
+        )
         return val
-    finally:
-        _COUNTERS_INFLIGHT_LOCK.release()
+    except Exception as exc:
+        traceback.print_exc()
+        _CALLBACK_TELEMETRY.record(
+            "update_counters",
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            feed_version=_feed_engine.get_version(),
+            stale=True,
+            exc=exc,
+        )
+        return dash.no_update
 
 
 @app.callback(
@@ -7362,25 +7760,36 @@ def update_chart(n, threshold, indicators, ma_period, rsi_period, macd_fast, mac
                   vol_compare_mode, drawing_ver, theme, view_mode, _vis, relayout_data):
     if not _view_allows(view_mode, ("all", "chart_focus", "chart_only")):
         return dash.no_update
-    if not _CHART_INFLIGHT_LOCK.acquire(blocking=False):
-        return dash.no_update
-    try:
-        return _update_chart_impl(
+    return _SCHEDULERS["chart"].run_coalesced(
+        _feed_engine.get_version(),
+        lambda _ver: _update_chart_impl(
             n, threshold, indicators, ma_period, rsi_period, macd_fast, macd_slow,
             macd_signal, bb_period, bb_std, vol_ma_period, players_ma_period,
             tracked_ma_period, points_limit, axis_mode, y_scale_mode,
             vol_compare_mode, drawing_ver, theme, relayout_data,
-        )
-    finally:
-        _CHART_INFLIGHT_LOCK.release()
+        ),
+        no_update_value=dash.no_update,
+    )
 
 
 def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fast, macd_slow,
                   macd_signal, bb_period, bb_std, vol_ma_period, players_ma_period,
                   tracked_ma_period, points_limit, axis_mode, y_scale_mode,
                   vol_compare_mode, drawing_ver, theme, relayout_data):
-    # Lazy full-history loading: honor requested points_limit (including 5000+ and All=-1)
-    requested = MAX_ROWS_IN_MEMORY if (points_limit is None or points_limit <= 0) else int(points_limit)
+    _cb_t0 = time.monotonic()
+    # Bounded indicator periods & row requests (DASH-002)
+    ma_period = _clamp_period(ma_period, DEFAULT_MA_PERIOD)
+    rsi_period = _clamp_period(rsi_period, DEFAULT_RSI_PERIOD)
+    macd_fast = _clamp_period(macd_fast, DEFAULT_MACD_FAST)
+    macd_slow = _clamp_period(macd_slow, DEFAULT_MACD_SLOW)
+    macd_signal = _clamp_period(macd_signal, DEFAULT_MACD_SIGNAL)
+    bb_period = _clamp_period(bb_period, DEFAULT_BB_PERIOD)
+    vol_ma_period = _clamp_period(vol_ma_period, DEFAULT_VOL_MA_PERIOD)
+    players_ma_period = _clamp_period(players_ma_period, DEFAULT_PLAYERS_MA_PERIOD)
+    tracked_ma_period = _clamp_period(tracked_ma_period, DEFAULT_TRACKED_MA_PERIOD)
+
+    # Lazy full-history loading: honor requested points_limit capped at MAX_LOADED_ROWS_CAP
+    requested = _clamp_points_limit(points_limit, MAX_LOADED_ROWS_CAP)
     df = refresh_data(requested_rows=requested)
 
     # Also auto-page earlier chunks if user panned left near the start of the loaded window
@@ -7389,7 +7798,7 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
         if x0 is not None and not df.empty and "round_idx" in df.columns:
             try:
                 if float(x0) <= float(df["round_idx"].iloc[0]) + 50:
-                    df = refresh_data(requested_rows=min(MAX_ROWS_IN_MEMORY, len(df) + 4000))
+                    df = refresh_data(requested_rows=min(MAX_LOADED_ROWS_CAP, len(df) + 4000))
             except Exception:
                 pass
 
@@ -7522,9 +7931,9 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
         )
         players_ma_full = compute_moving_average(players_clean, players_ma_period, segment_breaks=seg_breaks) if ("PLAYERS_MA" in indicators and players_ma_period) else None
 
-        # Align indicator arrays to df_display, then apply spike-preserving Min-Max decimation
+        # Align indicator arrays to df_display, then apply bounded spike-preserving Min-Max decimation
         disp_idx = df_display.index
-        keep_pos = decimate_minmax_indices(df_display["crash"].to_numpy(dtype=float), max_points=1800)
+        keep_pos = decimate_minmax_indices(df_display["crash"].to_numpy(dtype=float), max_points=MAX_RENDER_POINTS)
         df_plot = df_display.iloc[keep_pos]
         plot_idx = df_plot.index
 
@@ -7863,15 +8272,46 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
             price_yaxis_kwargs["rangemode"] = "nonnegative"
         fig.update_yaxes(**price_yaxis_kwargs)
 
+        fh_chart = _feed_health.snapshot()
+        if fh_chart.get("stale"):
+            stale_lbl = fh_chart.get("stale_reason") or "stale"
+            fig.add_annotation(
+                text=f"STALE DATA ({stale_lbl})",
+                xref="paper", yref="paper", x=0.01, y=0.99,
+                showarrow=False, font=dict(size=11, color=t["down"]),
+                bgcolor=t["panel_bg"], bordercolor=t["down"], borderwidth=1,
+            )
+
         with _cache_lock:
             _callback_cache["update_chart"] = {"key": cache_key, "value": fig}
+        _est_bytes = min(MAX_CHART_PAYLOAD_BYTES_EST * 2, len(df_plot) * max(1, n_rows) * 160)
+        _CALLBACK_TELEMETRY.record(
+            "update_chart",
+            duration_ms=(time.monotonic() - _cb_t0) * 1000.0,
+            input_rows=len(df),
+            rendered_points=len(df_plot),
+            feed_version=feed_ver,
+            payload_est_bytes=_est_bytes,
+            stale=bool(fh_chart.get("stale")),
+        )
         return fig
 
-    except Exception:
+    except Exception as exc:
         traceback.print_exc()
+        _CALLBACK_TELEMETRY.record(
+            "update_chart",
+            duration_ms=(time.monotonic() - _cb_t0) * 1000.0,
+            input_rows=len(df) if df is not None else 0,
+            rendered_points=0,
+            feed_version=feed_ver,
+            stale=True,
+            exc=exc,
+        )
         fig = go.Figure()
-        fig.add_annotation(text="Error loading chart. Check console logs.",
-                            x=0.5, y=0.5, showarrow=False, font=dict(color=t["down"]))
+        fig.add_annotation(
+            text=f"Error loading chart ({type(exc).__name__}: {str(exc)[:100]}).",
+            x=0.5, y=0.5, showarrow=False, font=dict(color=t["down"]),
+        )
         fig.update_layout(template=t["template"], uirevision="keep",
                            paper_bgcolor=t["panel_bg"], plot_bgcolor=t["panel_bg"],
                            font=dict(color=t["text"]))
@@ -7886,12 +8326,11 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
 def update_stats_callback(n, threshold, theme, view_mode="all"):
     if not _view_allows(view_mode, ("all", "stats_binary")):
         return dash.no_update
-    if not _STATS_INFLIGHT_LOCK.acquire(blocking=False):
-        return dash.no_update
-    try:
-        return _update_stats_impl(n, threshold, theme)
-    finally:
-        _STATS_INFLIGHT_LOCK.release()
+    return _SCHEDULERS["stats"].run_coalesced(
+        _feed_engine.get_version(),
+        lambda _ver: _update_stats_impl(n, threshold, theme),
+        no_update_value=dash.no_update,
+    )
 
 
 def _update_stats_impl(n, threshold, theme):
@@ -7948,12 +8387,11 @@ def _update_stats_impl(n, threshold, theme):
 def update_binary_callback(n, threshold, theme, view_mode="all"):
     if not _view_allows(view_mode, ("all", "stats_binary")):
         return dash.no_update
-    if not _BINARY_INFLIGHT_LOCK.acquire(blocking=False):
-        return dash.no_update
-    try:
-        return _update_binary_impl(n, threshold, theme)
-    finally:
-        _BINARY_INFLIGHT_LOCK.release()
+    return _SCHEDULERS["binary"].run_coalesced(
+        _feed_engine.get_version(),
+        lambda _ver: _update_binary_impl(n, threshold, theme),
+        no_update_value=dash.no_update,
+    )
 
 
 def _update_binary_impl(n, threshold, theme):
@@ -8015,12 +8453,11 @@ def _update_binary_impl(n, threshold, theme):
 def update_advisor_callback(n, threshold, strategy, theme, view_mode="all"):
     if not _view_allows(view_mode, ("all", "advisor")):
         return dash.no_update, dash.no_update
-    if not _ADVISOR_INFLIGHT_LOCK.acquire(blocking=False):
-        return dash.no_update, dash.no_update
-    try:
-        return _update_advisor_impl(n, threshold, strategy, theme)
-    finally:
-        _ADVISOR_INFLIGHT_LOCK.release()
+    return _SCHEDULERS["advisor"].run_coalesced(
+        _feed_engine.get_version(),
+        lambda _ver: _update_advisor_impl(n, threshold, strategy, theme),
+        no_update_value=(dash.no_update, dash.no_update),
+    )
 
 
 def _update_advisor_impl(n, threshold, strategy, theme):

@@ -363,10 +363,79 @@ def check_staleness(sig: dict) -> Tuple[bool, Optional[float]]:
 
 
 _STATE_CACHE_LOCK = threading.Lock()
+_STATE_CACHE_COND = threading.Condition(_STATE_CACHE_LOCK)
 _STATE_CACHE_SIG: Optional[Tuple[Any, ...]] = None
 _STATE_CACHE_AT: float = 0.0
 _STATE_CACHE_BASE: Optional[Dict[str, Any]] = None
 _STATE_CACHE_MAX_TTL_SEC = 0.8
+_STATE_BUILDING: bool = False
+_STATE_BUILD_WAIT_TIMEOUT_SEC = 0.5
+_STATE_BUILD_METRICS: Dict[str, Any] = {
+    "builds": 0,
+    "cache_hits": 0,
+    "single_flight_waits": 0,
+    "single_flight_timeouts": 0,
+    "errors": 0,
+    "last_build_duration_ms": 0.0,
+    "max_build_duration_ms": 0.0,
+    "last_successful_build_ts": None,
+    "last_error": "",
+    "build_in_progress": False,
+}
+
+_SSE_LOCK = threading.Lock()
+_SSE_METRICS: Dict[str, Any] = {
+    "seq": 0,
+    "active_clients": 0,
+    "total_connections": 0,
+    "total_disconnects": 0,
+    "events_emitted": 0,
+    "keepalives_emitted": 0,
+    "resyncs_emitted": 0,
+    "exceptions": 0,
+    "last_loop_ms": 0.0,
+    "max_loop_ms": 0.0,
+    "last_change_ts": None,
+    "last_error": "",
+}
+
+
+def get_state_cache_metrics() -> Dict[str, Any]:
+    with _STATE_CACHE_LOCK:
+        snap = dict(_STATE_BUILD_METRICS)
+        snap["build_in_progress"] = bool(_STATE_BUILDING)
+        snap["has_cached_state"] = _STATE_CACHE_BASE is not None
+        return snap
+
+
+def get_sse_metrics() -> Dict[str, Any]:
+    with _SSE_LOCK:
+        return dict(_SSE_METRICS)
+
+
+def _next_sse_seq() -> int:
+    with _SSE_LOCK:
+        _SSE_METRICS["seq"] += 1
+        return int(_SSE_METRICS["seq"])
+
+
+def _attach_cache_meta(state: Dict[str, Any], *, cache_hit: bool, cache_stale: bool,
+                       stale_reason: str = "", build_in_progress: bool = False) -> Dict[str, Any]:
+    out = dict(state)
+    with _STATE_CACHE_LOCK:
+        last_ok = _STATE_BUILD_METRICS["last_successful_build_ts"]
+        last_dur = _STATE_BUILD_METRICS["last_build_duration_ms"]
+        last_err = _STATE_BUILD_METRICS["last_error"]
+    out["cache_hit"] = bool(cache_hit)
+    out["cache_stale"] = bool(cache_stale)
+    out["build_in_progress"] = bool(build_in_progress)
+    out["last_successful_build_ts"] = last_ok
+    out["last_build_duration_ms"] = last_dur
+    if stale_reason:
+        out["stale_reason"] = stale_reason
+    if last_err and cache_stale:
+        out["build_error"] = last_err
+    return out
 
 
 def _file_sig(path: Optional[str]) -> Tuple[Any, int, int]:
@@ -432,7 +501,8 @@ def _refresh_cached_ages(state: Dict[str, Any], state_path: Optional[str], signa
 
 
 def build_state() -> Dict[str, Any]:
-    global _STATE_CACHE_SIG, _STATE_CACHE_AT, _STATE_CACHE_BASE
+    """Single-flight snapshot builder with bounded peer wait and explicit stale state (DASH-005)."""
+    global _STATE_CACHE_SIG, _STATE_CACHE_AT, _STATE_CACHE_BASE, _STATE_BUILDING
     sim_account.check_midnight_reset()
     state_path = resolve_path(STATE_BASENAME)
     signal_path = resolve_path(SIGNAL_BASENAME)
@@ -444,21 +514,125 @@ def build_state() -> Dict[str, Any]:
         _file_sig(tl_path),
         _file_sig(r_path),
     )
-    now_mono = time.monotonic()
-    with _STATE_CACHE_LOCK:
+
+    def _meta_unlocked(state_obj: Dict[str, Any], *, cache_hit: bool, cache_stale: bool,
+                       stale_reason: str = "", build_in_progress: bool = False) -> Dict[str, Any]:
+        out = dict(state_obj)
+        out["cache_hit"] = bool(cache_hit)
+        out["cache_stale"] = bool(cache_stale)
+        out["build_in_progress"] = bool(build_in_progress)
+        out["last_successful_build_ts"] = _STATE_BUILD_METRICS["last_successful_build_ts"]
+        out["last_build_duration_ms"] = _STATE_BUILD_METRICS["last_build_duration_ms"]
+        if stale_reason:
+            out["stale_reason"] = stale_reason
+        if _STATE_BUILD_METRICS["last_error"] and cache_stale:
+            out["build_error"] = _STATE_BUILD_METRICS["last_error"]
+        return out
+
+    is_builder = False
+    with _STATE_CACHE_COND:
+        now_mono = time.monotonic()
         if (
             _STATE_CACHE_BASE is not None
             and _STATE_CACHE_SIG == sig
             and (now_mono - _STATE_CACHE_AT) < _STATE_CACHE_MAX_TTL_SEC
         ):
-            return _refresh_cached_ages(_STATE_CACHE_BASE, state_path, signal_path)
+            _STATE_BUILD_METRICS["cache_hits"] += 1
+            cached = _STATE_CACHE_BASE
+            return _meta_unlocked(
+                _refresh_cached_ages(cached, state_path, signal_path),
+                cache_hit=True,
+                cache_stale=False,
+                build_in_progress=_STATE_BUILDING,
+            )
 
-    fresh = _build_state_uncached(state_path, signal_path)
-    with _STATE_CACHE_LOCK:
-        _STATE_CACHE_SIG = sig
-        _STATE_CACHE_AT = time.monotonic()
-        _STATE_CACHE_BASE = fresh
-    return fresh
+        if _STATE_BUILDING:
+            _STATE_BUILD_METRICS["single_flight_waits"] += 1
+            deadline = time.monotonic() + _STATE_BUILD_WAIT_TIMEOUT_SEC
+            while _STATE_BUILDING:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _STATE_BUILD_METRICS["single_flight_timeouts"] += 1
+                    if _STATE_CACHE_BASE is not None:
+                        return _meta_unlocked(
+                            _refresh_cached_ages(_STATE_CACHE_BASE, state_path, signal_path),
+                            cache_hit=True,
+                            cache_stale=True,
+                            stale_reason="single_flight_wait_timeout",
+                            build_in_progress=True,
+                        )
+                    return _meta_unlocked(
+                        {
+                            "ok": False,
+                            "data_source": "building",
+                            "signal_fresh": False,
+                            "signal_stale": True,
+                            "status_stale": True,
+                            "timestamp": _utc_now_iso(timespec="seconds"),
+                        },
+                        cache_hit=False,
+                        cache_stale=True,
+                        stale_reason="initial_build_timeout",
+                        build_in_progress=True,
+                    )
+                _STATE_CACHE_COND.wait(timeout=remaining)
+
+            if _STATE_CACHE_BASE is not None:
+                _STATE_BUILD_METRICS["cache_hits"] += 1
+                stale_after_wait = (_STATE_CACHE_SIG != sig)
+                return _meta_unlocked(
+                    _refresh_cached_ages(_STATE_CACHE_BASE, state_path, signal_path),
+                    cache_hit=True,
+                    cache_stale=stale_after_wait,
+                    stale_reason="sig_changed_during_wait" if stale_after_wait else "",
+                    build_in_progress=False,
+                )
+
+        _STATE_BUILDING = True
+        is_builder = True
+
+    t0 = time.monotonic()
+    try:
+        fresh = _build_state_uncached(state_path, signal_path)
+        dur_ms = round(max(0.0, (time.monotonic() - t0) * 1000.0), 3)
+        now_ok = time.time()
+        with _STATE_CACHE_COND:
+            _STATE_CACHE_SIG = sig
+            _STATE_CACHE_AT = time.monotonic()
+            _STATE_CACHE_BASE = fresh
+            _STATE_BUILD_METRICS["builds"] += 1
+            _STATE_BUILD_METRICS["last_build_duration_ms"] = dur_ms
+            if dur_ms > _STATE_BUILD_METRICS["max_build_duration_ms"]:
+                _STATE_BUILD_METRICS["max_build_duration_ms"] = dur_ms
+            _STATE_BUILD_METRICS["last_successful_build_ts"] = now_ok
+            _STATE_BUILD_METRICS["last_error"] = ""
+        return _attach_cache_meta(
+            fresh,
+            cache_hit=False,
+            cache_stale=False,
+            build_in_progress=False,
+        )
+    except Exception as exc:
+        dur_ms = round(max(0.0, (time.monotonic() - t0) * 1000.0), 3)
+        with _STATE_CACHE_COND:
+            _STATE_BUILD_METRICS["errors"] += 1
+            _STATE_BUILD_METRICS["last_build_duration_ms"] = dur_ms
+            _STATE_BUILD_METRICS["last_error"] = f"{type(exc).__name__}: {exc}"[:240]
+            fallback = _STATE_CACHE_BASE
+        if fallback is not None:
+            return _attach_cache_meta(
+                _refresh_cached_ages(fallback, state_path, signal_path),
+                cache_hit=True,
+                cache_stale=True,
+                stale_reason="build_exception",
+                build_in_progress=False,
+            )
+        raise
+    finally:
+        if is_builder:
+            with _STATE_CACHE_COND:
+                _STATE_BUILDING = False
+                _STATE_CACHE_COND.notify_all()
 
 
 def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str]) -> Dict[str, Any]:
@@ -800,12 +974,20 @@ def create_app():
             "round_feed_available": bool(feed_path and os.path.isfile(feed_path)),
             "round_indexing": bool(feed_status.get("counting")),
             "round_total_known": bool(feed_status.get("total_known")),
+            "dist_compiled": bool(has_dist),
+            "state_cache": get_state_cache_metrics(),
+            "sse": get_sse_metrics(),
             "timestamp": _utc_now_iso(),
         })
 
     @app.after_request
     def add_cors_headers(response):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        if request.path == "/api/events" or response.mimetype == "text/event-stream":
+            response.headers["Cache-Control"] = "no-cache, no-transform"
+            response.headers["X-Accel-Buffering"] = "no"
+            response.headers["Connection"] = "keep-alive"
+        else:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["X-Content-Type-Options"] = "nosniff"
         if request.path.startswith(("/login", "/auth/")):
             response.headers["X-Frame-Options"] = "DENY"
@@ -818,34 +1000,38 @@ def create_app():
     def index():
         if has_dist:
             return send_from_directory(dist_dir, "index.html")
-        return """<!DOCTYPE html>
-<html>
+        import html as _html
+        escaped_dist = _html.escape(dist_dir)
+        return f"""<!DOCTYPE html>
+<html lang="en">
 <head>
-    <title>F-35 Tactical Cockpit Dashboard</title>
+    <meta charset="utf-8">
+    <title>F-35 Tactical Cockpit — UI Build Unavailable</title>
     <link rel="icon" type="image/png" href="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png" />
-    <meta http-equiv="refresh" content="2">
     <style>
-        body { background: #0a0e17; color: #00ffcc; font-family: 'Consolas', monospace; padding: 30px; }
-        .card { background: #111927; border: 1px solid #00ffcc; border-radius: 8px; padding: 20px; max-width: 800px; margin: auto; }
-        .brand { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; }
-        .brand img { width: 52px; height: 52px; border-radius: 50%; border: 2px solid #00d4ff; object-fit: cover; }
-        h1 { color: #00ffcc; margin: 0; }
-        .tagline { color: #ff0055; font-weight: bold; }
-        a { color: #00e5ff; text-decoration: none; }
+        body {{ background: #0a0e17; color: #e2e8f0; font-family: 'Segoe UI', system-ui, sans-serif; padding: 32px; margin: 0; }}
+        .card {{ background: #111927; border: 1px solid #f59e0b; border-radius: 10px; padding: 24px; max-width: 780px; margin: auto; }}
+        h1 {{ color: #fbbf24; margin: 0 0 8px; font-size: 20px; }}
+        .status {{ color: #38bdf8; font-weight: 600; }}
+        code {{ background: #020617; border: 1px solid #334155; padding: 2px 6px; border-radius: 4px; color: #67e8f9; }}
+        ul {{ line-height: 1.7; }}
+        a {{ color: #00e5ff; text-decoration: none; }}
+        a:hover {{ text-decoration: underline; }}
     </style>
 </head>
 <body>
     <div class="card">
-        <div class="brand">
-            <img src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png" alt="The Cockpit Badge" />
-            <h1>F-35 TACTICAL COCKPIT DASHBOARD</h1>
-        </div>
-        <p class="tagline">WE LOCK. WE STRIKE. IT NEVER ESCAPES.</p>
-        <p>Telemetry API Server is <strong>ONLINE</strong>.</p>
-        <p>Available Endpoints: <a href="/api/state">/api/state</a> | <a href="/api/debug">/api/debug</a> | <a href="/api/events">/api/events (SSE)</a> | <a href="/api/sessions">/api/sessions</a></p>
+        <h1>Compiled Web UI (dist/) Is Unavailable</h1>
+        <p class="status">Telemetry API server is online, but the compiled React SPA bundle was not found.</p>
+        <p>Expected build directory: <code>{escaped_dist}</code> (missing <code>index.html</code>).</p>
+        <ul>
+            <li>This page does not auto-reload to avoid masking the missing frontend build.</li>
+            <li>Build the frontend bundle with <code>npm run build</code> and reload this page.</li>
+            <li>Diagnostic &amp; API endpoints: <a href="/healthz">/healthz</a> | <a href="/api/state">/api/state</a> | <a href="/api/debug">/api/debug</a> | <a href="/api/events">/api/events (SSE)</a> | <a href="/api/sessions">/api/sessions</a></li>
+        </ul>
     </div>
 </body>
-</html>""", 200, {"Content-Type": "text/html"}
+</html>""", 503, {"Content-Type": "text/html; charset=utf-8"}
 
     @app.route("/api/info")
     @allowed_roles("ceo")
@@ -891,6 +1077,9 @@ def create_app():
             "data_source": sample.get("data_source"),
             "tail_lock_active": bool((sample.get("tail_lock") or {}).get("active")),
             "hunter_state": (sample.get("hunter") or {}).get("state"),
+            "dist_compiled": bool(has_dist),
+            "state_cache": get_state_cache_metrics(),
+            "sse": get_sse_metrics(),
             "search_roots": _expand_search_roots()[:12],
         })
 
@@ -1078,65 +1267,116 @@ def create_app():
 
     @app.route("/api/events")
     def events_stream():
+        last_event_id_raw = (request.headers.get("Last-Event-ID") or "").strip()
+        try:
+            client_last_seq = int(last_event_id_raw) if last_event_id_raw else None
+        except ValueError:
+            client_last_seq = None
+
         def generate() -> Generator[str, None, None]:
             last_sig_time = None
             last_auth_check = 0.0
             last_emit_mono = 0.0
             last_push_key = None
-            while True:
-                try:
-                    now = time.monotonic()
-                    if now - last_auth_check >= 15:
-                        if not current_user():
-                            break
-                        last_auth_check = now
-                    raw_state = build_state()
-                    last_r = raw_state.get("last_round") or {}
-                    sig_raw = raw_state.get("signal") or {}
-                    push_key = (
-                        raw_state.get("data_source"),
-                        raw_state.get("signal_fresh"),
-                        raw_state.get("signal_stale"),
-                        raw_state.get("status_stale"),
-                        sig_raw.get("timestamp"),
-                        sig_raw.get("action"),
-                        raw_state.get("account", {}).get("last_signal"),
-                        raw_state.get("account", {}).get("last_stake"),
-                        raw_state.get("account", {}).get("balance"),
-                        last_r.get("round_number"),
-                        last_r.get("crash_multiplier"),
-                        raw_state.get("total_rounds"),
-                        bool((raw_state.get("tail_lock") or {}).get("active")),
-                        (raw_state.get("hunter") or {}).get("state"),
-                    )
-                    should_emit = (push_key != last_push_key) or ((now - last_emit_mono) >= 2.0)
-                    if should_emit:
-                        payload = _public_telemetry(raw_state)
-                        sig = payload.get("signal") or {}
-                        curr_sig_time = sig.get("timestamp")
-                        if curr_sig_time and curr_sig_time != last_sig_time:
-                            last_sig_time = curr_sig_time
-                            record_blackbox_signal(sig)
-                            action = str(sig.get("action") or "").upper()
-                            panel = _i(sig.get("panel"), 1)
-                            event_id = f"{sig.get('round_number', 0)}_{panel}_{curr_sig_time}"
-                            if action == "WIN":
-                                sim_account.process_win(event_id, _f(sig.get("profit"), 0.0), panel=panel)
-                            elif action == "LOSS":
-                                sim_account.process_loss(event_id, _f(sig.get("stake"), 0.0), panel=panel)
-                            payload["sim_account"] = sim_account.to_dict()
-                        last_push_key = push_key
-                        last_emit_mono = now
-                        yield f"data: {json.dumps(payload)}\n\n"
-                    else:
-                        # Lightweight SSE comment keepalive avoids unnecessary JSON parsing & React renders
-                        yield ": keepalive\n\n"
-                except Exception as e:
-                    yield f"data: {json.dumps({'ok': False, 'error': str(e)})}\n\n"
-                poll_sleep = recommended_poll_interval("cockpit", 0.35, 1.0, 2.0)
-                time.sleep(poll_sleep)
+            needs_resync = True
+            with _SSE_LOCK:
+                _SSE_METRICS["active_clients"] += 1
+                _SSE_METRICS["total_connections"] += 1
+                cur_seq = int(_SSE_METRICS["seq"])
+            try:
+                if client_last_seq is not None and client_last_seq != cur_seq:
+                    needs_resync = True
+                while True:
+                    loop_t0 = time.monotonic()
+                    try:
+                        now = loop_t0
+                        if now - last_auth_check >= 15:
+                            if not current_user():
+                                break
+                            last_auth_check = now
+                        raw_state = build_state()
+                        last_r = raw_state.get("last_round") or {}
+                        sig_raw = raw_state.get("signal") or {}
+                        push_key = (
+                            raw_state.get("data_source"),
+                            raw_state.get("signal_fresh"),
+                            raw_state.get("signal_stale"),
+                            raw_state.get("status_stale"),
+                            raw_state.get("cache_stale"),
+                            sig_raw.get("timestamp"),
+                            sig_raw.get("action"),
+                            raw_state.get("account", {}).get("last_signal"),
+                            raw_state.get("account", {}).get("last_stake"),
+                            raw_state.get("account", {}).get("balance"),
+                            last_r.get("round_number"),
+                            last_r.get("crash_multiplier"),
+                            raw_state.get("total_rounds"),
+                            bool((raw_state.get("tail_lock") or {}).get("active")),
+                            (raw_state.get("hunter") or {}).get("state"),
+                        )
+                        changed = (push_key != last_push_key)
+                        should_emit = needs_resync or changed or ((now - last_emit_mono) >= 2.0)
+                        if should_emit:
+                            payload = _public_telemetry(raw_state)
+                            sig = payload.get("signal") or {}
+                            curr_sig_time = sig.get("timestamp")
+                            if curr_sig_time and curr_sig_time != last_sig_time:
+                                last_sig_time = curr_sig_time
+                                record_blackbox_signal(sig)
+                                action = str(sig.get("action") or "").upper()
+                                panel = _i(sig.get("panel"), 1)
+                                event_id = f"{sig.get('round_number', 0)}_{panel}_{curr_sig_time}"
+                                if action == "WIN":
+                                    sim_account.process_win(event_id, _f(sig.get("profit"), 0.0), panel=panel)
+                                elif action == "LOSS":
+                                    sim_account.process_loss(event_id, _f(sig.get("stake"), 0.0), panel=panel)
+                                payload["sim_account"] = sim_account.to_dict()
+                            seq = _next_sse_seq()
+                            payload["sse_seq"] = seq
+                            payload["sse_event_id"] = str(seq)
+                            payload["sse_resync"] = bool(needs_resync)
+                            last_push_key = push_key
+                            last_emit_mono = now
+                            with _SSE_LOCK:
+                                _SSE_METRICS["events_emitted"] += 1
+                                if needs_resync:
+                                    _SSE_METRICS["resyncs_emitted"] += 1
+                                if changed:
+                                    _SSE_METRICS["last_change_ts"] = time.time()
+                            needs_resync = False
+                            yield f"id: {seq}\ndata: {json.dumps(payload)}\n\n"
+                        else:
+                            with _SSE_LOCK:
+                                _SSE_METRICS["keepalives_emitted"] += 1
+                            yield ": keepalive\n\n"
+                    except Exception as e:
+                        err_seq = _next_sse_seq()
+                        with _SSE_LOCK:
+                            _SSE_METRICS["exceptions"] += 1
+                            _SSE_METRICS["last_error"] = f"{type(e).__name__}: {e}"[:240]
+                        yield f"id: {err_seq}\nevent: error\ndata: {json.dumps({'ok': False, 'error': str(e), 'sse_seq': err_seq})}\n\n"
+                    finally:
+                        loop_ms = round(max(0.0, (time.monotonic() - loop_t0) * 1000.0), 3)
+                        with _SSE_LOCK:
+                            _SSE_METRICS["last_loop_ms"] = loop_ms
+                            if loop_ms > _SSE_METRICS["max_loop_ms"]:
+                                _SSE_METRICS["max_loop_ms"] = loop_ms
+                    poll_sleep = recommended_poll_interval("cockpit", 0.35, 1.0, 2.0)
+                    time.sleep(poll_sleep)
+            finally:
+                with _SSE_LOCK:
+                    _SSE_METRICS["active_clients"] = max(0, int(_SSE_METRICS["active_clients"]) - 1)
+                    _SSE_METRICS["total_disconnects"] += 1
 
-        return Response(stream_with_context(generate()), mimetype="text/event-stream")
+        return Response(
+            stream_with_context(generate()),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     @app.get("/api/security/summary")
     def security_summary():

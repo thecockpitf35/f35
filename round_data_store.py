@@ -66,15 +66,14 @@ class RoundDataStore:
             payload = payload[first_newline + 1:] if first_newline >= 0 else b""
         lines = payload.split(b"\n")
         # A final unterminated record is deliberately withheld until its newline arrives.
-        if lines and lines[-1] == b"":
-            lines.pop()
+        unterminated_bytes = len(lines.pop()) if lines else 0
         for line in lines:
             if not line.strip():
                 continue
             record = self._decode_record(line)
             if record is not None:
                 records.append(record)
-        return list(records), len(records)
+        return list(records), max(0, size - unterminated_bytes)
 
     def _start_count(self, path: str, size: int, generation: int) -> None:
         def count_snapshot() -> None:
@@ -131,10 +130,11 @@ class RoundDataStore:
         self._error = None
         generation = self._generation
         try:
-            seeded, _ = self._tail_from_end(path, size)
+            seeded, complete_offset = self._tail_from_end(path, size)
             self._tail.extend(seeded)
-            # Count only the captured size; later appends are accounted separately.
-            self._start_count(path, size, generation)
+            self._read_offset = complete_offset
+            # Count only bytes up to the last complete newline; unterminated tail is read on next append.
+            self._start_count(path, complete_offset, generation)
         except OSError as exc:
             self._counting = False
             self._error = str(exc)

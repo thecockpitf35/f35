@@ -1,0 +1,38 @@
+{
+  "mode": "offline_stdlib_baseline",
+  "soak_classification": "short_offline_baseline",
+  "duration_sec": 3.06,
+  "clients": 4,
+  "state_requests": 574,
+  "store_ops": 59,
+  "state_latency_ms": {
+    "p50": 0.401,
+    "p95": 1.417,
+    "p99": 2.327
+  },
+  "store_latency_ms": {
+    "p50": 0.658,
+    "p95": 1.376,
+    "p99": 1.704
+  },
+  "cache_metrics": {
+    "builds": 4,
+    "cache_hits": 570,
+    "single_flight_waits": 1,
+    "single_flight_timeouts": 0,
+    "errors": 0,
+    "last_build_duration_ms": 1.451,
+    "max_build_duration_ms": 7.09,
+    "last_successful_build_ts": 1798029263.5093675,
+    "last_error": "",
+    "build_in_progress": false,
+    "has_cached_state": true
+  },
+  "faults_injected": 7,
+  "fault_recoveries": 7,
+  "memory_delta_kb": 687.39,
+  "memory_peak_kb": 739.55,
+  "thread_delta": 0,
+  "errors": 0,
+  "slo_api_state_p95_under_250ms": true
+}
