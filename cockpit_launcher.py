@@ -40,20 +40,25 @@ def _wait_for_port(host: str, port: int, process: subprocess.Popen, label: str, 
     raise TimeoutError(f"{label} did not become available at http://{host}:{port} within {timeout:.0f}s")
 
 
-def _wait_for_health(host: str, port: int, process: subprocess.Popen, label: str, timeout: float = 15.0) -> None:
+def _wait_for_health(host: str, port: int, process: subprocess.Popen, label: str, timeout: float = 30.0) -> None:
     url = f"http://{host}:{port}/healthz"
     deadline = time.monotonic() + timeout
+    last_detail = "no response yet"
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"{label} exited during health check with code {process.returncode}")
         try:
-            with urllib.request.urlopen(url, timeout=1.5) as response:
+            with urllib.request.urlopen(url, timeout=5.0) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if payload.get("status") == "ok":
                 return
-        except Exception:
-            time.sleep(0.25)
-    raise TimeoutError(f"{label} did not pass its health check at {url} within {timeout:.0f}s")
+            integrity = payload.get("data_integrity") or {}
+            err = integrity.get("error") or payload.get("error") or ""
+            last_detail = f"status={payload.get('status')!r}" + (f", error={err}" if err else "")
+        except Exception as exc:
+            last_detail = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.25)
+    raise TimeoutError(f"{label} did not pass its health check at {url} within {timeout:.0f}s ({last_detail})")
 
 
 def _pid_is_running(pid: int) -> bool:

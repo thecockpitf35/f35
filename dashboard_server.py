@@ -1613,6 +1613,11 @@ if __name__ == "__main__":
     print("  Auth: local accounts and roles are enforced across all dashboards")
     print(f"  Project this dashboard on your big screen: http://{host}:{PORT}")
     print("=" * 68)
+    if _db_manager is not None:
+        try:
+            _db_manager.init_db()
+        except Exception as exc:
+            print(f"[DB] Warning: schema initialization failed during startup: {exc}", file=sys.stderr)
     app = create_app()
     if app:
         if host not in ("127.0.0.1", "localhost", "::1"):
