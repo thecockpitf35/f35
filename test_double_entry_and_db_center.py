@@ -750,6 +750,65 @@ class TestScraperSingleWriterArchitecture(unittest.TestCase):
         self.sr._release_instance_lock(lp)
         self.assertFalse(os.path.exists(lp))
 
+    def test_pid_is_alive_windows_does_not_call_os_kill(self):
+        import ctypes
+
+        def _make_fake_kernel32(handle_val, exit_code_val, last_error_val=0):
+            k32 = types.SimpleNamespace()
+
+            class _Fn:
+                def __init__(self, impl):
+                    self._impl = impl
+                    self.argtypes = None
+                    self.restype = None
+
+                def __call__(self, *args):
+                    return self._impl(*args)
+
+            def _open(access, inherit, pid):
+                return handle_val
+
+            def _get_exit(handle, out_ptr):
+                out_ptr._obj.value = exit_code_val
+                return True
+
+            closed = []
+            k32.OpenProcess = _Fn(_open)
+            k32.GetExitCodeProcess = _Fn(_get_exit)
+            k32.CloseHandle = _Fn(lambda h: closed.append(h) or True)
+            k32._closed = closed
+            return k32
+
+        k32_alive = _make_fake_kernel32(handle_val=123, exit_code_val=259)
+        with mock.patch.object(self.sr.os, "name", "nt"), \
+             mock.patch.object(self.sr.os, "kill", side_effect=AssertionError("os.kill must not be called on Windows")), \
+             mock.patch.object(ctypes, "WinDLL", return_value=k32_alive, create=True), \
+             mock.patch.object(ctypes, "get_last_error", return_value=0, create=True):
+            self.assertTrue(self.sr._pid_is_alive(4321))
+        self.assertEqual(k32_alive._closed, [123])
+
+        k32_dead = _make_fake_kernel32(handle_val=456, exit_code_val=0)
+        with mock.patch.object(self.sr.os, "name", "nt"), \
+             mock.patch.object(self.sr.os, "kill", side_effect=AssertionError("os.kill must not be called on Windows")), \
+             mock.patch.object(ctypes, "WinDLL", return_value=k32_dead, create=True), \
+             mock.patch.object(ctypes, "get_last_error", return_value=0, create=True):
+            self.assertFalse(self.sr._pid_is_alive(4321))
+        self.assertEqual(k32_dead._closed, [456])
+
+        k32_denied = _make_fake_kernel32(handle_val=0, exit_code_val=0)
+        with mock.patch.object(self.sr.os, "name", "nt"), \
+             mock.patch.object(self.sr.os, "kill", side_effect=AssertionError("os.kill must not be called on Windows")), \
+             mock.patch.object(ctypes, "WinDLL", return_value=k32_denied, create=True), \
+             mock.patch.object(ctypes, "get_last_error", return_value=5, create=True):
+            self.assertTrue(self.sr._pid_is_alive(4321))
+        self.assertEqual(k32_denied._closed, [])
+
+        with mock.patch.object(self.sr.os, "name", "nt"), \
+             mock.patch.object(self.sr.os, "kill", side_effect=AssertionError("os.kill must not be called on Windows")), \
+             mock.patch.object(ctypes, "WinDLL", return_value=k32_denied, create=True), \
+             mock.patch.object(ctypes, "get_last_error", return_value=87, create=True):
+            self.assertFalse(self.sr._pid_is_alive(4321))
+
 
 class TestDashboardServerIntegrityParity(unittest.TestCase):
     def test_build_state_surfaces_canonical_integrity_and_divergence(self):
