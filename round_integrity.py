@@ -247,6 +247,47 @@ def extract_ws_event(raw: Any) -> Dict[str, Any]:
     return result
 
 
+def _parse_sig_values(sig: str) -> List[float]:
+    if not sig:
+        return []
+    out: List[float] = []
+    for part in str(sig).split("|"):
+        p = part.lower().replace("x", "").strip()
+        if not p:
+            continue
+        try:
+            v = float(p)
+            if 1.0 <= v <= 1_000_000.0:
+                out.append(v)
+        except ValueError:
+            return []
+    return out
+
+
+def is_shifted_payout_sequence(prev_sig: str, curr_sig: str, tol: float = 0.01) -> bool:
+    """
+    Return True ONLY when `curr_sig` (newest-first, pipe-separated) represents a
+    verified forward strip advancement over `prev_sig`: i.e., for some shift >= 1,
+    `curr[shift : shift + overlap]` matches `prev[:overlap]`.
+    Blocks DOM flicker, truncated renders, and node-reference-only re-renders.
+    """
+    prev = _parse_sig_values(prev_sig)
+    curr = _parse_sig_values(curr_sig)
+    if not prev or not curr:
+        return False
+    if len(curr) == len(prev) and all(abs(a - b) <= tol for a, b in zip(curr, prev)):
+        return False
+    for shift in range(1, len(curr)):
+        overlap = min(len(curr) - shift, len(prev))
+        if overlap <= 0:
+            break
+        if len(prev) >= 2 and len(curr) - shift >= 2 and overlap < 2:
+            continue
+        if all(abs(curr[shift + i] - prev[i]) <= tol for i in range(overlap)):
+            return True
+    return False
+
+
 def is_duplicate_crash_event(
     *,
     crash_val: float,
@@ -264,9 +305,10 @@ def is_duplicate_crash_event(
     Authoritative crash deduplication:
       1. If both sides carry a server_round_id, compare ONLY the server_round_id.
          (Allows consecutive identical 1.00x -> 1.00x rounds; blocks stale repeats forever.)
-      2. If a distinct DOM bubble signature shifted (e.g. new <div class="payout"> prepended),
-         treat it as a genuinely new round even if the multiplier matches within 3.5s.
-      3. Otherwise fall back to the legacy (|delta| < 0.005 and elapsed < window_sec) check.
+      2. For same-multiplier bursts within window_sec, bypass dedup ONLY if the payout
+         strip signature genuinely shifted forward (verified via is_shifted_payout_sequence).
+         Bare DOM node replacements, shorter flickers, or mid-strip glitches are rejected.
+      3. Otherwise fall back to the (|delta| < 0.005 and elapsed < window_sec) check.
     """
     sid_old = str(last_server_round_id or "").strip()
     sid_new = str(new_server_round_id or "").strip()
@@ -274,7 +316,8 @@ def is_duplicate_crash_event(
         return sid_old == sid_new
 
     if dom_sig_changed and new_dom_sig and last_dom_sig and new_dom_sig != last_dom_sig:
-        return False
+        if is_shifted_payout_sequence(last_dom_sig, new_dom_sig):
+            return False
 
     if last_dispatched_time is not None and last_dispatched_mult is not None:
         elapsed = (now - last_dispatched_time).total_seconds()

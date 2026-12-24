@@ -46,7 +46,39 @@ try:
 except ImportError:
     Flask = None
 
+try:
+    import db_manager as _db_manager
+except Exception as _db_imp_err:
+    _db_manager = None  # type: ignore[assignment]
+    _DB_IMPORT_ERROR = str(_db_imp_err)
+else:
+    _DB_IMPORT_ERROR = ""
+
 _SCRIPT_DIR = str(PROJECT_ROOT)
+
+
+def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None) -> Dict[str, Any]:
+    """Return authoritative SQLite <-> JSONL integrity telemetry without masking faults."""
+    if _db_manager is None:
+        return {
+            "status": "unavailable",
+            "source_of_truth": "sqlite_db_manager",
+            "error": _DB_IMPORT_ERROR or "db_manager_unavailable",
+            "canonical_rounds": 0,
+            "db_jsonl_in_sync": False,
+            "parity_status": "unavailable",
+        }
+    try:
+        return _db_manager.get_integrity_status(jsonl_path=jsonl_path or resolve_path(ROUNDS_REL))
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "source_of_truth": "sqlite_db_manager",
+            "error": str(exc),
+            "canonical_rounds": 0,
+            "db_jsonl_in_sync": False,
+            "parity_status": "error",
+        }
 
 
 def _load_local_dotenv() -> None:
@@ -228,6 +260,15 @@ def read_json_safe(filepath: Optional[str]) -> Dict[str, Any]:
 
 def read_rounds_with_total(limit: int = 100) -> Tuple[List[dict], int, Optional[str]]:
     path = resolve_path(ROUNDS_REL)
+    if _db_manager is not None:
+        try:
+            integ = _db_manager.get_integrity_status(jsonl_path=path)
+            canon_total = int(integ.get("canonical_rounds") or 0)
+            if canon_total > 0:
+                rows = _db_manager.get_canonical_rounds(limit=limit if limit > 0 else 2500)
+                return rows, canon_total, path
+        except Exception:
+            pass
     if not path or not os.path.isfile(path):
         return [], 0, path
     snapshot = ROUND_DATA_STORE.snapshot(path, limit if limit > 0 else 2500)
@@ -914,12 +955,20 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         account["source"] = data_source
 
     live_status = status if has_live else {}
+    data_integrity = _get_data_integrity_snapshot(resolve_path(ROUNDS_REL))
+    round_feed_source = (
+        "sqlite_db_manager"
+        if int(data_integrity.get("canonical_rounds") or 0) > 0
+        else ("jsonl_fallback" if rounds else "empty")
+    )
     return {
         "ok": True,
         "account": account,
         "sim_account": sim_dict,
         "game": game,
         "data_source": data_source,
+        "round_feed_source": round_feed_source,
+        "data_integrity": data_integrity,
         "signal_source": signal_source,
         "signal_fresh": signal_fresh,
         "signal_stale": sig_stale,
@@ -969,11 +1018,13 @@ def create_app():
     def healthz():
         feed_path = resolve_path(ROUNDS_REL)
         feed_status = round_data_status(feed_path)
+        data_integrity = _get_data_integrity_snapshot(feed_path)
         return jsonify({
-            "status": "ok",
-            "round_feed_available": bool(feed_path and os.path.isfile(feed_path)),
+            "status": "ok" if data_integrity.get("status") != "unavailable" else "degraded",
+            "round_feed_available": bool((data_integrity.get("canonical_rounds") or 0) > 0 or (feed_path and os.path.isfile(feed_path))),
             "round_indexing": bool(feed_status.get("counting")),
             "round_total_known": bool(feed_status.get("total_known")),
+            "data_integrity": data_integrity,
             "dist_compiled": bool(has_dist),
             "state_cache": get_state_cache_metrics(),
             "sse": get_sse_metrics(),
@@ -1075,6 +1126,8 @@ def create_app():
             "fused_signal": sample.get("game", {}).get("last_signal"),
             "signal_source": sample.get("signal_source"),
             "data_source": sample.get("data_source"),
+            "round_feed_source": sample.get("round_feed_source"),
+            "data_integrity": sample.get("data_integrity"),
             "tail_lock_active": bool((sample.get("tail_lock") or {}).get("active")),
             "hunter_state": (sample.get("hunter") or {}).get("state"),
             "dist_compiled": bool(has_dist),
@@ -1125,18 +1178,30 @@ def create_app():
                 crash = float(data.get("crash_multiplier") or data.get("crash") or 1.0)
                 now_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                 new_round = {
-                    "round_number": next_r,
+                    "round_number": data.get("round_number"),
                     "timestamp": now_str,
                     "crash_multiplier": crash,
+                    "crash_detected_source": "manual_test_ingest",
+                    "integrity_status": "SIMULATED",
                     "round_duration_seconds": float(data.get("round_duration_seconds", round(crash * 1.5, 1))),
                     "total_bets_placed": int(data.get("total_bets_placed", 1450)),
                     "bets_won": int(data.get("bets_won", 650 if crash >= 2.0 else 120)),
                     "bets_lost": int(data.get("bets_lost", 800 if crash >= 2.0 else 1330)),
                 }
                 jsonl_path = resolved_jsonl or os.path.join(_SCRIPT_DIR, ROUNDS_REL)
-                os.makedirs(os.path.dirname(jsonl_path), exist_ok=True)
-                with open(jsonl_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(new_round) + "\n")
+                if _db_manager is not None:
+                    res = _db_manager.ingest_round(
+                        new_round,
+                        assign_round_number=not bool(new_round.get("round_number")),
+                        jsonl_mirror_path=jsonl_path,
+                        allow_jsonl_mirror=True,
+                    )
+                    if not res.get("accepted"):
+                        return jsonify({"error": f"Round rejected by DB manager: {res.get('reason')}"}), 409
+                    new_round = res.get("record") or new_round
+                    next_r = res.get("round_number")
+                else:
+                    return jsonify({"error": "db_manager unavailable; refusing unvalidated JSONL write."}), 503
 
                 sig_path = resolve_path(SIGNAL_BASENAME) or os.path.join(_SCRIPT_DIR, SIGNAL_BASENAME)
                 sig_data = {
@@ -1162,14 +1227,22 @@ def create_app():
             limit = 0
         rounds, total_count, resolved_jsonl = read_rounds_with_total(limit=limit)
         feed_status = round_data_status(resolved_jsonl)
+        data_integrity = _get_data_integrity_snapshot(resolved_jsonl)
+        round_feed_source = (
+            "sqlite_db_manager"
+            if int(data_integrity.get("canonical_rounds") or 0) > 0
+            else ("jsonl_fallback" if rounds else "empty")
+        )
         return jsonify({
             "rounds": _public_telemetry(rounds),
             "total": total_count,
-            "totalKnown": feed_status.get("total_known", False),
+            "roundFeedSource": round_feed_source,
+            "dataIntegrity": data_integrity,
+            "totalKnown": bool(round_feed_source == "sqlite_db_manager" or feed_status.get("total_known", False)),
             "indexing": feed_status.get("counting", False),
             "malformedRecords": feed_status.get("malformed", 0),
-            "dataError": bool(feed_status.get("error")),
-            "liveFeedActive": bool(resolved_jsonl and os.path.exists(resolved_jsonl)),
+            "dataError": bool(feed_status.get("error") or data_integrity.get("status") == "degraded"),
+            "liveFeedActive": bool(round_feed_source == "sqlite_db_manager" or (resolved_jsonl and os.path.exists(resolved_jsonl))),
             "timestamp": _utc_now_iso(),
         })
 

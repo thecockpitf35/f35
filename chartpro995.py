@@ -5248,18 +5248,35 @@ server = app.server
 install_auth(server, service_name="analytics", dashboard_port=int(os.environ.get("F35_DASH_PORT", "5000")))
 
 
+def _get_db_integrity_snapshot() -> Dict[str, Any]:
+    try:
+        import db_manager as _dbm
+        return _dbm.get_integrity_status(jsonl_path=str(rounds_path()))
+    except Exception as exc:
+        return {
+            "status": "unavailable",
+            "source_of_truth": "sqlite_db_manager",
+            "error": str(exc),
+            "canonical_rounds": 0,
+            "db_jsonl_in_sync": False,
+            "parity_status": "unavailable",
+        }
+
+
 @server.route("/healthz")
 def healthz():
     from flask import jsonify
     rs = get_render_stack_status()
     fh = _feed_health.snapshot()
-    healthy = bool(rs["initialized"] and not rs["using_dummy_stubs"])
+    di = _get_db_integrity_snapshot()
+    healthy = bool(rs["initialized"] and not rs["using_dummy_stubs"] and di.get("status") != "unavailable")
     return jsonify({
         "status": "ok" if healthy else "degraded",
         "service": "chartpro995",
         "port": int(os.environ.get("CHARTPRO_PORT", "8051")),
         "render_stack": rs,
         "feed_health": fh,
+        "data_integrity": di,
     }), (200 if healthy else 503)
 
 
@@ -5308,11 +5325,13 @@ def _api_boot_status():
     fh = _feed_engine.get_health_fast()
     rh = _feed_health.snapshot()
     rs = get_render_stack_status()
+    di = _get_db_integrity_snapshot()
     net = _NET_GUARDIAN.get_snapshot().to_dict() if _NET_GUARDIAN is not None else {"posture": "NET_GREEN", "score": 100}
     return jsonify({
         "feed_state": fh.state,
         "feed_health": rh,
         "render_stack": rs,
+        "data_integrity": di,
         "callbacks": _CALLBACK_TELEMETRY.snapshot(),
         "schedulers": {k: s.snapshot() for k, s in _SCHEDULERS.items()},
         "loaded_rows": int(fh.loaded_rows or 0),
