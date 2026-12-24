@@ -2,15 +2,18 @@
 """
 strip_tracker.py — Authoritative ordered history-strip tracker for Aviator.
 
-Pure Python stdlib. Compares the newest-first payout strip against the previous
-confirmed strip snapshot using forward suffix/prefix overlap alignment:
+Pure Python stdlib. Combines suffix/prefix overlap alignment with two-poll
+stability confirmation and adaptive strong overlap:
   - Unchanged re-renders / DOM node replacements emit ZERO rounds.
   - Genuine back-to-back identical multipliers (e.g. 1.04x -> 1.04x) are BOTH emitted.
-  - Transient shorter strips, empty frames, malformed text, and stale backward slices
-    are ignored safely without advancing or losing the baseline anchor.
-  - Multi-round reload/reconnect catch-ups emit missing rounds chronologically.
+  - Two-poll stability (`confirm_polls=2`) prevents half-rendered frames from emitting
+    or corrupting the baseline anchor.
+  - Adaptive strong overlap (`min_overlap=8`, `max_compare=20`) prevents false shifts
+    from short repeating patterns when full history strips are visible.
+  - Transient shorter strips, empty frames, malformed/NaN/<1.0 values, and stale
+    backward slices are ignored safely without advancing or losing the baseline anchor.
   - Unmatched jumps require confirmation across consecutive polls before flagging
-    an explicit gap and re-anchoring (so single glitch frames never corrupt state).
+    an explicit gap and re-anchoring.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ MAX_VALID_MULT = 1_000_000.0
 
 
 def normalize_strip(values: Any, max_len: int = 80) -> List[float]:
-    """Convert raw strip items into clean rounded floats (newest first)."""
+    """Convert raw strip items into clean rounded finite floats >= 1.0 (newest first)."""
     if not isinstance(values, (list, tuple)):
         return []
     out: List[float] = []
@@ -84,17 +87,27 @@ class StripTracker:
         *,
         tol: float = 0.005,
         min_anchor: int = 2,
+        min_overlap: Optional[int] = None,
+        max_compare: int = 20,
+        min_strip_len: Optional[int] = None,
+        confirm_polls: int = 1,
         max_strip: int = 80,
         gap_confirm_polls: int = 2,
         allow_reanchor_on_gap: bool = True,
     ) -> None:
         self.tol = float(tol)
         self.min_anchor = max(1, int(min_anchor))
+        self.min_overlap = max(self.min_anchor, int(min_overlap)) if min_overlap is not None else self.min_anchor
+        self.max_compare = max(self.min_overlap, int(max_compare))
+        self.min_strip_len = max(1, int(min_strip_len)) if min_strip_len is not None else 1
+        self.confirm_polls = max(1, int(confirm_polls))
         self.max_strip = max(10, int(max_strip))
         self.gap_confirm_polls = max(1, int(gap_confirm_polls))
         self.allow_reanchor_on_gap = bool(allow_reanchor_on_gap)
 
         self._anchor: List[float] = []
+        self._pending_strip: Optional[List[float]] = None
+        self._pending_hits: int = 0
         self._pending_gap_strip: Optional[List[float]] = None
         self._pending_gap_hits: int = 0
         self.gap_count: int = 0
@@ -117,16 +130,27 @@ class StripTracker:
         if not cleaned:
             return False
         self._anchor = cleaned
-        self._pending_gap_strip = None
-        self._pending_gap_hits = 0
+        self._clear_pending()
+        self._clear_pending_gap()
         return True
+
+    def _clear_pending(self) -> None:
+        self._pending_strip = None
+        self._pending_hits = 0
 
     def _clear_pending_gap(self) -> None:
         self._pending_gap_strip = None
         self._pending_gap_hits = 0
 
+    def _required_overlap(self, available: int, prev_len: int, rem_curr_len: int) -> int:
+        # Adaptive strong overlap: require min_overlap (e.g. 8) when both strips are long
+        # enough, otherwise step down cleanly to min_anchor.
+        if prev_len >= self.min_overlap and rem_curr_len >= self.min_overlap:
+            return self.min_overlap
+        return min(self.min_anchor, prev_len, rem_curr_len)
+
     def _is_unchanged(self, curr: List[float], prev: List[float]) -> bool:
-        overlap = min(len(curr), len(prev))
+        overlap = min(len(curr), len(prev), self.max_compare)
         if overlap <= 0:
             return False
         return _seq_match(curr[:overlap], prev[:overlap], self.tol)
@@ -138,14 +162,11 @@ class StripTracker:
         """
         max_shift = len(curr) - 1
         for shift in range(1, max_shift + 1):
-            overlap = min(len(curr) - shift, len(prev))
+            rem_curr = len(curr) - shift
+            overlap = min(rem_curr, len(prev), self.max_compare)
             if overlap <= 0:
                 break
-            req_overlap = min(self.min_anchor, len(prev), len(curr) - shift)
-            # When the strip has plenty of history, require at least min_anchor (e.g. 2)
-            # matching bubbles so a single repeated 1.00x cannot trigger a false shift.
-            if len(prev) >= self.min_anchor and len(curr) - shift >= self.min_anchor and overlap < self.min_anchor:
-                continue
+            req_overlap = self._required_overlap(overlap, len(prev), rem_curr)
             if overlap < req_overlap:
                 continue
             if _seq_match(curr[shift : shift + overlap], prev[:overlap], self.tol):
@@ -159,8 +180,11 @@ class StripTracker:
         """
         max_back = min(len(prev) - 1, 5)
         for back_shift in range(1, max_back + 1):
-            overlap = min(len(curr), len(prev) - back_shift)
-            req = min(self.min_anchor, len(curr), len(prev) - back_shift)
+            rem_prev = len(prev) - back_shift
+            overlap = min(len(curr), rem_prev, self.max_compare)
+            if overlap <= 0:
+                continue
+            req = min(self.min_anchor, len(curr), rem_prev)
             if overlap < max(1, req):
                 continue
             if len(curr) >= self.min_anchor and overlap < self.min_anchor:
@@ -168,6 +192,20 @@ class StripTracker:
             if _seq_match(curr[:overlap], prev[back_shift : back_shift + overlap], self.tol):
                 return True
         return False
+
+    def _confirm_stability(self, curr: List[float]) -> bool:
+        """Require `confirm_polls` consecutive matching readings before acting on changes."""
+        if self.confirm_polls <= 1:
+            return True
+        if self._pending_strip is not None and len(curr) == len(self._pending_strip) and _seq_match(curr, self._pending_strip, self.tol):
+            self._pending_hits += 1
+        else:
+            self._pending_strip = curr
+            self._pending_hits = 1
+        if self._pending_hits < self.confirm_polls:
+            return False
+        self._clear_pending()
+        return True
 
     def update(self, strip_newest_first: Any) -> Tuple[List[float], bool, Dict[str, Any]]:
         """
@@ -177,43 +215,79 @@ class StripTracker:
           (new_rounds_chronological, gap_detected, info_dict)
 
         info_dict includes:
-          - status: empty | seeded_initial | unchanged | transient_short |
+          - status: empty | transient_short | confirming | seeded_initial | unchanged |
                     advanced | stale_dom_slice | gap_pending | gap
           - event_ids: list of deterministic strip_event_ids aligned with new_rounds_chronological
-          - anchor_head: list of previous anchor head values before advancement
+          - prev_head / curr_head: strip head snapshots
         """
         curr = normalize_strip(strip_newest_first, max_len=self.max_strip)
         if not curr:
             return [], False, {"status": "empty", "event_ids": []}
 
-        # First-ever observation without a seed: anchor without emitting historical bubbles.
+        # Guard against half-rendered pages before even touching pending/baseline state.
+        if len(curr) < self.min_strip_len:
+            return [], False, {
+                "status": "transient_short",
+                "event_ids": [],
+                "curr_len": len(curr),
+                "min_strip_len": self.min_strip_len,
+            }
+
+        # Guard against transient partial DOM renders when a healthy anchor already exists.
+        if self._anchor and len(self._anchor) >= 5 and len(curr) < min(3, len(self._anchor)):
+            return [], False, {
+                "status": "transient_short",
+                "event_ids": [],
+                "curr_len": len(curr),
+                "prev_len": len(self._anchor),
+            }
+
+        # Fast-path: exact match with confirmed anchor requires no confirmation wait.
+        if self._anchor and self._is_unchanged(curr, self._anchor):
+            self._clear_pending()
+            self._clear_pending_gap()
+            if len(curr) > len(self._anchor):
+                self._anchor = curr
+            return [], False, {"status": "unchanged", "event_ids": []}
+
+        # First-ever observation without a seed: confirm stability, then anchor silently.
         if not self._anchor:
+            if not self._confirm_stability(curr):
+                return [], False, {
+                    "status": "confirming",
+                    "event_ids": [],
+                    "confirm_hits": self._pending_hits,
+                    "confirm_needed": self.confirm_polls,
+                }
             self._anchor = curr
             self._clear_pending_gap()
             return [], False, {"status": "seeded_initial", "event_ids": [], "anchor_head": list(curr[:6])}
 
         prev = self._anchor
 
-        # Guard against transient partial DOM renders (e.g., 1-2 bubbles during re-layout).
-        if len(prev) >= 5 and len(curr) < min(3, len(prev)):
+        # Backward slice / flicker where DOM temporarily omitted the top bubble(s).
+        if self._is_stale_backward_slice(curr, prev):
+            self._clear_pending()
+            self._clear_pending_gap()
             return [], False, {
-                "status": "transient_short",
+                "status": "stale_dom_slice",
                 "event_ids": [],
-                "curr_len": len(curr),
-                "prev_len": len(prev),
+                "prev_head": list(prev[:6]),
+                "curr_head": list(curr[:6]),
             }
 
-        # Exact prefix match -> page re-render or no new round.
-        if self._is_unchanged(curr, prev):
-            self._clear_pending_gap()
-            # Grow anchor safely if a longer strip became visible with exact same prefix.
-            if len(curr) > len(prev):
-                self._anchor = curr
-            return [], False, {"status": "unchanged", "event_ids": []}
-
-        # Forward advancement: new bubble(s) prepended at index 0.
+        # Forward advancement: require two-poll stability when confirm_polls > 1.
         match = self._find_forward_shift(curr, prev)
         if match is not None:
+            if not self._confirm_stability(curr):
+                return [], False, {
+                    "status": "confirming",
+                    "event_ids": [],
+                    "confirm_hits": self._pending_hits,
+                    "confirm_needed": self.confirm_polls,
+                    "prev_head": list(prev[:6]),
+                    "curr_head": list(curr[:6]),
+                }
             shift, overlap = match
             new_chrono = list(reversed(curr[:shift]))
             event_ids: List[str] = []
@@ -236,17 +310,8 @@ class StripTracker:
                 "curr_head": list(curr[:6]),
             }
 
-        # Backward slice / flicker where DOM temporarily omitted the top bubble(s).
-        if self._is_stale_backward_slice(curr, prev):
-            self._clear_pending_gap()
-            return [], False, {
-                "status": "stale_dom_slice",
-                "event_ids": [],
-                "prev_head": list(prev[:6]),
-                "curr_head": list(curr[:6]),
-            }
-
         # Unmatched jump — confirm across consecutive polls before flagging gap & re-anchoring.
+        self._clear_pending()
         if self._pending_gap_strip is not None and self._is_unchanged(curr, self._pending_gap_strip):
             self._pending_gap_hits += 1
         else:

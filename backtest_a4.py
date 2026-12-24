@@ -430,6 +430,42 @@ def record_digest(record: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _summarize_round_origins(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    origin_counts: dict[str, int] = {}
+    recovered = 0
+    mult_only = 0
+    try:
+        import db_manager as _dbm  # optional local helper
+        classify = _dbm.classify_round_origin
+    except Exception:
+        classify = None
+    for row in rows:
+        if classify is not None:
+            info = classify(row)
+            origin = str(info["round_origin"])
+            is_rec = bool(info["is_recovered"])
+            tmode = str(info["telemetry_mode"])
+        else:
+            src = str(row.get("crash_detected_source") or row.get("source") or "").strip()
+            is_rec = bool(row.get("is_recovered") or row.get("is_catchup") or "salvage" in src or "catchup" in src or src.startswith("reconciled"))
+            has_tel = any(row.get(k) not in (None, "") for k in ("player_count_peak", "player_count_final", "total_bets_placed"))
+            tmode = "multiplier_only" if not has_tel else "partial"
+            origin = str(row.get("round_origin") or ("RECOVERED_MULT_ONLY" if is_rec else "LIVE_VERIFIED"))
+        row.setdefault("round_origin", origin)
+        row.setdefault("is_recovered", is_rec)
+        row.setdefault("telemetry_mode", tmode)
+        origin_counts[origin] = origin_counts.get(origin, 0) + 1
+        if is_rec:
+            recovered += 1
+        if tmode == "multiplier_only":
+            mult_only += 1
+    return {
+        "recovered_rounds": recovered,
+        "multiplier_only_rounds": mult_only,
+        "origin_counts": origin_counts,
+    }
+
+
 def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"Rounds archive not found: {path}")
@@ -455,7 +491,7 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                 rows.append(obj)
         finally:
             conn.close()
-        return rows, {"source_format": "sqlite", "malformed_json_lines": 0}
+        return rows, {"source_format": "sqlite", "malformed_json_lines": 0, **_summarize_round_origins(rows)}
 
     if suffix == ".json":
         data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
@@ -475,7 +511,7 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                         rows.append({"crash_multiplier": float(item), "_line_no": idx})
                     except (TypeError, ValueError):
                         malformed_lines += 1
-        return rows, {"source_format": "json", "malformed_json_lines": malformed_lines}
+        return rows, {"source_format": "json", "malformed_json_lines": malformed_lines, **_summarize_round_origins(rows)}
 
     with path.open("r", encoding="utf-8-sig", errors="replace") as f:
         for line_no, raw_line in enumerate(f, start=1):
@@ -492,7 +528,7 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                 continue
             obj["_line_no"] = line_no
             rows.append(obj)
-    return rows, {"source_format": "jsonl", "malformed_json_lines": malformed_lines}
+    return rows, {"source_format": "jsonl", "malformed_json_lines": malformed_lines, **_summarize_round_origins(rows)}
 
 
 def load_rounds(path: Path) -> list[dict[str, Any]]:

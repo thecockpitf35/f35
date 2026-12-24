@@ -1753,18 +1753,19 @@ class AviatorScraper:
                     self._round_end_timer.cancel()
                     self._round_end_timer = None
             else:
+                # Missing telemetry MUST stay None (NULL), never fabricated as 0.
                 srv_id = ""
                 ts_start = None
-                duration = 0.0
-                total_win_crash = 0.0
-                total_win_peak = 0.0
+                duration = None
+                total_win_crash = None
+                total_win_peak = None
                 bets_list = []
-                final_pc = 0
-                player_peak = 0
-                player_crash = 0
-                total_bets = 0
-                bets_lost = 0
-                bets_won = 0
+                final_pc = None
+                player_peak = None
+                player_crash = None
+                total_bets = None
+                bets_lost = None
+                bets_won = None
                 raw_bets_last = ""
 
             round_event_id = (
@@ -1777,11 +1778,14 @@ class AviatorScraper:
                 "timestamp": now.strftime("%Y%m%d_%H%M%S"),
                 "round_start_time": _to_utc_iso(ts_start),
                 "round_end_time": _ri_to_utc_iso(now_utc),
-                "round_duration_seconds": round(duration, 2),
+                "round_duration_seconds": round(duration, 2) if duration is not None else None,
                 "crash_multiplier": float(mult),
                 "crash_detected_source": src,
                 "integrity_status": integrity_status,
                 "is_catchup": is_catchup,
+                "round_origin": "RECOVERED_CATCHUP" if is_catchup else "LIVE_VERIFIED",
+                "is_recovered": bool(is_catchup),
+                "telemetry_mode": "multiplier_only" if is_catchup else "full",
                 "strip_event_id": ev_id or None,
                 "strip_anchor": list(prev_head[:8]),
                 "server_round_id": srv_id,
@@ -1790,13 +1794,13 @@ class AviatorScraper:
                 "player_count_at_crash": player_crash,
                 "player_count_final": final_pc,
                 "total_win_peak_kes": total_win_peak,
-                "total_win_at_crash_kes": round(float(total_win_crash or 0.0), 2),
+                "total_win_at_crash_kes": round(float(total_win_crash), 2) if total_win_crash is not None else None,
                 "total_bets_placed": total_bets,
                 "bets_lost": bets_lost,
                 "bets_won": bets_won,
                 "bets_count_raw_last": raw_bets_last,
                 "bets_list_sample": bets_list,
-                "bets_sample_size": len(bets_list),
+                "bets_sample_size": len(bets_list) if not is_catchup else None,
             }
 
             async with self._save_lock:
@@ -1848,7 +1852,14 @@ class AviatorScraper:
         if self._strip_wake_event is None:
             self._strip_wake_event = asyncio.Event()
         seed = self._build_initial_strip_seed()
-        tracker = StripTracker(seed=seed, min_anchor=2, gap_confirm_polls=2)
+        tracker = StripTracker(
+            seed=seed,
+            min_anchor=2,
+            min_overlap=8,
+            max_compare=20,
+            confirm_polls=2,
+            gap_confirm_polls=2,
+        )
         self._strip_tracker = tracker
         if seed:
             logger.info("⚓ [StripTracker] Seeded anchor from canonical DB/history (%d bubbles, head=%s).", len(seed), seed[:5])
@@ -1884,8 +1895,33 @@ class AviatorScraper:
                         self._last_poll_success = datetime.now()
                         new_chrono, gap_detected, info = tracker.update(vals)
                         if info.get("status") == "seeded_initial":
-                            db_manager.record_strip_state(tracker.snapshot(), gap_detected=False)
-                            logger.info("⚓ [StripTracker] Initial strip anchored silently: %s", tracker.snapshot()[:6])
+                            snap_vals = tracker.snapshot()
+                            db_manager.record_strip_state(snap_vals, gap_detected=False)
+                            # Stage startup history-container multipliers into the recovered_rounds holder
+                            # without injecting them as unverified live duplicates into canonical `rounds`.
+                            seed_utc = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+                            head_sig = "|".join(f"{float(v):.2f}" for v in snap_vals[:12])
+                            for pos, mval in enumerate(reversed(snap_vals[:25])):
+                                db_manager.record_recovered_round(
+                                    float(mval),
+                                    round_origin="RECOVERED_STARTUP",
+                                    source="history_strip_startup",
+                                    event_time_utc=seed_utc,
+                                    strip_event_id=f"startup|{seed_utc[:19]}|{pos}|{float(mval):.2f}",
+                                    raw_record={
+                                        "crash_multiplier": float(mval),
+                                        "crash_detected_source": "history_strip_startup",
+                                        "round_origin": "RECOVERED_STARTUP",
+                                        "is_recovered": True,
+                                        "telemetry_mode": "multiplier_only",
+                                        "startup_head": head_sig,
+                                    },
+                                )
+                            rec_stats = db_manager.reconcile_recovered_holder()
+                            logger.info(
+                                "⚓ [StripTracker] Initial strip anchored silently: %s | staged=%d verified=%s",
+                                snap_vals[:6], min(len(snap_vals), 25), rec_stats,
+                            )
                         elif gap_detected:
                             db_manager.record_strip_state(tracker.snapshot(), gap_detected=True, gap_info=info)
                             logger.warning("🚨 [StripTracker] Unmatched history-strip gap detected and recorded: %s", info)

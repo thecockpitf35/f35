@@ -143,8 +143,38 @@ def audit_history_file(path: str, *, quarantine_cap: int = 50) -> Dict[str, Any]
     parse_errors = 0
     total_rows = 0
 
+    origin_counts: Dict[str, int] = {}
+    recovered_rows = 0
+
+    def _note_origin(obj: Dict[str, Any]) -> None:
+        nonlocal recovered_rows
+        explicit = str(obj.get("round_origin") or "").strip().upper()
+        src = str(obj.get("crash_detected_source") or obj.get("source") or "").strip()
+        is_catchup = bool(obj.get("is_catchup") or src.startswith("history_strip_catchup"))
+        is_startup = bool(src in ("startup_salvage", "history_strip_startup", "startup_container") or explicit == "RECOVERED_STARTUP")
+        is_salvage = bool(obj.get("reconciled_gap") or src in ("recovery_salvage", "dom_salvage", "reconciled_interior", "reconciled_tail") or src.startswith("reconciled"))
+        has_tel = any(obj.get(k) not in (None, "") for k in ("player_count_peak", "player_count_final", "total_bets_placed", "bets_won", "bets_lost"))
+        if is_startup:
+            origin = "RECOVERED_STARTUP"
+        elif is_catchup or explicit == "RECOVERED_CATCHUP":
+            origin = "RECOVERED_CATCHUP"
+        elif is_salvage or explicit == "RECOVERED_SALVAGE":
+            origin = "RECOVERED_SALVAGE"
+        elif explicit:
+            origin = explicit
+        elif not has_tel:
+            origin = "RECOVERED_MULT_ONLY"
+        elif not src or src == "legacy_unknown":
+            origin = "LEGACY_UNVERIFIED"
+        else:
+            origin = "LIVE_VERIFIED"
+        origin_counts[origin] = origin_counts.get(origin, 0) + 1
+        if origin.startswith("RECOVERED_") or obj.get("is_recovered"):
+            recovered_rows += 1
+
     if path.endswith((".db", ".sqlite", ".sqlite3")):
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
         try:
             cur = con.cursor()
             cols = [c[1] for c in cur.execute("PRAGMA table_info(rounds);").fetchall()]
@@ -155,17 +185,18 @@ def audit_history_file(path: str, *, quarantine_cap: int = 50) -> Dict[str, Any]
             mult_col = "crash_multiplier" if "crash_multiplier" in cols else ("crash" if "crash" in cols else None)
             if mult_col is None:
                 raise ValueError(f"SQLite 'rounds' table missing multiplier column (cols={cols}).")
-            sel = ", ".join(c if c is not None else "NULL" for c in (id_col, ts_col, mult_col))
-            for idx, row in enumerate(cur.execute(f"SELECT {sel} FROM rounds ORDER BY rowid ASC;"), 1):
+            for idx, row in enumerate(cur.execute("SELECT * FROM rounds ORDER BY rowid ASC;"), 1):
                 total_rows += 1
-                rid = int(row[0]) if row[0] is not None else None
-                ts = str(row[1]) if row[1] is not None else None
-                mult = float(row[2]) if row[2] is not None else None
+                obj = dict(row)
+                rid = int(obj[id_col]) if (id_col and obj.get(id_col) is not None) else None
+                ts = str(obj[ts_col]) if (ts_col and obj.get(ts_col) is not None) else None
+                mult = float(obj[mult_col]) if obj.get(mult_col) is not None else None
+                _note_origin(obj)
                 records.append((idx, rid, ts, mult, None))
         finally:
             con.close()
     else:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             for line_no, raw in enumerate(f, 1):
                 line = raw.strip()
                 if not line:
@@ -184,6 +215,7 @@ def audit_history_file(path: str, *, quarantine_cap: int = 50) -> Dict[str, Any]
                 rid = _extract_round_id(obj)
                 ts = str(obj["timestamp"]) if obj.get("timestamp") is not None else None
                 mult = _extract_multiplier(obj)
+                _note_origin(obj)
                 records.append((line_no, rid, ts, mult, None))
 
     stats = _audit_records(records, quarantine_cap=quarantine_cap)
@@ -196,6 +228,8 @@ def audit_history_file(path: str, *, quarantine_cap: int = 50) -> Dict[str, Any]
         "fabricated_missing_rounds": False,
         "total_rows_read": total_rows,
         "parse_errors": parse_errors,
+        "recovered_rows": recovered_rows,
+        "origin_counts": origin_counts,
         **stats,
     }
 

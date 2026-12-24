@@ -14,6 +14,7 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -111,6 +112,40 @@ class TestStripTracker(unittest.TestCase):
         self.assertEqual(new_r, [])
         self.assertFalse(gap)
         self.assertEqual(info["status"], "seeded_initial")
+
+    def test_confirm_polls_two_blocks_single_frame_glitch(self):
+        t = StripTracker(seed=[1.17, 1.04, 2.30, 5.10], confirm_polls=2)
+        new1, gap1, info1 = t.update([3.40, 1.17, 1.04, 2.30])
+        self.assertEqual(new1, [])
+        self.assertFalse(gap1)
+        self.assertEqual(info1["status"], "confirming")
+        self.assertEqual(t.snapshot(), [1.17, 1.04, 2.30, 5.10])
+
+        # Second identical reading confirms and emits
+        new2, gap2, info2 = t.update([3.40, 1.17, 1.04, 2.30])
+        self.assertFalse(gap2)
+        self.assertEqual(new2, [3.40])
+        self.assertEqual(info2["status"], "advanced")
+
+    def test_strong_min_overlap_rejects_short_pattern_collision(self):
+        base = [1.20, 1.50, 2.10, 3.20, 4.30, 5.40, 6.50, 7.60, 8.70, 9.80]
+        t = StripTracker(seed=base, min_anchor=2, min_overlap=8, max_compare=20)
+        # Shares only the first 2 bubbles [1.20, 1.50], remaining 8 bubbles differ completely
+        colliding = [2.90, 1.20, 1.50, 9.99, 8.88, 7.77, 6.66, 5.55, 4.44, 3.33]
+        new_r, gap, info = t.update(colliding)
+        self.assertEqual(new_r, [])
+        self.assertFalse(gap)
+        self.assertEqual(info["status"], "gap_pending")
+        self.assertEqual(t.snapshot(), base)
+
+    def test_min_strip_len_rejects_half_rendered_frame(self):
+        base = [1.10, 1.20, 1.30, 1.40, 1.50, 1.60, 1.70, 1.80]
+        t = StripTracker(seed=base, min_strip_len=8, confirm_polls=2)
+        new_r, gap, info = t.update([1.10, 1.20, 1.30, 1.40])
+        self.assertEqual(new_r, [])
+        self.assertFalse(gap)
+        self.assertEqual(info["status"], "transient_short")
+        self.assertEqual(t.snapshot(), base)
 
 
 class TestRoundIntegrityDedup(unittest.TestCase):
@@ -334,6 +369,162 @@ class TestDbManagerDataCenter(unittest.TestCase):
         crashes = db_manager.get_recent_crashes(100)
         self.assertEqual(crashes, [1.17, 1.04, 1.04, 1.04])
 
+    def test_harmonize_and_better_round_record(self):
+        raw = {
+            "round_number": 10,
+            "crash_multiplier": "2.35",
+            "timestamp": "20261224_040010",  # Nairobi UTC+3 -> 2026-12-24T01:00:10+00:00
+            "round_start_time": "2026-12-24T01:00:00+00:00",
+            "round_end_time": "2026-12-24T01:00:10+00:00",
+            "player_count_peak": "",
+            "total_bets_placed": "",
+        }
+        harm, missing = db_manager.harmonize_round_record(raw)
+        self.assertIsNone(harm["player_count_peak"])
+        self.assertIsNone(harm["total_bets_placed"])
+        self.assertEqual(harm["round_duration_seconds"], 10.0)
+        self.assertEqual(harm["crash_detected_source"], "legacy_unknown")
+        self.assertEqual(harm["integrity_status"], "LEGACY_UNVERIFIED")
+        self.assertTrue(harm["round_event_id"])
+        self.assertIn("player_count_peak", missing)
+        self.assertIn("crash_detected_source", missing)
+
+        sparse_salvage = {"crash_multiplier": 1.50, "crash_detected_source": "dom_salvage"}
+        rich_obs = {
+            "crash_multiplier": 1.50,
+            "crash_detected_source": "dom_observer",
+            "integrity_status": "LIVE",
+            "player_count_peak": 120,
+            "total_bets_placed": 240,
+        }
+        strip_rec_live = {
+            "crash_multiplier": 1.50,
+            "crash_detected_source": "history_strip",
+            "integrity_status": "LIVE",
+            "player_count_peak": 120,
+            "total_bets_placed": 240,
+        }
+        strip_rec_blank = {"crash_multiplier": 1.50, "crash_detected_source": "history_strip", "integrity_status": "LIVE"}
+        self.assertTrue(db_manager.better_round_record(rich_obs, sparse_salvage))
+        self.assertTrue(db_manager.better_round_record(strip_rec_live, rich_obs))
+        # A blank multiplier-only row must NEVER overwrite a live row with real telemetry!
+        self.assertTrue(db_manager.better_round_record(rich_obs, strip_rec_blank))
+
+    def test_audit_and_clean_jsonl_winner_drop_bom_unreadable_fast_repeats_and_gaps(self):
+        base = datetime(2026, 12, 24, 1, 0, 0, tzinfo=timezone.utc)
+        src = os.path.join(self.tmpdir, "bom_rounds.jsonl")
+        out = os.path.join(self.tmpdir, "bom_cleaned.jsonl")
+        rem = os.path.join(self.tmpdir, "bom_removed.jsonl")
+        unr = os.path.join(self.tmpdir, "bom_unreadable.jsonl")
+        records = [
+            # Line 1: sparse dom_salvage (loser!)
+            {"round_number": 1, "crash_multiplier": 1.42, "crash_detected_source": "dom_salvage", "round_end_time": base.isoformat()},
+            # Line 2: richer dom_observer 1.5s later (winner MUST replace loser in kept!)
+            {
+                "round_number": 2,
+                "crash_multiplier": 1.42,
+                "crash_detected_source": "dom_observer",
+                "integrity_status": "LIVE",
+                "player_count_peak": 88,
+                "round_end_time": (base + timedelta(seconds=1.5)).isoformat(),
+            },
+            # Intentional sequence gap #2 -> #5 (missing 3, 4; MUST NOT fabricate!)
+            {"round_number": 5, "crash_multiplier": 1.00, "crash_detected_source": "history_strip", "strip_event_id": "FAST-1", "round_end_time": (base + timedelta(seconds=10)).isoformat()},
+            {"round_number": 6, "crash_multiplier": 1.00, "crash_detected_source": "history_strip", "strip_event_id": "FAST-2", "round_end_time": (base + timedelta(seconds=12)).isoformat()},
+            # Invalid multiplier -> isolated in unreadable ONLY
+            {"round_number": 7, "crash_multiplier": 0.40, "crash_detected_source": "dom_observer", "round_end_time": (base + timedelta(seconds=20)).isoformat()},
+        ]
+        raw_text = "\ufeff" + "\n".join(json.dumps(r) for r in records) + "\n{BROKEN JSON LINE\n"
+        Path(src).write_text(raw_text, encoding="utf-8")
+
+        rep = db_manager.audit_and_clean_jsonl(
+            input_path=src,
+            output_path=out,
+            removed_path=rem,
+            unreadable_path=unr,
+            window_sec=5.0,
+            mult_tol=0.005,
+            dry_run=False,
+        )
+        self.assertEqual(rep["kept_count"], 3)
+        self.assertEqual(rep["unreadable_count"], 2)
+        self.assertEqual(rep["malformed_count"], 1)
+        self.assertEqual(rep["sequence_gap_count"], 1)
+        self.assertEqual(rep["sequence_gaps"][0]["missing_count"], 2)
+
+        kept = [json.loads(l) for l in Path(out).read_text(encoding="utf-8").splitlines() if l.strip()]
+        removed = [json.loads(l) for l in Path(rem).read_text(encoding="utf-8").splitlines() if l.strip()]
+        unreadable = [json.loads(l) for l in Path(unr).read_text(encoding="utf-8").splitlines() if l.strip()]
+
+        # Winner MUST be kept, loser MUST be in removed!
+        self.assertEqual(kept[0]["crash_detected_source"], "dom_observer")
+        self.assertEqual(kept[0]["player_count_peak"], 88)
+        self.assertEqual(removed[0]["record"]["crash_detected_source"], "dom_salvage")
+        # Both genuine fast 1.00x history_strip rounds survive!
+        self.assertEqual([r["strip_event_id"] for r in kept[1:]], ["FAST-1", "FAST-2"])
+        # Corrupt/invalid lines stay isolated in unreadable.jsonl (never mixed into kept!)
+        self.assertEqual(len(unreadable), 2)
+        self.assertTrue(all(isinstance(r, dict) and r.get("crash_multiplier", 0) >= 1.0 for r in kept))
+
+    def test_clean_database_rounds_dry_run_and_apply_with_mirror_sync(self):
+        base = datetime(2026, 12, 24, 3, 0, 0, tzinfo=timezone.utc)
+        conn = db_manager.get_db_connection()
+        conn.executemany(
+            """INSERT INTO rounds
+               (round_number, timestamp, crash_multiplier, round_start_time, round_end_time,
+                duration, player_count_peak, player_count_final, total_bets_placed,
+                bets_won, bets_lost, source, round_event_id, server_round_id,
+                integrity_status, strip_event_id, strip_anchor, is_catchup)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (1, base.isoformat(), 1.17, base.isoformat(), base.isoformat(), None, "", None, "", None, None, "dom_observer", None, None, "LIVE", None, None, 0),
+                # Leaked near-duplicate dom_observer 1.2s later
+                (2, (base + timedelta(seconds=1.2)).isoformat(), 1.17, None, (base + timedelta(seconds=1.2)).isoformat(), None, None, None, None, None, None, "dom_observer", None, None, "LIVE", None, None, 0),
+                # Corrupt multiplier inserted directly bypassing ingest_round
+                (3, (base + timedelta(seconds=5)).isoformat(), 0.50, None, (base + timedelta(seconds=5)).isoformat(), None, None, None, None, None, None, "dom_observer", None, None, "LIVE", None, None, 0),
+                # Sequence gap: jumps to round_number 6 (missing 4, 5)
+                (6, (base + timedelta(seconds=20)).isoformat(), 2.40, None, (base + timedelta(seconds=20)).isoformat(), None, 50, 40, 100, 30, 70, "history_strip", "EVT-6", None, "LIVE", "STRIP-6", None, 0),
+            ],
+        )
+
+        # Dry-run MUST make zero mutations
+        dry = db_manager.clean_database_rounds(dry_run=True, window_sec=3.5, mult_tol=0.005)
+        self.assertEqual(dry["total_rows"], 4)
+        self.assertEqual(dry["kept_count"], 2)
+        self.assertEqual(dry["removed_count"], 2)
+        self.assertGreaterEqual(dry["harmonized_count"], 1)
+        self.assertEqual(dry["sequence_gap_count"], 1)
+        self.assertEqual(dry["sequence_gaps"][0]["prev_round_number"], 1)
+        self.assertEqual(dry["sequence_gaps"][0]["next_round_number"], 6)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM rounds").fetchone()[0], 4)
+
+        # Apply cleanup with backup + mirror sync
+        applied = db_manager.clean_database_rounds(
+            dry_run=False,
+            window_sec=3.5,
+            mult_tol=0.005,
+            reindex=False,
+            mirror_jsonl_path=self.jsonl_path,
+            backup_dir=self.tmpdir,
+        )
+        self.assertTrue(applied["backup_path"] and os.path.isfile(applied["backup_path"]))
+        self.assertTrue(applied["mirror_synced"])
+        rows = [dict(r) for r in conn.execute("SELECT * FROM rounds ORDER BY round_number").fetchall()]
+        self.assertEqual([r["round_number"] for r in rows], [1, 6])
+        self.assertIsNone(rows[0]["player_count_peak"])  # "" harmonized -> NULL
+        self.assertTrue(rows[0]["round_event_id"])
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM round_quarantine").fetchone()[0], 2)
+        audit_types = [r[0] for r in conn.execute("SELECT event_type FROM round_integrity_audit").fetchall()]
+        self.assertIn("DB_CLEANUP", audit_types)
+        self.assertIn("SEQUENCE_GAP", audit_types)
+
+        st = db_manager.get_integrity_status(self.jsonl_path)
+        self.assertEqual(st["parity_status"], "in_sync")
+        self.assertEqual(st["canonical_rounds"], 2)
+        self.assertEqual(st["jsonl_count"], 2)
+        self.assertEqual(st["sequence_gaps_recorded"], 1)
+        self.assertTrue(st["last_cleanup_utc"])
+
 
 class TestCleanRoundsLogCLI(unittest.TestCase):
     def test_dry_run_and_write_preserve_original(self):
@@ -376,6 +567,75 @@ class TestCleanRoundsLogCLI(unittest.TestCase):
             self.assertEqual(len(kept), 4)
             self.assertEqual(len(removed), 2)
             self.assertTrue(all(r["writer_pair"] == "dom_observer -> dom_observer" for r in removed))
+
+    def test_apply_in_place_creates_backup_and_isolates_unreadable(self):
+        with tempfile.TemporaryDirectory(prefix="f35_apply_") as td:
+            src = os.path.join(td, "all_rounds.jsonl")
+            base = datetime(2026, 12, 24, 2, 0, 0, tzinfo=timezone.utc)
+            content = "\n".join([
+                json.dumps({"round_number": 1, "crash_multiplier": 1.25, "crash_detected_source": "dom_observer", "round_end_time": base.isoformat()}),
+                json.dumps({"round_number": 2, "crash_multiplier": 1.25, "crash_detected_source": "dom_observer", "round_end_time": (base + timedelta(seconds=1)).isoformat()}),
+                "{CORRUPT",
+            ]) + "\n"
+            Path(src).write_text(content, encoding="utf-8")
+
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "clean_rounds_log.py"), "--input", src, "--time-window", "5", "--apply"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Backup saved:", proc.stdout)
+            backups = [f for f in os.listdir(td) if "backup_" in f]
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(Path(os.path.join(td, backups[0])).read_text(encoding="utf-8"), content)
+            cleaned = [json.loads(l) for l in Path(src).read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(cleaned), 1)
+            unr_path = f"{src}.unreadable.jsonl"
+            self.assertTrue(os.path.isfile(unr_path))
+            self.assertIn("{CORRUPT", Path(unr_path).read_text(encoding="utf-8"))
+
+    def test_clean_db_apply_and_sync_mirror_cli(self):
+        with tempfile.TemporaryDirectory(prefix="f35_cli_db_") as td:
+            db_file = os.path.join(td, "aviator_data.db")
+            jsonl_file = os.path.join(td, "all_rounds.jsonl")
+            base = datetime(2026, 12, 24, 4, 0, 0, tzinfo=timezone.utc)
+            orig_db = db_manager.get_db_path()
+            os.environ["F35_DISABLE_AUTO_REBUILD"] = "1"
+            try:
+                db_manager.set_db_path(db_file, initialize=True)
+                conn = db_manager.get_db_connection()
+                conn.executemany(
+                    """INSERT INTO rounds
+                       (round_number, timestamp, crash_multiplier, round_end_time, source, integrity_status)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    [
+                        (1, base.isoformat(), 1.55, base.isoformat(), "dom_observer", "LIVE"),
+                        (2, (base + timedelta(seconds=1)).isoformat(), 1.55, (base + timedelta(seconds=1)).isoformat(), "dom_observer", "LIVE"),
+                        (5, (base + timedelta(seconds=18)).isoformat(), 3.10, (base + timedelta(seconds=18)).isoformat(), "history_strip", "LIVE"),
+                    ],
+                )
+            finally:
+                db_manager.set_db_path(orig_db, initialize=False)
+
+            proc_dry = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "clean_rounds_log.py"), "--clean-db", "--db-path", db_file],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("DRY-RUN", proc_dry.stdout)
+            self.assertIn("Sequence gaps:    1", proc_dry.stdout)
+
+            proc_apply = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "clean_rounds_log.py"),
+                    "--clean-db", "--db-path", db_file, "--input", jsonl_file,
+                    "--apply-db", "--sync-mirror", "--backup-dir", td,
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("Parity status:    in_sync", proc_apply.stdout)
+            lines = [json.loads(l) for l in Path(jsonl_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+            # Rows 1 and 2 tie on source/status/completeness -> newer timestamp (row 2) wins cleanly
+            self.assertEqual([r["round_number"] for r in lines], [2, 5])
+
 
 
 class TestScraperSingleWriterArchitecture(unittest.TestCase):
@@ -470,6 +730,11 @@ class TestScraperSingleWriterArchitecture(unittest.TestCase):
         self.assertEqual([r["crash_multiplier"] for r in rows], [1.00, 1.00, 1.50, 3.20, 1.12])
         self.assertTrue(all(r["source"] == "history_strip_catchup" for r in rows[2:]))
         self.assertTrue(all(r["is_catchup"] == 1 for r in rows[2:]))
+        self.assertTrue(all(r["round_origin"] == "RECOVERED_CATCHUP" for r in rows[2:]))
+        self.assertTrue(all(r["is_recovered"] == 1 for r in rows[2:]))
+        self.assertTrue(all(r["telemetry_mode"] == "multiplier_only" for r in rows[2:]))
+        self.assertTrue(all(r["player_count_peak"] is None for r in rows[2:]))
+        self.assertTrue(all(r["total_bets_placed"] is None for r in rows[2:]))
 
     def test_single_instance_lockfile(self):
         lp = os.path.join(self.tmpdir, "scraper.lock")
@@ -536,6 +801,173 @@ class TestDashboardServerIntegrityParity(unittest.TestCase):
                 else:
                     sys.modules["flask"] = orig_flask
                 db_manager.set_db_path(orig_db, initialize=False)
+
+
+class TestRecoveredRoundsHolderAndProvenance(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="f35_rec_holder_")
+        self.db_path = os.path.join(self.tmpdir, "rec.db")
+        self.jsonl_path = os.path.join(self.tmpdir, "all_rounds.jsonl")
+        self._orig_db = db_manager.get_db_path()
+        os.environ["F35_DISABLE_AUTO_REBUILD"] = "1"
+        db_manager.set_db_path(self.db_path, initialize=True)
+
+    def tearDown(self):
+        db_manager.set_db_path(self._orig_db, initialize=False)
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_classify_round_origin_and_live_beats_recovered(self):
+        live = {
+            "crash_multiplier": 2.40,
+            "crash_detected_source": "history_strip",
+            "round_start_time": "2026-12-24T01:00:00+00:00",
+            "round_duration_seconds": 8.4,
+            "player_count_peak": 120,
+            "player_count_final": 100,
+            "total_bets_placed": 210,
+            "bets_won": 80,
+            "bets_lost": 130,
+        }
+        startup = {"crash_multiplier": 2.40, "crash_detected_source": "history_strip_startup"}
+        legacy_zero_catchup = {
+            "crash_multiplier": 1.85,
+            "crash_detected_source": "history_strip_catchup",
+            "is_catchup": True,
+            "player_count_peak": 0,
+            "player_count_final": 0,
+            "total_bets_placed": 0,
+            "round_duration_seconds": 0.0,
+        }
+        blank_legacy = {"crash_multiplier": 3.10, "crash_detected_source": "dom_observer"}
+
+        c_live = db_manager.classify_round_origin(live)
+        c_start = db_manager.classify_round_origin(startup)
+        c_catch = db_manager.classify_round_origin(legacy_zero_catchup)
+        c_blank = db_manager.classify_round_origin(blank_legacy)
+
+        self.assertEqual(c_live["round_origin"], "LIVE_VERIFIED")
+        self.assertFalse(c_live["is_recovered"])
+        self.assertEqual(c_live["telemetry_mode"], "full")
+        self.assertTrue(c_live["telemetry_eligible"])
+
+        self.assertEqual(c_start["round_origin"], "RECOVERED_STARTUP")
+        self.assertTrue(c_start["is_recovered"])
+        self.assertEqual(c_start["telemetry_mode"], "multiplier_only")
+        self.assertTrue(c_start["backtest_eligible"])
+        self.assertFalse(c_start["telemetry_eligible"])
+
+        self.assertEqual(c_catch["round_origin"], "RECOVERED_CATCHUP")
+        self.assertTrue(c_catch["is_recovered"])
+        self.assertEqual(c_catch["telemetry_mode"], "multiplier_only")
+        self.assertFalse(c_catch["telemetry_eligible"])
+
+        self.assertEqual(c_blank["round_origin"], "RECOVERED_MULT_ONLY")
+        self.assertTrue(c_blank["is_recovered"])
+        self.assertEqual(c_blank["telemetry_mode"], "multiplier_only")
+
+        # Live verified round MUST always beat blank recovered/catch-up row!
+        self.assertTrue(db_manager.better_round_record(live, startup))
+        self.assertTrue(db_manager.better_round_record(live, legacy_zero_catchup))
+
+    def test_holder_staging_auto_verification_and_reconcile_cli(self):
+        t0 = datetime(2026, 12, 24, 5, 0, 0, tzinfo=timezone.utc)
+        # 1. Stage two startup history-container multipliers (PENDING in holder)
+        self.assertTrue(
+            db_manager.record_recovered_round(
+                2.45,
+                round_origin="RECOVERED_STARTUP",
+                source="history_strip_startup",
+                event_time_utc=t0.isoformat(),
+                strip_event_id="startup|1|2.45",
+            )
+        )
+        # Duplicate staging with same strip_event_id is idempotent
+        self.assertFalse(
+            db_manager.record_recovered_round(
+                2.45,
+                round_origin="RECOVERED_STARTUP",
+                source="history_strip_startup",
+                event_time_utc=t0.isoformat(),
+                strip_event_id="startup|1|2.45",
+            )
+        )
+        self.assertTrue(
+            db_manager.record_recovered_round(
+                3.80,
+                round_origin="RECOVERED_STARTUP",
+                source="history_strip_startup",
+                event_time_utc=(t0 + timedelta(seconds=120)).isoformat(),
+                strip_event_id="startup|2|3.80",
+            )
+        )
+        st_before = db_manager.get_integrity_status(self.jsonl_path)
+        self.assertEqual(st_before["recovered_holder_total"], 2)
+        self.assertEqual(st_before["recovered_holder_pending"], 2)
+
+        # 2. Live round commits 2.45x within 3s -> automatically marks holder entry SUPERSEDED_BY_LIVE
+        res_live = db_manager.ingest_round(
+            {
+                "crash_multiplier": 2.45,
+                "crash_detected_source": "history_strip",
+                "round_start_time": (t0 - timedelta(seconds=6)).isoformat(),
+                "round_end_time": (t0 + timedelta(seconds=3)).isoformat(),
+                "round_duration_seconds": 9.0,
+                "player_count_peak": 140,
+                "player_count_final": 120,
+                "total_bets_placed": 260,
+                "bets_won": 100,
+                "bets_lost": 160,
+                "strip_event_id": "LIVE-245",
+            },
+            assign_round_number=True,
+            jsonl_mirror_path=self.jsonl_path,
+            allow_jsonl_mirror=True,
+        )
+        self.assertTrue(res_live["accepted"])
+        self.assertEqual(res_live["record"]["round_origin"], "LIVE_VERIFIED")
+        self.assertFalse(res_live["record"]["is_recovered"])
+
+        superseded = db_manager.get_recovered_rounds(status="SUPERSEDED_BY_LIVE")
+        self.assertEqual(len(superseded), 1)
+        self.assertEqual(superseded[0]["matched_round_number"], 1)
+
+        # 3. Catch-up multiplier-only round enters rounds AND links into recovered_rounds as CANONICAL_RECOVERED
+        res_cat = db_manager.ingest_round(
+            {
+                "crash_multiplier": 1.60,
+                "crash_detected_source": "history_strip_catchup",
+                "is_catchup": True,
+                "round_end_time": (t0 + timedelta(seconds=30)).isoformat(),
+                "strip_event_id": "CATCH-160",
+            },
+            assign_round_number=True,
+            jsonl_mirror_path=self.jsonl_path,
+            allow_jsonl_mirror=True,
+        )
+        self.assertTrue(res_cat["accepted"])
+        self.assertEqual(res_cat["record"]["round_origin"], "RECOVERED_CATCHUP")
+        self.assertTrue(res_cat["record"]["is_recovered"])
+        self.assertEqual(res_cat["record"]["telemetry_mode"], "multiplier_only")
+
+        # 4. Verify CLI --reconcile-recovered works cleanly
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "clean_rounds_log.py"), "--db-path", self.db_path, "--reconcile-recovered"],
+            capture_output=True, text=True, check=True,
+        )
+        self.assertIn("Recovered Rounds Holder Verification", proc.stdout)
+        self.assertIn("pending=1", proc.stdout)  # 3.80x remains pending until seen
+
+        # 5. Verify full_history_audit & backtest_a4 surface recovered counts cleanly
+        import full_history_audit as fha
+        import backtest_a4 as ba4
+        audit = fha.audit_history_file(self.db_path)
+        self.assertEqual(audit["recovered_rows"], 1)
+        self.assertEqual(audit["origin_counts"].get("RECOVERED_CATCHUP"), 1)
+        rows_b, stats_b = ba4.load_rounds_with_stats(Path(self.db_path))
+        self.assertEqual(len(rows_b), 2)
+        self.assertEqual(stats_b["recovered_rounds"], 1)
+        self.assertEqual(stats_b["multiplier_only_rounds"], 1)
+        self.assertEqual(stats_b["origin_counts"].get("LIVE_VERIFIED"), 1)
 
 
 if __name__ == "__main__":
