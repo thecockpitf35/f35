@@ -372,17 +372,96 @@ def load_dotenv_manually(filepath=".env"):
 load_dotenv_manually()
 load_dotenv_manually(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
+# Optional Windows/System TLS trust store injection (matches f35_telegram_broadcaster.py
+# and requirements.txt truststore>=0.9.0) so urllib calls to api.telegram.org work on
+# systems whose Python CA bundle fails TLS verification.
+_TRUSTSTORE_ACTIVE = False
+try:
+    import truststore as _truststore
+    _truststore.inject_into_ssl()
+    _TRUSTSTORE_ACTIVE = True
+except Exception:
+    _TRUSTSTORE_ACTIVE = False
+
+_TG_DIAG_CACHE: Dict[str, Any] = {"sig": None, "last_alert_skip_ts": 0.0, "last_net_err_ts": 0.0}
+
+try:
+    from telegram_pipeline import (
+        CommandLane,
+        IncomingCommand,
+        OutboundPriority,
+        TelegramCommandPipeline,
+        TelegramOutboundDispatcher,
+        classify_command,
+    )
+except Exception:
+    CommandLane = None  # type: ignore
+    IncomingCommand = None  # type: ignore
+    OutboundPriority = None  # type: ignore
+    TelegramCommandPipeline = None  # type: ignore
+    TelegramOutboundDispatcher = None  # type: ignore
+    classify_command = None  # type: ignore
+
+
+def _redact_telegram_secret(text: Any, token: str = "") -> str:
+    """Strip bot tokens from error/log strings before printing."""
+    s = str(text or "")
+    if token:
+        s = s.replace(token, "<redacted_token>")
+    s = re.sub(r"\bbot\d+:[A-Za-z0-9_-]{8,}\b", "bot<redacted>", s)
+    s = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{10,}\b", "<redacted_token>", s)
+    return s
+
+
+def _normalize_telegram_id_list(raw: Any) -> List[str]:
+    """Safely normalize admin_user_ids / allowed_chat_ids from YAML list, int, comma-string, or None."""
+    if raw is None:
+        return []
+    items: List[Any]
+    if isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    elif isinstance(raw, str):
+        items = [part.strip() for part in raw.split(",")]
+    else:
+        items = [raw]
+    out: List[str] = []
+    for item in items:
+        cid = _sanitize_telegram_chat_id(item)
+        if cid and cid not in out:
+            out.append(cid)
+    return out
+
+
+def _is_telegram_markdown_error(desc: str) -> bool:
+    dl = str(desc or "").lower()
+    return any(k in dl for k in ("can't parse", "parse entities", "unmatched", "entity"))
+
+
+def _telegram_token_rejection_reason(raw: Any) -> str:
+    """Return a non-secret explanation if a token is malformed, or '' if empty/valid."""
+    if raw is None:
+        return ""
+    tok = str(raw).strip().strip('"').strip("'").replace("\\", "").strip()
+    if not tok:
+        return ""
+    if tok.lower() in ("dummy", "placeholder", "none", "null", "your_bot_token", "changeme"):
+        return "placeholder_value"
+    if ":" not in tok:
+        return "missing_colon"
+    bot_id, secret = tok.split(":", 1)
+    if not bot_id.isdigit():
+        return "bot_id_not_numeric"
+    if len(secret.strip()) < 10:
+        return "secret_too_short"
+    return ""
+
+
 def _sanitize_telegram_token(raw: Any) -> str:
     """Cleanly validate and normalize a Telegram Bot API token (<bot_id>:<secret>)."""
     if raw is None:
         return ""
     tok = str(raw).strip().strip('"').strip("'").replace("\\", "").strip()
-    if not tok or tok.lower() in ("dummy", "placeholder", "none", "null", "your_bot_token", "changeme"):
-        return ""
-    if ":" not in tok:
-        return ""
-    bot_id, secret = tok.split(":", 1)
-    if not bot_id.isdigit() or len(secret.strip()) < 10:
+    if _telegram_token_rejection_reason(tok):
         return ""
     return tok
 
@@ -399,12 +478,12 @@ def _sanitize_telegram_chat_id(raw: Any) -> str:
 # Helper function for asynchronous Telegram API calls using urllib inside an executor
 def send_telegram_request(token, method, data=None):
     url = f"https://api.telegram.org/bot{token}/{method}"
+    _log = logging.getLogger("AviatorBettingManager")
     try:
         if data is not None:
             # Check for large text payload and split if necessary (Telegram limit is 4096)
             text_payload = data.get("text")
             if method == "sendMessage" and isinstance(text_payload, str) and len(text_payload) > 3900:
-                # Send first chunk and recursively/iteratively send remaining chunks
                 chunks = []
                 remaining = text_payload
                 while len(remaining) > 3800:
@@ -426,15 +505,26 @@ def send_telegram_request(token, method, data=None):
                         with urllib.request.urlopen(req, timeout=10) as response:
                             last_res = json.loads(response.read().decode("utf-8"))
                     except urllib.error.HTTPError as he:
-                        # If Markdown entity error, retry chunk as plain text
+                        err_body = ""
+                        err_json = None
                         try:
-                            chunk_data.pop("parse_mode", None)
-                            req_data = json.dumps(chunk_data).encode("utf-8")
-                            req = urllib.request.Request(url, data=req_data, headers={"Content-Type": "application/json"}, method="POST")
-                            with urllib.request.urlopen(req, timeout=10) as retry_resp:
-                                last_res = json.loads(retry_resp.read().decode("utf-8"))
+                            err_body = he.read().decode("utf-8", errors="replace")
+                            err_json = json.loads(err_body)
                         except Exception:
                             pass
+                        desc = (err_json or {}).get("description", err_body or he.reason)
+                        if he.code == 400 and chunk_data.get("parse_mode") and _is_telegram_markdown_error(desc):
+                            try:
+                                chunk_data.pop("parse_mode", None)
+                                req_data = json.dumps(chunk_data).encode("utf-8")
+                                req = urllib.request.Request(url, data=req_data, headers={"Content-Type": "application/json"}, method="POST")
+                                with urllib.request.urlopen(req, timeout=10) as retry_resp:
+                                    last_res = json.loads(retry_resp.read().decode("utf-8"))
+                                    continue
+                            except Exception as retry_err:
+                                _log.warning(f"⚠️ Telegram chunk plaintext retry failed ({method}): {_redact_telegram_secret(retry_err, token)}")
+                        _log.warning(f"⚠️ Telegram chunk HTTP {he.code} ({method}): {_redact_telegram_secret(desc, token)}")
+                        last_res = err_json if isinstance(err_json, dict) else {"ok": False, "error_code": he.code, "description": _redact_telegram_secret(desc, token)}
                 return last_res
 
             headers = {"Content-Type": "application/json"}
@@ -442,35 +532,56 @@ def send_telegram_request(token, method, data=None):
             req = urllib.request.Request(url, data=req_data, headers=headers, method="POST")
         else:
             req = urllib.request.Request(url, method="GET")
-        
+
         with urllib.request.urlopen(req, timeout=10) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as he:
+        err_body = ""
+        err_json = None
         try:
-            err_body = he.read().decode("utf-8")
-            # If Markdown parsing failed, retry without parse_mode (plaintext fallback)
-            if data and isinstance(data, dict) and data.get("parse_mode"):
-                try:
-                    fallback_data = dict(data)
-                    fallback_data.pop("parse_mode", None)
-                    fb_req = urllib.request.Request(
-                        url,
-                        data=json.dumps(fallback_data).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST"
-                    )
-                    with urllib.request.urlopen(fb_req, timeout=10) as fb_resp:
-                        return json.loads(fb_resp.read().decode("utf-8"))
-                except Exception:
-                    pass
-            return json.loads(err_body)
+            err_body = he.read().decode("utf-8", errors="replace")
+            err_json = json.loads(err_body)
         except Exception:
-            return None
+            pass
+        desc = (err_json or {}).get("description", err_body or he.reason)
+        # Only strip parse_mode and retry on HTTP 400 entity/Markdown parse errors
+        # (never double-send on 401/403/404/429).
+        if (
+            he.code == 400
+            and data
+            and isinstance(data, dict)
+            and data.get("parse_mode")
+            and _is_telegram_markdown_error(desc)
+        ):
+            try:
+                fallback_data = dict(data)
+                fallback_data.pop("parse_mode", None)
+                fb_req = urllib.request.Request(
+                    url,
+                    data=json.dumps(fallback_data).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
+                with urllib.request.urlopen(fb_req, timeout=10) as fb_resp:
+                    return json.loads(fb_resp.read().decode("utf-8"))
+            except Exception as fb_err:
+                _log.warning(f"⚠️ Telegram plaintext fallback failed ({method}): {_redact_telegram_secret(fb_err, token)}")
+        if isinstance(err_json, dict):
+            return err_json
+        safe_desc = _redact_telegram_secret(desc, token)
+        _log.warning(f"⚠️ Telegram HTTP {he.code} ({method}): {safe_desc}")
+        return {"ok": False, "error_code": he.code, "description": safe_desc}
     except Exception as e:
-        return None
+        safe_err = f"{type(e).__name__}: {_redact_telegram_secret(e, token)}"
+        now_t = time.time()
+        if now_t - float(_TG_DIAG_CACHE.get("last_net_err_ts", 0.0)) >= 30.0:
+            _TG_DIAG_CACHE["last_net_err_ts"] = now_t
+            _log.warning(f"⚠️ Telegram request transport error ({method}, truststore={_TRUSTSTORE_ACTIVE}): {safe_err}")
+        return {"ok": False, "error_code": 0, "description": safe_err, "transport_error": True}
+
 
 async def async_telegram_request(token, method, data=None):
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, send_telegram_request, token, method, data)
 
 # Import AGMEngine directly from the analyzer to reuse the math/strategy
@@ -1335,9 +1446,6 @@ class BettingManager:
             if loop and loop.is_running():
                 self.ensure_telegram_bots_running()
                 self.register_f35_realtime_broadcast()
-                self.telegram_hourly_task = asyncio.create_task(self.telegram_hourly_loop())
-                self.daily_summary_task = asyncio.create_task(self.send_daily_summary())
-                self.auto_backtest_task = asyncio.create_task(self.auto_backtest_loop())
 
                 # Spawn Health Server if enabled
                 if self.enable_health_server:
@@ -1364,6 +1472,16 @@ class BettingManager:
                 task.cancel()
         if self.health_server:
             await self.health_server.stop()
+        if getattr(self, "_tg_pipeline", None) is not None:
+            try:
+                await self._tg_pipeline.stop()
+            except Exception:
+                pass
+        if getattr(self, "_tg_outbound", None) is not None:
+            try:
+                await self._tg_outbound.stop()
+            except Exception:
+                pass
         self._save_prediction_ledger()
 
     def validate_startup_config(self, *, block_on_errors: bool = True) -> dict:
@@ -11178,39 +11296,117 @@ class BettingManager:
         Returns (token, chat_id, enabled) for the primary telegram bot.
         Intelligently sanitizes dummy/placeholder values and falls back to secondary,
         alert_chat_id, admin_user_ids, or environment configs to ensure alerts and
-        remote control are never broken.
+        remote control are never broken. Logs non-secret diagnostics when env vars
+        override config_enhanced.yaml or when credentials fail validation.
         """
         tg_cfg = self.config.get("telegram")
         if not isinstance(tg_cfg, dict):
             tg_cfg = {}
 
-        token = (
-            _sanitize_telegram_token(os.environ.get("TELEGRAM_BOT_TOKEN"))
-            or _sanitize_telegram_token(tg_cfg.get("bot_token"))
-        )
+        env_tok_raw = os.environ.get("TELEGRAM_BOT_TOKEN")
+        cfg_tok_raw = tg_cfg.get("bot_token")
+        env_tok = _sanitize_telegram_token(env_tok_raw)
+        cfg_tok = _sanitize_telegram_token(cfg_tok_raw)
+        token_source = "none"
+        if env_tok:
+            token = env_tok
+            token_source = "env:TELEGRAM_BOT_TOKEN"
+        elif cfg_tok:
+            token = cfg_tok
+            token_source = "yaml:telegram.bot_token"
+        else:
+            token = ""
 
         if not token:
             sec_cfg = self.get_secondary_telegram_config()
-            token = (
-                _sanitize_telegram_token(os.environ.get("SECONDARY_TELEGRAM_BOT_TOKEN"))
-                or _sanitize_telegram_token(sec_cfg.get("bot_token"))
-            )
+            sec_env_tok = _sanitize_telegram_token(os.environ.get("SECONDARY_TELEGRAM_BOT_TOKEN"))
+            sec_cfg_tok = _sanitize_telegram_token(sec_cfg.get("bot_token"))
+            if sec_env_tok:
+                token = sec_env_tok
+                token_source = "env:SECONDARY_TELEGRAM_BOT_TOKEN"
+            elif sec_cfg_tok:
+                token = sec_cfg_tok
+                token_source = "yaml:secondary_telegram.bot_token"
 
-        chat_id = (
-            _sanitize_telegram_chat_id(os.environ.get("TELEGRAM_CHAT_ID"))
-            or _sanitize_telegram_chat_id(tg_cfg.get("chat_id"))
-        )
+        env_cid_raw = os.environ.get("TELEGRAM_CHAT_ID")
+        cfg_cid_raw = tg_cfg.get("chat_id")
+        env_cid = _sanitize_telegram_chat_id(env_cid_raw)
+        cfg_cid = _sanitize_telegram_chat_id(cfg_cid_raw)
+        chat_source = "none"
+        if env_cid:
+            chat_id = env_cid
+            chat_source = "env:TELEGRAM_CHAT_ID"
+        elif cfg_cid:
+            chat_id = cfg_cid
+            chat_source = "yaml:telegram.chat_id"
+        else:
+            chat_id = ""
 
         if not chat_id:
             alert_cid = _sanitize_telegram_chat_id(tg_cfg.get("alert_chat_id"))
-            admin_ids = [_sanitize_telegram_chat_id(x) for x in tg_cfg.get("admin_user_ids", []) if _sanitize_telegram_chat_id(x)]
+            admin_ids = _normalize_telegram_id_list(tg_cfg.get("admin_user_ids"))
             sec_cfg = self.get_secondary_telegram_config()
             sec_cid = _sanitize_telegram_chat_id(sec_cfg.get("chat_id"))
-            chat_id = alert_cid or (admin_ids[0] if admin_ids else "") or sec_cid
+            if alert_cid:
+                chat_id = alert_cid
+                chat_source = "yaml:telegram.alert_chat_id"
+            elif admin_ids:
+                chat_id = admin_ids[0]
+                chat_source = "yaml:telegram.admin_user_ids[0]"
+            elif sec_cid:
+                chat_id = sec_cid
+                chat_source = "yaml:secondary_telegram.chat_id"
 
-        enabled = bool(tg_cfg.get("enabled", True))
-        if os.environ.get("TELEGRAM_ENABLED"):
-            enabled = os.environ.get("TELEGRAM_ENABLED", "").lower() in ("true", "1", "yes")
+        cfg_enabled = bool(tg_cfg.get("enabled", True))
+        enabled = cfg_enabled
+        env_enabled_raw = os.environ.get("TELEGRAM_ENABLED")
+        env_overrides_enabled = False
+        if env_enabled_raw is not None and str(env_enabled_raw).strip() != "":
+            enabled = str(env_enabled_raw).strip().lower() in ("true", "1", "yes")
+            env_overrides_enabled = (enabled != cfg_enabled)
+
+        env_tok_reject = _telegram_token_rejection_reason(env_tok_raw)
+        cfg_tok_reject = _telegram_token_rejection_reason(cfg_tok_raw)
+        diag_sig = (
+            token_source,
+            chat_source,
+            bool(token),
+            bool(chat_id),
+            enabled,
+            env_overrides_enabled,
+            bool(env_tok and cfg_tok and env_tok != cfg_tok),
+            bool(env_cid and cfg_cid and env_cid != cfg_cid),
+            env_tok_reject,
+            cfg_tok_reject,
+        )
+        if diag_sig != _TG_DIAG_CACHE.get("sig"):
+            _TG_DIAG_CACHE["sig"] = diag_sig
+            if env_overrides_enabled:
+                logger.warning(
+                    f"⚠️ [Telegram Config] TELEGRAM_ENABLED env/.env override active (env={enabled}, config_enhanced.yaml={cfg_enabled})."
+                )
+            if env_tok and cfg_tok and env_tok != cfg_tok:
+                logger.warning(
+                    "⚠️ [Telegram Config] TELEGRAM_BOT_TOKEN in env/.env is overriding telegram.bot_token in config_enhanced.yaml."
+                )
+            if env_cid and cfg_cid and env_cid != cfg_cid:
+                logger.warning(
+                    "⚠️ [Telegram Config] TELEGRAM_CHAT_ID in env/.env is overriding telegram.chat_id in config_enhanced.yaml."
+                )
+            if env_tok_reject:
+                logger.warning(f"⚠️ [Telegram Config] env TELEGRAM_BOT_TOKEN rejected ({env_tok_reject}).")
+            if cfg_tok_reject:
+                logger.warning(f"⚠️ [Telegram Config] config_enhanced.yaml telegram.bot_token rejected ({cfg_tok_reject}).")
+            if enabled and (not token or not chat_id):
+                logger.warning(
+                    f"⚠️ [Telegram Config] Primary Telegram enabled but incomplete: token_set={bool(token)} ({token_source}), "
+                    f"chat_id_set={bool(chat_id)} ({chat_source}), truststore={_TRUSTSTORE_ACTIVE}."
+                )
+            elif enabled:
+                logger.info(
+                    f"📡 [Telegram Config] Primary resolved: token_src={token_source}, chat_src={chat_source}, "
+                    f"truststore={_TRUSTSTORE_ACTIVE}."
+                )
 
         return token, chat_id, enabled
 
@@ -11218,8 +11414,88 @@ class BettingManager:
         """Alias for get_primary_telegram_credentials."""
         return self.get_primary_telegram_credentials()
 
+    def _resolve_outbound_priority(self, alert_type: str, is_automatic: bool, explicit_priority: Any = None) -> Any:
+        if OutboundPriority is None:
+            return None
+        if explicit_priority is not None:
+            if isinstance(explicit_priority, OutboundPriority):
+                return explicit_priority
+            if isinstance(explicit_priority, int):
+                try:
+                    return OutboundPriority(explicit_priority)
+                except ValueError:
+                    pass
+            if isinstance(explicit_priority, str):
+                name = explicit_priority.strip().upper()
+                if name in OutboundPriority.__members__:
+                    return OutboundPriority[name]
+        at = str(alert_type or "general").lower()
+        if at in ("safety", "safety_halt", "turbo", "turbo_action", "turbo_abort", "critical", "stop_loss"):
+            return OutboundPriority.EXPRESS
+        if not is_automatic:
+            return OutboundPriority.HIGH
+        if at in ("hourly_status", "daily_summary", "heartbeat", "info", "digest_low"):
+            return OutboundPriority.LOW
+        return OutboundPriority.NORMAL
+
+    def _ensure_telegram_pipeline(self):
+        """Lazily initializes and starts the priority command pipeline & outbound dispatcher."""
+        if TelegramCommandPipeline is None or TelegramOutboundDispatcher is None:
+            return None, None
+        outbound = getattr(self, "_tg_outbound", None)
+        if outbound is None:
+            outbound = TelegramOutboundDispatcher(
+                send_fn=async_telegram_request,
+                max_queue_size=300,
+                dedup_window_seconds=15.0,
+                normal_chat_spacing=0.35,
+            )
+            self._tg_outbound = outbound
+        outbound.ensure_started()
+
+        pipeline = getattr(self, "_tg_pipeline", None)
+        if pipeline is None:
+            async def _dispatch_cmd(ic: Any):
+                await self.process_telegram_command(
+                    cmd_text=ic.cmd_text,
+                    chat_id=ic.chat_id,
+                    token=ic.token,
+                    is_secondary=ic.is_secondary,
+                )
+
+            async def _notify_cmd(tok: str, cid: str, text: str, prio: Any):
+                await self.send_telegram_alert(
+                    text,
+                    target_chat_id=cid,
+                    is_automatic=False,
+                    custom_token=tok,
+                    priority=prio,
+                )
+
+            pipeline = TelegramCommandPipeline(
+                execute_fn=_dispatch_cmd,
+                notify_fn=_notify_cmd,
+                readonly_workers=2,
+            )
+            self._tg_pipeline = pipeline
+        pipeline.ensure_started()
+        return pipeline, outbound
+
+    def register_turbo_command_handler(self, handler):
+        """Register an async callback(command, args, chat_id, token) for dedicated Turbo Boost commands."""
+        self._turbo_command_handler = handler
+
+    def get_telegram_pipeline_status(self) -> dict:
+        """Return live telemetry for command lanes, reconciliation stats, and outbound queues."""
+        pl = getattr(self, "_tg_pipeline", None)
+        ob = getattr(self, "_tg_outbound", None)
+        return {
+            "commands": pl.get_status() if pl is not None else {"running": False},
+            "outbound": ob.get_status() if ob is not None else {"running": False},
+        }
+
     def ensure_telegram_bots_running(self):
-        """Ensures that primary and secondary telegram bot background tasks are active and healthy."""
+        """Ensures primary/secondary Telegram bots, priority pipeline, outbound dispatcher, and scheduled loops are active."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -11228,17 +11504,32 @@ class BettingManager:
         if not loop or not loop.is_running():
             return
 
+        # Keep dedicated priority command & outbound pipelines alive whenever the loop runs
+        try:
+            self._ensure_telegram_pipeline()
+        except Exception as pl_err:
+            logger.warning(f"⚠️ Could not ensure Telegram priority pipeline: {pl_err}")
+
         token, chat_id, enabled = self.get_primary_telegram_credentials()
         if enabled and token:
-            if not self.telegram_bot_task or self.telegram_bot_task.done():
+            if not getattr(self, "telegram_bot_task", None) or self.telegram_bot_task.done():
                 self.telegram_bot_task = asyncio.create_task(self.run_telegram_bot())
                 logger.info("🚀 Primary Telegram Bot remote task spawned/verified.")
 
         sec_token, sec_chat, sec_enabled = self.get_secondary_telegram_credentials()
         if sec_enabled and sec_token and sec_token != token:
-            if not self.secondary_telegram_bot_task or self.secondary_telegram_bot_task.done():
+            if not getattr(self, "secondary_telegram_bot_task", None) or self.secondary_telegram_bot_task.done():
                 self.secondary_telegram_bot_task = asyncio.create_task(self.run_secondary_telegram_bot())
                 logger.info("🚀 Dedicated Secondary Telegram Bot task spawned/verified.")
+
+        # Ensure scheduled reporting & tuning loops run even if BettingManager was constructed
+        # before the asyncio event loop started or if a task exited unexpectedly.
+        if not getattr(self, "telegram_hourly_task", None) or self.telegram_hourly_task.done():
+            self.telegram_hourly_task = asyncio.create_task(self.telegram_hourly_loop())
+        if not getattr(self, "daily_summary_task", None) or self.daily_summary_task.done():
+            self.daily_summary_task = asyncio.create_task(self.send_daily_summary())
+        if not getattr(self, "auto_backtest_task", None) or self.auto_backtest_task.done():
+            self.auto_backtest_task = asyncio.create_task(self.auto_backtest_loop())
 
     def get_secondary_telegram_credentials(self) -> tuple:
         """
@@ -11499,9 +11790,11 @@ class BettingManager:
         is_automatic: bool = True,
         alert_type: str = "general",
         profit: float = None,
-        custom_token: str = None
+        custom_token: str = None,
+        priority: Any = None,
+        wait_for_delivery: bool = False,
     ):
-        """Sends a markdown formatted message to the configured Telegram chat ID or specific target."""
+        """Sends a markdown formatted message via the priority outbound dispatcher (with direct fallback)."""
         mode = "RUNNING"
         if hasattr(self, "scraper") and self.scraper:
             mode = getattr(self.scraper, "system_mode", "RUNNING")
@@ -11515,22 +11808,39 @@ class BettingManager:
         chat_id = _sanitize_telegram_chat_id(target_chat_id) if target_chat_id else base_chat_id
         
         if enabled and token and chat_id:
-            data = {
-                "chat_id": str(chat_id),
-                "text": text,
-                "parse_mode": "Markdown"
-            }
-            resp = await async_telegram_request(token, "sendMessage", data)
-            if resp and not resp.get("ok"):
-                desc = str(resp.get("description", ""))
-                logger.warning(f"⚠️ Telegram alert delivery failed to {chat_id}: {desc}")
-                # If markdown parsing error, fallback to plain text message
-                if any(k in desc.lower() for k in ("can't parse", "parse entities", "unmatched", "entity")):
-                    plain_text = text.replace("*", "").replace("`", "").replace("_", "")
-                    await async_telegram_request(token, "sendMessage", {
-                        "chat_id": str(chat_id),
-                        "text": plain_text
-                    })
+            outbound = getattr(self, "_tg_outbound", None)
+            if outbound is not None and outbound.is_running() and OutboundPriority is not None:
+                eff_prio = self._resolve_outbound_priority(alert_type, is_automatic, priority)
+                resp = await outbound.enqueue(
+                    token=token,
+                    chat_id=str(chat_id),
+                    text=text,
+                    priority=eff_prio,
+                    parse_mode="Markdown",
+                    alert_type=alert_type,
+                    wait=bool(wait_for_delivery),
+                )
+            else:
+                data = {
+                    "chat_id": str(chat_id),
+                    "text": text,
+                    "parse_mode": "Markdown"
+                }
+                resp = await async_telegram_request(token, "sendMessage", data)
+            if resp is None:
+                logger.warning(f"⚠️ Telegram alert delivery returned no response for chat {chat_id} (alert_type={alert_type}).")
+            elif not resp.get("ok"):
+                desc = _redact_telegram_secret(resp.get("description", "unknown error"), token)
+                err_code = resp.get("error_code")
+                logger.warning(f"⚠️ Telegram alert delivery failed to {chat_id} (code={err_code}, alert_type={alert_type}): {desc}")
+        else:
+            now_t = time.time()
+            if now_t - float(_TG_DIAG_CACHE.get("last_alert_skip_ts", 0.0)) >= 60.0:
+                _TG_DIAG_CACHE["last_alert_skip_ts"] = now_t
+                logger.warning(
+                    f"⚠️ Telegram alert skipped (alert_type={alert_type}): enabled={enabled}, "
+                    f"token_set={bool(token)}, chat_id_set={bool(chat_id)}."
+                )
 
         # Broadcast to Secondary Telegram Bot if this is an automatic system alert (not a targeted command reply)
         if target_chat_id is None and not custom_token:
@@ -11568,7 +11878,7 @@ class BettingManager:
         while True:
             try:
                 status_msg = self.get_telemetry_status_markdown("Hourly Status Report")
-                await self.send_telegram_alert(status_msg)
+                await self.send_telegram_alert(status_msg, alert_type="hourly_status")
             except Exception as e:
                 logger.error(f"Error in telegram hourly loop: {e}")
             await asyncio.sleep(3600)
@@ -11600,7 +11910,7 @@ class BettingManager:
                     f"• *Avg Profit / Bet:* `{avg_p:+.2f} KES`\n\n"
                     f"🔄 *Midnight Session Reset:* Daily session locks released & profit baseline reset for fresh day."
                 )
-                await self.send_telegram_alert(msg)
+                await self.send_telegram_alert(msg, alert_type="daily_summary")
 
                 # Automatic Midnight Session Reset
                 logger.info("🕛 [Midnight Task] Executing automatic session reset for new calendar day...")
@@ -12149,11 +12459,12 @@ class BettingManager:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("ok"):
-                    logger.info(f"🧹 Successfully cleared Telegram webhook on bot token {token[:12]}...")
+                    logger.info("🧹 Successfully cleared Telegram webhook on bot token.")
                     return True
+                logger.warning(f"⚠️ Telegram deleteWebhook returned not ok: {_redact_telegram_secret(data.get('description', ''), token)}")
                 return False
         except Exception as e:
-            logger.warning(f"⚠️ Failed to clear Telegram webhook on bot token: {e}")
+            logger.warning(f"⚠️ Failed to clear Telegram webhook (truststore={_TRUSTSTORE_ACTIVE}): {type(e).__name__}: {_redact_telegram_secret(e, token)}")
             return False
 
     def _get_telegram_updates(self, token: str, offset: int, timeout: int = 5) -> dict:
@@ -12163,29 +12474,36 @@ class BettingManager:
             with urllib.request.urlopen(req, timeout=timeout + 5) as response:
                 return json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as he:
+            err_text = ""
+            err_json = None
             try:
-                err_text = he.read().decode("utf-8")
+                err_text = he.read().decode("utf-8", errors="replace")
                 err_json = json.loads(err_text)
-                desc = err_json.get("description", "")
-                if he.code == 409:
-                    if "webhook" in desc.lower():
-                        logger.warning("⚠️ Active Telegram webhook conflict detected. Automatically clearing webhook...")
-                        if self._delete_telegram_webhook(token):
-                            try:
-                                req = urllib.request.Request(url, method="GET")
-                                with urllib.request.urlopen(req, timeout=timeout + 5) as response:
-                                    return json.loads(response.read().decode("utf-8"))
-                            except Exception:
-                                pass
-                    else:
-                        logger.warning(f"⚠️ Telegram getUpdates conflict (409): {desc}. Another instance may be polling on this token.")
-                elif he.code in (401, 404):
-                    logger.error(f"❌ Telegram getUpdates auth error ({he.code}): {desc}")
-                return err_json
             except Exception:
-                return None
-        except Exception:
-            return None
+                pass
+            desc = _redact_telegram_secret((err_json or {}).get("description", err_text or he.reason), token)
+            if he.code == 409:
+                if "webhook" in desc.lower():
+                    logger.warning("⚠️ Active Telegram webhook conflict detected. Automatically clearing webhook...")
+                    if self._delete_telegram_webhook(token):
+                        try:
+                            req = urllib.request.Request(url, method="GET")
+                            with urllib.request.urlopen(req, timeout=timeout + 5) as response:
+                                return json.loads(response.read().decode("utf-8"))
+                        except Exception as retry_err:
+                            logger.warning(f"⚠️ Telegram getUpdates retry after deleteWebhook failed: {type(retry_err).__name__}: {_redact_telegram_secret(retry_err, token)}")
+                else:
+                    logger.warning(f"⚠️ Telegram getUpdates conflict (409): {desc}. Another instance may be polling on this token.")
+            elif he.code in (401, 404):
+                logger.error(f"❌ Telegram getUpdates auth error ({he.code}): {desc}")
+            return err_json if isinstance(err_json, dict) else {"ok": False, "error_code": he.code, "description": desc}
+        except Exception as e:
+            return {
+                "ok": False,
+                "error_code": 0,
+                "description": f"{type(e).__name__}: {_redact_telegram_secret(e, token)}",
+                "transport_error": True,
+            }
 
     async def run_telegram_bot(self):
         """Background loop to poll for updates from Telegram and process incoming commands."""
@@ -12199,10 +12517,10 @@ class BettingManager:
             return
 
         # Proactively clear any active webhook on the bot token to prevent 409 Conflict
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, self._delete_telegram_webhook, token)
 
-        logger.info(f"🤖 Starting Primary Telegram Remote Control Bot Service (Chat ID: {chat_id or 'Auto-Detect'})...")
+        logger.info(f"🤖 Starting Primary Telegram Remote Control Bot Service (Chat ID: {chat_id or 'Auto-Detect'}, truststore={_TRUSTSTORE_ACTIVE})...")
         offset = 0
         
         # Send initial boot notification if chat_id is known
@@ -12225,7 +12543,7 @@ class BettingManager:
                     await asyncio.sleep(5.0)
                     continue
 
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 updates = await loop.run_in_executor(
                     None, 
                     self._get_telegram_updates, 
@@ -12233,9 +12551,11 @@ class BettingManager:
                     offset
                 )
                 
-                if updates and updates.get("ok") and updates.get("result"):
+                if updates and updates.get("ok"):
                     consecutive_errors = 0
-                    for update in updates["result"]:
+                    pipeline, _ = self._ensure_telegram_pipeline()
+                    batch_cmds = []
+                    for update in (updates.get("result") or []):
                         offset = update["update_id"] + 1
                         message = update.get("message")
                         if not message:
@@ -12247,12 +12567,13 @@ class BettingManager:
                         from_id = str(from_user.get("id", "")).strip()
                         first_name = from_user.get("first_name", "User")
                         text = message.get("text", "").strip()
+                        msg_date = message.get("date")
 
                         if not text:
                             continue
                         
                         curr_tg = self.config.get("telegram") or {}
-                        admin_ids = [str(x).strip() for x in curr_tg.get("admin_user_ids", []) if str(x).strip()]
+                        admin_ids = _normalize_telegram_id_list(curr_tg.get("admin_user_ids"))
                         if chat_id and str(chat_id) not in admin_ids:
                             admin_ids.append(str(chat_id))
 
@@ -12264,13 +12585,25 @@ class BettingManager:
 
                         if is_admin:
                             if text.startswith("/"):
-                                logger.info(f"📨 Executing Admin Telegram command '{text}' from {sender_id} ({first_name})")
-                                try:
-                                    await self.process_telegram_command(text, sender_id, token, is_secondary=False)
-                                except Exception as cmd_err:
-                                    logger.error(f"❌ Error processing Admin Telegram command '{text}': {cmd_err}")
-                                    err_msg = f"❌ *Command Error:* Failed to execute `{text}`: `{cmd_err}`"
-                                    await self.send_telegram_alert(err_msg, target_chat_id=sender_id, is_automatic=False, custom_token=token)
+                                if pipeline is not None:
+                                    batch_cmds.append(pipeline.build_incoming(
+                                        update_id=update["update_id"],
+                                        cmd_text=text,
+                                        chat_id=sender_id,
+                                        from_id=from_id,
+                                        first_name=first_name,
+                                        token=token,
+                                        is_secondary=False,
+                                        message_date=msg_date,
+                                    ))
+                                else:
+                                    logger.info(f"📨 Executing Admin Telegram command '{text}' from {sender_id} ({first_name})")
+                                    try:
+                                        await self.process_telegram_command(text, sender_id, token, is_secondary=False)
+                                    except Exception as cmd_err:
+                                        logger.error(f"❌ Error processing Admin Telegram command '{text}': {cmd_err}")
+                                        err_msg = f"❌ *Command Error:* Failed to execute `{text}`: `{cmd_err}`"
+                                        await self.send_telegram_alert(err_msg, target_chat_id=sender_id, is_automatic=False, custom_token=token)
                         else:
                             # Check if secondary guest/observer access is enabled
                             sec_token, sec_chat, sec_enabled = self.get_secondary_telegram_credentials()
@@ -12291,38 +12624,62 @@ class BettingManager:
                                     logger.info(f"👥 [Guest Auto-Registration] Auto-registered {first_name} ({sender_id}) as secondary observer.")
 
                                 if is_guest and text.startswith("/"):
-                                    logger.info(f"📨 Executing Guest Telegram command '{text}' from {sender_id} ({first_name})")
-                                    try:
-                                        await self.process_telegram_command(text, sender_id, token, is_secondary=True)
-                                    except Exception as cmd_err:
-                                        logger.error(f"❌ Error processing Guest Telegram command '{text}': {cmd_err}")
-                                        err_msg = f"❌ *Command Error:* Failed to execute `{text}`: `{cmd_err}`"
-                                        await self.send_telegram_alert(err_msg, target_chat_id=sender_id, is_automatic=False, custom_token=token)
+                                    if pipeline is not None:
+                                        batch_cmds.append(pipeline.build_incoming(
+                                            update_id=update["update_id"],
+                                            cmd_text=text,
+                                            chat_id=sender_id,
+                                            from_id=from_id,
+                                            first_name=first_name,
+                                            token=token,
+                                            is_secondary=True,
+                                            message_date=msg_date,
+                                        ))
+                                    else:
+                                        logger.info(f"📨 Executing Guest Telegram command '{text}' from {sender_id} ({first_name})")
+                                        try:
+                                            await self.process_telegram_command(text, sender_id, token, is_secondary=True)
+                                        except Exception as cmd_err:
+                                            logger.error(f"❌ Error processing Guest Telegram command '{text}': {cmd_err}")
+                                            err_msg = f"❌ *Command Error:* Failed to execute `{text}`: `{cmd_err}`"
+                                            await self.send_telegram_alert(err_msg, target_chat_id=sender_id, is_automatic=False, custom_token=token)
                             else:
                                 logger.warning(f"🔒 Unauthorized access attempt from Chat ID: {sender_id} (From: {from_id}). Text: {text}")
 
-                elif updates and not updates.get("ok"):
-                    desc = str(updates.get("description", ""))
-                    err_code = updates.get("error_code")
+                    if batch_cmds and pipeline is not None:
+                        await pipeline.submit_batch(batch_cmds)
+
+                elif not updates or not updates.get("ok"):
+                    desc = _redact_telegram_secret((updates or {}).get("description", "empty response"), token)
+                    err_code = (updates or {}).get("error_code")
                     if "conflict" in desc.lower():
                         logger.warning(f"⚠️ Telegram conflict in polling loop: {desc}")
                         await asyncio.sleep(5.0)
+                        continue
                     elif err_code in (401, 404):
                         consecutive_errors += 1
                         if consecutive_errors == 1 or consecutive_errors % 10 == 0:
-                            logger.error(f"❌ Telegram Bot Token rejected ({err_code}: {desc}). Verify TELEGRAM_BOT_TOKEN in .env via @BotFather. Backing off 60s.")
+                            logger.error(
+                                f"❌ Telegram Bot Token rejected ({err_code}: {desc}). "
+                                "Verify telegram.bot_token in config_enhanced.yaml (or TELEGRAM_BOT_TOKEN in .env) via @BotFather. Backing off 60s."
+                            )
                         await asyncio.sleep(60.0)
                         continue
                     else:
                         consecutive_errors += 1
-                        if consecutive_errors % 10 == 0:
-                            logger.warning(f"⚠️ Telegram polling response not ok: {desc}")
+                        if consecutive_errors == 1 or consecutive_errors % 10 == 0:
+                            logger.warning(
+                                f"⚠️ Telegram polling error #{consecutive_errors} (code={err_code}, truststore={_TRUSTSTORE_ACTIVE}): {desc}"
+                            )
+                        if consecutive_errors >= 3:
+                            await asyncio.sleep(min(30.0, 2.0 * consecutive_errors))
+                            continue
                             
             except asyncio.CancelledError:
                 logger.info("🛑 Primary Telegram Bot task cancelled.")
                 break
             except Exception as e:
-                logger.error(f"Error in Telegram polling loop: {e}")
+                logger.error(f"Error in Telegram polling loop: {_redact_telegram_secret(e, token)}")
                 
             await asyncio.sleep(2.0)
 
@@ -12431,6 +12788,7 @@ class BettingManager:
                 except Exception as b_err:
                     logger.debug(f"Secondary bot boot alert failed for {r_id}: {b_err}")
 
+        sec_consecutive_errors = 0
         while True:
             try:
                 # Re-check credentials in case of hot reload
@@ -12449,7 +12807,7 @@ class BettingManager:
                     )
                 ]
 
-                loop = asyncio.get_event_loop()
+                loop = asyncio.get_running_loop()
                 updates = await loop.run_in_executor(
                     None, 
                     self._get_telegram_updates, 
@@ -12457,8 +12815,11 @@ class BettingManager:
                     offset
                 )
 
-                if updates and updates.get("ok") and updates.get("result"):
-                    for update in updates["result"]:
+                if updates and updates.get("ok"):
+                    sec_consecutive_errors = 0
+                    pipeline, _ = self._ensure_telegram_pipeline()
+                    sec_batch_cmds = []
+                    for update in (updates.get("result") or []):
                         offset = update["update_id"] + 1
                         message = update.get("message")
                         if not message:
@@ -12470,6 +12831,7 @@ class BettingManager:
                         from_id = str(from_user.get("id", "")).strip()
                         first_name = from_user.get("first_name", "Friend")
                         text = message.get("text", "").strip()
+                        msg_date = message.get("date")
 
                         if not hasattr(self, "secondary_subscribers") or not self.secondary_subscribers:
                             self.secondary_subscribers = self._load_secondary_subscribers()
@@ -12477,7 +12839,7 @@ class BettingManager:
                         # Check if user is known / authorized
                         is_known = (
                             sender_id in self.secondary_subscribers or 
-                            from_id in self.secondary_subscribers or
+                            from_id in self.secondary_subscribers or 
                             (chat_id and (sender_id == str(chat_id) or from_id == str(chat_id)))
                         )
 
@@ -12496,7 +12858,7 @@ class BettingManager:
                                         f"• Your Telegram Chat ID: `{sender_id}`\n\n"
                                         "Please ask the bot owner/administrator to authorize your Chat ID."
                                     )
-                                    await async_telegram_request(token, "sendMessage", {"chat_id": sender_id, "text": unauth_msg, "parse_mode": "Markdown"})
+                                    await self.send_telegram_alert(unauth_msg, target_chat_id=sender_id, is_automatic=False, custom_token=token)
                                 except Exception:
                                     pass
                                 continue
@@ -12507,7 +12869,6 @@ class BettingManager:
 
                         if text.startswith("/"):
                             cmd_raw = text.split()[0].lower().split("@")[0]
-                            logger.info(f"📨 Executing Secondary Telegram command '{text}' from {sender_id} ({first_name})")
                             
                             # Check whitelist
                             if cmd_raw in allowed_cmds or (cmd_raw in ("/start", "/help") and "/help" in allowed_cmds):
@@ -12519,7 +12880,19 @@ class BettingManager:
                                         is_automatic=False, 
                                         custom_token=token
                                     )
+                                elif pipeline is not None:
+                                    sec_batch_cmds.append(pipeline.build_incoming(
+                                        update_id=update["update_id"],
+                                        cmd_text=text,
+                                        chat_id=sender_id,
+                                        from_id=from_id,
+                                        first_name=first_name,
+                                        token=token,
+                                        is_secondary=True,
+                                        message_date=msg_date,
+                                    ))
                                 else:
+                                    logger.info(f"📨 Executing Secondary Telegram command '{text}' from {sender_id} ({first_name})")
                                     try:
                                         await self.process_telegram_command(
                                             cmd_text=text, 
@@ -12553,22 +12926,40 @@ class BettingManager:
                                     custom_token=token
                                 )
 
-                elif updates and not updates.get("ok"):
-                    desc = str(updates.get("description", ""))
-                    err_code = updates.get("error_code")
+                    if sec_batch_cmds and pipeline is not None:
+                        await pipeline.submit_batch(sec_batch_cmds)
+
+                elif not updates or not updates.get("ok"):
+                    desc = _redact_telegram_secret((updates or {}).get("description", "empty response"), token)
+                    err_code = (updates or {}).get("error_code")
                     if "conflict" in desc.lower():
                         logger.warning(f"⚠️ Secondary Telegram conflict in polling loop: {desc}")
                         await asyncio.sleep(5.0)
+                        continue
                     elif err_code in (401, 404):
-                        logger.error(f"❌ Secondary Telegram Bot Token rejected ({err_code}: {desc}). Verify SECONDARY_TELEGRAM_BOT_TOKEN in .env via @BotFather. Backing off 60s.")
+                        sec_consecutive_errors += 1
+                        if sec_consecutive_errors == 1 or sec_consecutive_errors % 10 == 0:
+                            logger.error(
+                                f"❌ Secondary Telegram Bot Token rejected ({err_code}: {desc}). "
+                                "Verify secondary_telegram.bot_token in config_enhanced.yaml (or SECONDARY_TELEGRAM_BOT_TOKEN in .env) via @BotFather. Backing off 60s."
+                            )
                         await asyncio.sleep(60.0)
                         continue
+                    else:
+                        sec_consecutive_errors += 1
+                        if sec_consecutive_errors == 1 or sec_consecutive_errors % 10 == 0:
+                            logger.warning(
+                                f"⚠️ Secondary Telegram polling error #{sec_consecutive_errors} (code={err_code}, truststore={_TRUSTSTORE_ACTIVE}): {desc}"
+                            )
+                        if sec_consecutive_errors >= 3:
+                            await asyncio.sleep(min(30.0, 2.0 * sec_consecutive_errors))
+                            continue
 
             except asyncio.CancelledError:
                 logger.info("🛑 Secondary Telegram Bot task cancelled.")
                 break
             except Exception as e:
-                logger.error(f"Error in Secondary Telegram polling loop: {e}")
+                logger.error(f"Error in Secondary Telegram polling loop: {_redact_telegram_secret(e, token)}")
 
             await asyncio.sleep(poll_int)
  
@@ -13310,6 +13701,56 @@ class BettingManager:
                     err_msg = f"❌ *Governor Command Error:* `{g_err}`"
                     await self.send_telegram_alert(err_msg, target_chat_id=chat_id, is_automatic=False, custom_token=token)
                     return err_msg
+
+        # Dedicated Turbo Boost command lane hook (EXPRESS priority, zero queue wait behind normal traffic)
+        if command.startswith("/turbo") or command == "/boost":
+            turbo_handler = getattr(self, "_turbo_command_handler", None)
+            if callable(turbo_handler):
+                try:
+                    t_res = turbo_handler(command, args, chat_id, token)
+                    if asyncio.iscoroutine(t_res):
+                        t_res = await t_res
+                    if t_res:
+                        await self.send_telegram_alert(
+                            str(t_res), target_chat_id=chat_id, is_automatic=False,
+                            custom_token=token, alert_type="turbo",
+                        )
+                        return str(t_res)
+                except Exception as t_err:
+                    err_msg = f"❌ *Turbo Command Error:* `{t_err}`"
+                    await self.send_telegram_alert(
+                        err_msg, target_chat_id=chat_id, is_automatic=False,
+                        custom_token=token, alert_type="turbo_abort",
+                    )
+                    return err_msg
+            pl_status = self.get_telegram_pipeline_status()
+            cmd_st = pl_status.get("commands", {})
+            ob_st = pl_status.get("outbound", {})
+            sub = args[0].lower() if args else ""
+            if command in ("/turbo_off", "/turbo_abort", "/turbo_exit", "/turbo_halt") or sub in ("off", "abort", "exit", "stop", "halt"):
+                pl = getattr(self, "_tg_pipeline", None)
+                if pl is not None:
+                    pl.turbo_abort_epoch += 1
+                msg = (
+                    "🛑 *TURBO PRIORITY ABORT ACKNOWLEDGED*\n\n"
+                    "• Priority lane: `EXPRESS (zero-wait)`\n"
+                    "• Queued turbo actions invalidated immediately.\n"
+                    "• Note: Dedicated Turbo Mode handler is not yet attached; baseline engine remains untouched."
+                )
+            else:
+                msg = (
+                    "⚡ *TURBO BOOST DEDICATED PIPELINE — READY*\n\n"
+                    f"• Lane Active: `{'YES' if cmd_st.get('running') else 'NO'}` (`TURBO_PRIORITY`, TTL=`20s`)\n"
+                    f"• Turbo Queue Depth: `{cmd_st.get('queue_depths', {}).get('TURBO_PRIORITY', 0)}`\n"
+                    f"• Outbound Express Queue: `{ob_st.get('queue_depths', {}).get('EXPRESS', 0)}`\n"
+                    f"• Abort Epoch: `{cmd_st.get('turbo_abort_epoch', 0)}` | Safety Epoch: `{cmd_st.get('safety_halt_epoch', 0)}`\n"
+                    "• Hook: Use `register_turbo_command_handler()` when activating Turbo Mode controls."
+                )
+            await self.send_telegram_alert(
+                msg, target_chat_id=chat_id, is_automatic=False,
+                custom_token=token, alert_type="turbo",
+            )
+            return msg
 
         if command in ("/help", "/start"):
             response_text = (
@@ -15645,5 +16086,16 @@ class BettingManager:
         else:
             response_text = "❓ *Unknown Command.* Type `/help` for a list of valid commands."
             
-        await self.send_telegram_alert(response_text, target_chat_id=chat_id, is_automatic=False, custom_token=token)
+        reply_alert_type = "general"
+        if classify_command is not None:
+            try:
+                _pol = classify_command(cmd_text)
+                if _pol.outbound_priority == OutboundPriority.EXPRESS:
+                    reply_alert_type = "safety" if _pol.safety_halt else "turbo"
+            except Exception:
+                pass
+        await self.send_telegram_alert(
+            response_text, target_chat_id=chat_id, is_automatic=False,
+            custom_token=token, alert_type=reply_alert_type,
+        )
         return response_text
