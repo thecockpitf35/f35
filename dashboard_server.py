@@ -581,6 +581,8 @@ def _refresh_cached_ages(state: Dict[str, Any], state_path: Optional[str], signa
     out["health_state"] = freshness["health_state"]
     out["lifecycle_state"] = freshness["lifecycle_state"]
     out["actionable"] = freshness["actionable"]
+    out["p1_actionable"] = freshness["p1_actionable"]
+    out["p2_actionable"] = freshness["p2_actionable"]
     out["effective_p1_action"] = freshness["effective_p1_action"]
     out["effective_p2_action"] = freshness["effective_p2_action"]
     return out
@@ -1081,6 +1083,8 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         "health_state": freshness["health_state"],
         "lifecycle_state": freshness["lifecycle_state"],
         "actionable": freshness["actionable"],
+        "p1_actionable": freshness["p1_actionable"],
+        "p2_actionable": freshness["p2_actionable"],
         "effective_p1_action": freshness["effective_p1_action"],
         "effective_p2_action": freshness["effective_p2_action"],
         "freshness": freshness,

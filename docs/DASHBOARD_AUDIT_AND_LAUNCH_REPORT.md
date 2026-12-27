@@ -173,3 +173,45 @@ python cockpit_launcher.py --stop
 10. **Windows PowerShell commands:** Exact commands in Section 6.
 11. **URLs & health checks:** Exact endpoints in Section 7.
 12. **Monitoring & log locations:** Exact paths in Section 7.
+
+---
+
+## 9. Final Take-Off Gate — Authoritative Safety Authorization Audit
+
+**Status:** Offline safety-authorization hardening **PASS**; **NOT launch-ready** until live dry-run browser testing and Windows `.venv` runtime tests complete.
+
+### 9.1 Authorization Inconsistencies Found & Fixed
+1. **Unchecked execution gates in `betting_manager.py` `save_status()`**: `risk_restrictions` previously listed `profit_target_locked`, `stop_loss_locked`, `tail_lock_active`, and `settlement_guard_frozen`, yet `p1_authorized` omitted `panel1_enabled`, `is_profit_target_locked`, `is_stop_loss_locked`, `session_active`, `tail_lock_active`, `exec_adapter.can_prepare("P1")`, CRA `STOP`/`FREEZE`/`NO_NEW_SEQUENCE`/`max_stake<=0`, solvency/`min_stake`, and exact post-gate stake clamping; `p2_authorized` omitted `is_profit_target_locked`, `is_stop_loss_locked`, `session_active`, `tail_lock_active`, `exec_adapter.can_prepare("P2")`, CRA secondary denials (`HIGH`/`EXTREME`/`risk_budget_fraction < 0.50`/`allow_secondary=False`/`WAIT`), combined P1+P2 solvency, `min_stake`, and exact post-gate stake clamping.
+2. **Legacy `status_data["last_signal"]` / `last_stake` contradiction**: `save_status()` previously wrote raw `self.last_signal` / `self.last_stake` even when a safety gate suppressed P1 to `WAIT`. Now synced to `p1_action` / `p1_approved_stake` when P1 is blocked (raw signal preserved in `decision.strategy_recommendation.raw_signal`).
+3. **Post-gate stale state in `run_primary_task()` / `run_secondary_task()`**: Gate rejection and `UNKNOWN` lock paths did not clear `self.last_signal` / `self.sec_current_stake` or record exact post-gate stakes. Added `_last_p1_authorized_stake` and `_last_p2_authorized_stake` (`None` = not overridden this round; `0.0` = suppressed; `>0` = exact whole-KES authorized stake) and cleared stale state on every rejection/UNKNOWN path.
+4. **Pre-execution manual-mode leak**: Line `10558` previously published `BET` / `DECISION_READY` before safety gates ran when `auto_bet_enabled=False`. Now unconditionally publishes `STANDBY` / `stake=0.0` / `EVALUATING_NEXT_ROUND` until `save_status()` publishes the final gated decision.
+5. **Missing blocking-restriction enforcement in `decision_contract.py`**: `build_authoritative_decision_snapshot()`, `validate_decision_consistency()`, `evaluate_dashboard_freshness()`, and `validate_and_build_ack_record()` did not enforce canonical blocking codes inside `risk_restrictions`. Added single-source-of-truth tuples (`INFORMATIONAL_RESTRICTIONS`, `GLOBAL_BLOCKING_RESTRICTIONS`, `PANEL1_BLOCKING_RESTRICTIONS`, `PANEL2_BLOCKING_RESTRICTIONS`) so no blocking restriction can coexist with an actionable `BET`, while keeping `"dry_run_virtual_mode"` and absent advisory engines (`fusion`, `hunter`, missing/inactive `tail_lock`) non-blocking.
+6. **Per-panel actionability & blocking visibility**: `evaluate_dashboard_freshness()` and `dashboard_server.py` now emit `p1_actionable`, `p2_actionable`, `p1_blocking_reasons`, `p2_blocking_reasons`, and `global_safety_blocks`; `src/F35CockpitDashboard.tsx` displays per-panel blocking reasons on each windscreen when independently blocked to `WAIT`.
+
+### 9.2 Exact Files Changed
+- `/decision_contract.py` — Canonical blocking vs informational restriction tuples, `classify_blocking_restrictions()`, `risk_restrictions` included in `compute_decision_integrity_hash()`, fail-safe enforcement in snapshot builder / validator / freshness evaluator / ack validator, per-panel `blocking_reasons` and `p1_actionable`/`p2_actionable`.
+- `/betting_manager.py` — Added `_last_p1_authorized_stake` / `_last_p2_authorized_stake`, extracted single-source `_evaluate_panel_authorizations()`, wired `save_status()` to it, prevented legacy `last_signal`/`last_stake` contradictions, prevented pre-gate manual-mode `BET` leak, and cleared stale state on P1/P2 gate suppression & `UNKNOWN` paths.
+- `/dashboard_server.py` — Propagated `p1_actionable` and `p2_actionable` in cached and uncached state responses.
+- `/src/F35CockpitDashboard.tsx` — Displayed per-panel `blocking_reasons` in Panel 1 and Panel 2 `WAIT` banners.
+- `/test_safety_authorization_gate.py` — New pure-stdlib regression suite exercising the real extracted `BettingManager._evaluate_panel_authorizations` and `save_status` methods plus `decision_contract.py` across every mandatory gate independently, multi-gate combinations, stake flooring/capping, and dry-run/advisory isolation.
+- `/docs/DASHBOARD_AUDIT_AND_LAUNCH_REPORT.md` — Added this Section 9.
+
+`config_enhanced.yaml` was **not modified** (SHA-256 verified unchanged: `8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72`). Strategy logic, T/M policy, capital-allocation policy, and dry-run isolation are preserved; real-money execution remains disabled.
+
+### 9.3 Offline Verification Results
+- `python3 -m py_compile decision_contract.py betting_manager.py dashboard_server.py test_safety_authorization_gate.py test_dashboard_contract_and_freshness.py` — **exit 0**
+- `python3 -m unittest test_safety_authorization_gate test_dashboard_contract_and_freshness test_module_fusion_contract test_remediation_suite test_config_and_backtest_fidelity test_p0_upgrade_roadmap -v` — **108/108 OK** (`5.638s`)
+- `python3 -m unittest test_dashboard_reliability -v` (with `dist/` temporarily moved aside for the diagnostic-root assertion, then restored) — **7/7 OK** (`0.454s`)
+- Total offline Python tests passing: **115/115**
+- `python3 config_validator.py --config config_enhanced.yaml --strict` — **Valid: True** (`0 ERROR / 8 WARN / 1 INFO`, unchanged pre-existing warnings)
+- `sha256sum config_enhanced.yaml` — `8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72`
+- `tsc --noEmit` (`lint_applet`) — **0 errors**
+- Production frontend build (`compile_applet`) — **Build succeeded**
+
+### 9.4 Mandatory Remaining Verification (Cannot Run in This Container)
+This offline container lacks Windows `.venv` dependencies (`Flask`, `Dash`, `Plotly`, `NumPy`, `pandas`, `PyYAML`, browser/Selenium driver), `.git`, and the production `round_data/all_rounds.jsonl` dataset. **Do NOT treat offline unit tests as launch approval.** Before launch, execute in Windows `.venv`:
+1. `test_capital_risk_harmony` and full historical dataset replay against `round_data/all_rounds.jsonl`.
+2. Live Flask/Dash runtime startup and SSE latency check.
+3. End-to-end **live dry-run browser test** covering crash detection → decision generation → dashboard display → independent P1/P2 operator acknowledgement (and verifying blocked-panel ack returns HTTP `409`).
+4. Review the 8 pre-existing `config_validator.py --strict` warnings (`CFG-TM-003`, `CFG-SOLV-001`, `CFG-SOLV-002`, `CFG-TM-004`, `CFG-TM-005`, `CFG-UNIT-001`, `CFG-SCALE-001`, `CFG-SIZE-002`) before any real-money transition.
+

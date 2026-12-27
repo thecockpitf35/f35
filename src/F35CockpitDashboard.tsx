@@ -805,6 +805,12 @@ export function F35CockpitDashboard() {
           timestamp: dec?.created_at_utc || new Date().toISOString(),
         });
       } else {
+        const p1Blocks: string[] = Array.isArray(p1Dec.blocking_reasons) && p1Dec.blocking_reasons.length > 0
+          ? p1Dec.blocking_reasons.map((b: any) => String(b))
+          : (Array.isArray(fr?.p1_blocking_reasons) ? fr.p1_blocking_reasons.map((b: any) => String(b)) : []);
+        const p1WaitMsg = p1Blocks.length > 0
+          ? `BLOCKED (${p1Blocks.join(', ')}) — Panel 1 WAIT enforced.`
+          : String(p1Dec.reason || dec?.final_reason || 'Monitoring — no authorized Panel 1 entry.');
         setP1State({
           status: effP1 === 'STOP' ? 'ESCAPED' : 'STANDBY',
           action: 'WAIT',
@@ -812,7 +818,7 @@ export function F35CockpitDashboard() {
           target: Number(p1Dec.target_multiplier ?? p1Dec.target ?? 2.0),
           step: Number(p1Dec.step ?? strat?.martingale_step ?? 0),
           maxStep: maxM,
-          message: String(p1Dec.reason || dec?.final_reason || 'Monitoring — no authorized Panel 1 entry.'),
+          message: p1WaitMsg,
         });
       }
 
@@ -852,6 +858,12 @@ export function F35CockpitDashboard() {
         });
       } else {
         const secState = String(p2Dec.state || strat?.sec_state || 'IDLE');
+        const p2Blocks: string[] = Array.isArray(p2Dec.blocking_reasons) && p2Dec.blocking_reasons.length > 0
+          ? p2Dec.blocking_reasons.map((b: any) => String(b))
+          : (Array.isArray(fr?.p2_blocking_reasons) ? fr.p2_blocking_reasons.map((b: any) => String(b)) : []);
+        const p2WaitMsg = p2Blocks.length > 0
+          ? `BLOCKED (${p2Blocks.join(', ')}) — Panel 2 WAIT enforced.`
+          : `${tlTag}SIEVE STATE: ${secState}${p2Dec.shadow_only ? ' [SHADOW ONLY]' : ''}${fusTag}`;
         setP2State({
           status: 'STANDBY',
           action: 'WAIT',
@@ -859,7 +871,7 @@ export function F35CockpitDashboard() {
           target: Number(p2Dec.target_multiplier ?? strat?.sec_target_multiplier ?? 2.0),
           step: Number(p2Dec.step ?? strat?.sec_compound_step ?? 0),
           maxStep: Number(p2Dec.max_step || strat?.sec_target_rounds || 4),
-          message: `${tlTag}SIEVE STATE: ${secState}${p2Dec.shadow_only ? ' [SHADOW ONLY]' : ''}${fusTag}`,
+          message: p2WaitMsg,
         });
       }
     };

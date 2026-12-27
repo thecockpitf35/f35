@@ -1255,6 +1255,10 @@ class BettingManager:
         self.sec_bet_round_no = 0
         self.sec_target_multiplier = 2.0
         self.sec_configured_multiplier = None
+        # Exact post-gate authorized stakes from the most recent _final_execution_gate run.
+        # None = gate has not overridden this round; 0.0 = gate suppressed; >0 = exact authorized KES.
+        self._last_p1_authorized_stake: Optional[float] = None
+        self._last_p2_authorized_stake: Optional[float] = None
 
         # Harmonic Intelligence & Safety Engines (v2)
         self.overload_detector = GammaOverloadDetector(self.engine)
@@ -2233,6 +2237,272 @@ class BettingManager:
             self.defensive_mode = False
             return 0.50
 
+    def _evaluate_panel_authorizations(self, *, panels_info: list = None) -> Dict[str, Any]:
+        """
+        Single authoritative evaluation of every mandatory Panel 1 and Panel 2
+        execution safety gate before publishing betting_status.json / signal_state.json.
+
+        Guarantees:
+        - A panel can NEVER report BET or approved_stake > 0 unless it passed every
+          mandatory gate applicable to it.
+        - A blocking restriction recorded in risk_restrictions can NEVER coexist
+          with an actionable BET for the affected panel(s).
+        - Approved stake is the exact whole-KES post-gate authorized stake (never
+          an un-gated proposed or cached stake).
+        - Informational tags (e.g. dry_run_virtual_mode) and absent advisory
+          research engines (fusion/hunter/missing tail_lock) never block valid BETs.
+        """
+        sg_enabled = bool(getattr(self, "_sg_enabled", True))
+        sg_frozen = bool(getattr(self, "_sg_freeze_new", False)) and sg_enabled
+        profit_locked = bool(getattr(self, "is_profit_target_locked", False))
+        stop_loss_locked = bool(getattr(self, "is_stop_loss_locked", False))
+        session_active = bool(getattr(getattr(self, "engine", None), "session_active", True))
+        tail_lock_status = getattr(self, "_last_tail_lock_pub", None)
+        tail_lock_active = bool(isinstance(tail_lock_status, dict) and tail_lock_status.get("active"))
+        auto_bet = bool(getattr(self, "auto_bet_enabled", False))
+        dry_run = bool(getattr(self, "dry_run", True))
+        scraper = getattr(self, "scraper", None)
+        sys_mode = str(getattr(scraper, "system_mode", "RUNNING") or "RUNNING").upper() if scraper is not None else "RUNNING"
+        eff_panels = panels_info if panels_info is not None else list(getattr(self, "panels", None) or [])
+        panels_count = len(eff_panels)
+
+        p1_enabled = bool(getattr(self, "panel1_enabled", True))
+        p2_enabled = bool(getattr(self, "panel2_enabled", True))
+        p1_unknown = bool(getattr(self, "_p1_unknown_order", False))
+        p2_unknown = bool(getattr(self, "_p2_unknown_order", False))
+        exec_adapter = getattr(self, "exec_adapter", None)
+        if exec_adapter is not None and hasattr(exec_adapter, "can_prepare"):
+            try:
+                p1_can, _ = exec_adapter.can_prepare("P1")
+                if not p1_can:
+                    p1_unknown = True
+            except Exception:
+                pass
+            try:
+                p2_can, _ = exec_adapter.can_prepare("P2")
+                if not p2_can:
+                    p2_unknown = True
+            except Exception:
+                pass
+
+        # Extract CRA state (honoring shadow_mode so shadow CRA never falsely vetoes)
+        cra_obj = getattr(self, "last_capital_risk_decision", None)
+        cra_dict = cra_obj.to_dict() if (cra_obj is not None and hasattr(cra_obj, "to_dict")) else None
+        cra_shadow = bool(getattr(getattr(self, "capital_risk", None), "shadow_mode", False))
+        cra_action = ""
+        cra_risk_level = ""
+        cra_max_stake: Optional[float] = None
+        cra_budget_frac: Optional[float] = None
+        cra_allow_secondary = True
+        if cra_obj is not None:
+            raw_act = getattr(cra_obj, "action", None)
+            cra_action = str(getattr(raw_act, "value", raw_act) or "").upper()
+            raw_rl = getattr(cra_obj, "risk_level", None)
+            cra_risk_level = str(getattr(raw_rl, "value", raw_rl) or "").upper()
+            raw_ms = getattr(cra_obj, "max_stake", None)
+            if raw_ms is not None:
+                try:
+                    ms_val = float(raw_ms)
+                    cra_max_stake = ms_val if math.isfinite(ms_val) else 0.0
+                except (TypeError, ValueError):
+                    cra_max_stake = 0.0
+            raw_bf = getattr(cra_obj, "risk_budget_fraction", None)
+            if raw_bf is not None:
+                try:
+                    bf_val = float(raw_bf)
+                    cra_budget_frac = bf_val if math.isfinite(bf_val) else None
+                except (TypeError, ValueError):
+                    cra_budget_frac = None
+            if hasattr(cra_obj, "allow_secondary"):
+                cra_allow_secondary = bool(getattr(cra_obj, "allow_secondary"))
+        elif isinstance(cra_dict, dict):
+            cra_action = str(cra_dict.get("action") or "").upper()
+            cra_risk_level = str(cra_dict.get("risk_level") or "").upper()
+
+        # Raw strategy signals
+        p1_raw_sig = str(getattr(self, "last_signal", "WAIT") or "WAIT").upper()
+        p1_raw_act = (
+            "BET" if p1_raw_sig == "BET"
+            else ("STOP" if p1_raw_sig == "STOP"
+                  else ("UNKNOWN_RECONCILE" if p1_raw_sig == "UNKNOWN_RECONCILE"
+                        else ("FAILED_CLICK" if p1_raw_sig == "FAILED_CLICK" else "WAIT")))
+        )
+        p1_proposed_stake = float(getattr(self, "last_stake", 0.0) or 0.0) if p1_raw_act == "BET" else 0.0
+        p2_state_str = str(getattr(self, "sec_state", "IDLE") or "IDLE")
+        p2_wants_bet = p2_state_str in ("WAITING_BET_1", "BET_1_PENDING", "COMPOUNDING", "COMPOUNDING_PENDING")
+        p2_raw_act = "BET" if p2_wants_bet else "WAIT"
+        p2_proposed_stake = float(getattr(self, "sec_current_stake", 0.0) or 0.0) if p2_wants_bet else 0.0
+
+        # Canonical stake / reserve parameters
+        min_stake = max(1, int(getattr(self, "min_stake", 1) or 1))
+        bare_min = float(getattr(self, "bare_min_balance", 0.0) or 0.0)
+        bal_known = getattr(self, "current_balance", None) is not None
+        cur_b = float(self.current_balance) if bal_known else 0.0
+        res_b = float(getattr(self, "reserved_profits_banked", 0.0) or 0.0)
+        wagerable = max(0.0, cur_b - res_b)
+
+        # Build canonical risk_restrictions list
+        restrictions: List[str] = []
+        global_blocks: List[str] = []
+        p1_blocks: List[str] = []
+        p2_blocks: List[str] = []
+
+        if dry_run:
+            restrictions.append("dry_run_virtual_mode")
+        if sg_frozen:
+            global_blocks.append("settlement_guard_frozen")
+        if profit_locked:
+            global_blocks.append("profit_target_locked")
+        if stop_loss_locked:
+            global_blocks.append("stop_loss_locked")
+        if not session_active:
+            global_blocks.append("session_inactive")
+        if tail_lock_active:
+            global_blocks.append("tail_lock_active")
+        if auto_bet and sys_mode != "RUNNING":
+            global_blocks.append("system_mode_not_running")
+        if auto_bet and panels_count == 0:
+            global_blocks.append("panels_unavailable")
+        if cra_obj is not None and not cra_shadow:
+            if cra_action in ("STOP", "FREEZE", "BLOCK", "DENY", "HOLD"):
+                global_blocks.append("cra_blocked")
+            elif cra_max_stake is not None and cra_max_stake <= 0:
+                global_blocks.append("cra_zero_max_stake")
+
+        # Panel 1 mandatory gates
+        if not p1_enabled:
+            p1_blocks.append("panel1_disabled")
+        if p1_unknown:
+            p1_blocks.append("p1_unknown_order_lock")
+        if cra_obj is not None and not cra_shadow and cra_action == "NO_NEW_SEQUENCE":
+            if not bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False)):
+                p1_blocks.append("p1_cra_no_new_sequence")
+        if auto_bet and panels_count == 1 and not p2_enabled:
+            pass
+        elif auto_bet and panels_count < 1:
+            p1_blocks.append("p1_panel_unavailable")
+
+        p1_post_gate = getattr(self, "_last_p1_authorized_stake", None)
+        p1_cand_stake = float(p1_post_gate) if p1_post_gate is not None else p1_proposed_stake
+        if not math.isfinite(p1_cand_stake) or p1_cand_stake < 0:
+            p1_cand_stake = 0.0
+        p1_approved_int = float(math.floor(p1_cand_stake + 1e-9)) if p1_cand_stake > 0 else 0.0
+        if cra_obj is not None and not cra_shadow and cra_max_stake is not None and cra_max_stake > 0:
+            p1_approved_int = float(math.floor(min(p1_approved_int, cra_max_stake) + 1e-9))
+
+        if p1_raw_act == "BET":
+            if p1_post_gate is not None and float(p1_post_gate) <= 0:
+                p1_blocks.append("p1_below_min_stake")
+            elif p1_approved_int < min_stake:
+                p1_blocks.append("p1_below_min_stake")
+            elif bal_known:
+                headroom_p1 = wagerable - 5.0
+                if cur_b < bare_min or cur_b < p1_approved_int or (p1_post_gate is None and p1_approved_int > headroom_p1):
+                    p1_blocks.append("p1_insufficient_capital")
+
+        # Panel 1 effective result
+        all_p1_blocks = list(dict.fromkeys(global_blocks + p1_blocks))
+        p1_authorized = bool(
+            p1_raw_act == "BET"
+            and p1_approved_int >= min_stake
+            and len(all_p1_blocks) == 0
+        )
+        p1_effective_action = "BET" if p1_authorized else (p1_raw_act if p1_raw_act != "BET" else "WAIT")
+        p1_approved_stake = p1_approved_int if p1_authorized else 0.0
+
+        # Panel 2 mandatory gates
+        if not p2_enabled:
+            p2_blocks.append("panel2_disabled")
+        if p2_unknown:
+            p2_blocks.append("p2_unknown_order_lock")
+        if cra_obj is not None and not cra_shadow:
+            if (
+                cra_risk_level in ("HIGH", "EXTREME")
+                or (cra_budget_frac is not None and cra_budget_frac < 0.50)
+                or (not cra_allow_secondary)
+                or cra_action == "WAIT"
+            ):
+                p2_blocks.append("p2_cra_denied")
+        if auto_bet and panels_count < 2 and p2_wants_bet and not bool(getattr(self, "dry_run", True)):
+            p2_blocks.append("p2_panel_unavailable")
+
+        p2_post_gate = getattr(self, "_last_p2_authorized_stake", None)
+        p2_cand_stake = float(p2_post_gate) if p2_post_gate is not None else p2_proposed_stake
+        if not math.isfinite(p2_cand_stake) or p2_cand_stake < 0:
+            p2_cand_stake = 0.0
+        p2_approved_int = float(math.floor(p2_cand_stake + 1e-9)) if p2_cand_stake > 0 else 0.0
+        if cra_obj is not None and not cra_shadow and cra_max_stake is not None and cra_max_stake > 0:
+            p2_cra_cap = max(0.0, cra_max_stake - p1_approved_stake)
+            p2_approved_int = float(math.floor(min(p2_approved_int, p2_cra_cap) + 1e-9))
+
+        if p2_raw_act == "BET":
+            if p2_post_gate is not None and float(p2_post_gate) <= 0:
+                p2_blocks.append("p2_below_min_stake")
+            elif p2_approved_int < min_stake:
+                p2_blocks.append("p2_below_min_stake")
+            elif bal_known:
+                headroom_p2 = wagerable - 5.0 - p1_approved_stake
+                if (
+                    cur_b < bare_min
+                    or cur_b < (p1_approved_stake + p2_approved_int)
+                    or (p2_post_gate is None and p2_approved_int > headroom_p2)
+                ):
+                    p2_blocks.append("p2_insufficient_capital")
+
+        all_p2_blocks = list(dict.fromkeys(global_blocks + p2_blocks))
+        p2_authorized = bool(
+            p2_raw_act == "BET"
+            and p2_approved_int >= min_stake
+            and len(all_p2_blocks) == 0
+        )
+        p2_effective_action = "BET" if p2_authorized else "WAIT"
+        p2_approved_stake = p2_approved_int if p2_authorized else 0.0
+
+        # Consolidate all restrictions for risk_restrictions field (deduped)
+        for code in global_blocks + p1_blocks + p2_blocks:
+            if code not in restrictions:
+                restrictions.append(code)
+
+        disagreements: List[str] = []
+        fusion_snap = getattr(self, "_last_fusion", None)
+        if isinstance(fusion_snap, dict) and fusion_snap.get("decision_eligible") is False:
+            disagreements.append("fusion_not_decision_eligible")
+        if ("cra_blocked" in global_blocks or "cra_zero_max_stake" in global_blocks) and p1_raw_sig == "BET":
+            disagreements.append(f"cra_blocked_strategy_bet:{(cra_dict or {}).get('reason', '')}")
+        if p1_raw_act == "BET" and not p1_authorized:
+            disagreements.append(f"p1_safety_suppressed:{','.join(all_p1_blocks)}")
+        if p2_raw_act == "BET" and not p2_authorized:
+            disagreements.append(f"p2_safety_suppressed:{','.join(all_p2_blocks)}")
+
+        return {
+            "sg_frozen": sg_frozen,
+            "sg_enabled": sg_enabled,
+            "tail_lock_status": tail_lock_status,
+            "cra_dict": cra_dict,
+            "restrictions": restrictions,
+            "global_blocks": global_blocks,
+            "p1_blocks": all_p1_blocks,
+            "p2_blocks": all_p2_blocks,
+            "disagreements": disagreements,
+            "p1_raw_sig": p1_raw_sig,
+            "p1_raw_act": p1_raw_act,
+            "p1_proposed_stake": p1_proposed_stake,
+            "p1_action": p1_effective_action,
+            "p1_approved_stake": p1_approved_stake,
+            "p1_authorized": p1_authorized,
+            "p2_state_str": p2_state_str,
+            "p2_raw_act": p2_raw_act,
+            "p2_proposed_stake": p2_proposed_stake,
+            "p2_action": p2_effective_action,
+            "p2_approved_stake": p2_approved_stake,
+            "p2_authorized": p2_authorized,
+            "lifecycle_state": "DECISION_READY" if (p1_authorized or p2_authorized) else "WAIT_BLOCKED",
+            "authorization_stage": (
+                "AUTO_EXECUTION" if (auto_bet and (p1_authorized or p2_authorized))
+                else ("FINAL_MANUAL_DIRECTIVE" if (p1_authorized or p2_authorized) else "BLOCKED")
+            ),
+        }
+
     def save_status(self, panels_info: list = None):
         """Saves current Betting Manager state & UI Monitor results to a JSON file."""
         try:
@@ -2240,7 +2510,6 @@ class BettingManager:
             res_b = float(getattr(self, "reserved_profits_banked", 0.0))
             pk_b = float(getattr(self, "_peak_balance", cur_b))
             intel_snap = self.get_intelligence_snapshot() if hasattr(self, "get_intelligence_snapshot") else None
-            sg_frozen = bool(getattr(self, "_sg_freeze_new", False))
             sg_pending = len(getattr(self, "_sg_pending_credits", []) or [])
             sg_gap = float(getattr(self, "_sg_cumulative_gap", 0.0) or 0.0)
             hunter_status = {
@@ -2256,59 +2525,31 @@ class BettingManager:
                 "transition": str(getattr(self, "_hc_last_transition", "") or ""),
                 "arm_reason": str(getattr(self, "hunter_arm_reason", "") or ""),
             }
-            tail_lock_status = getattr(self, "_last_tail_lock_pub", None)
+            auth_eval = self._evaluate_panel_authorizations(panels_info=panels_info)
+            sg_frozen = auth_eval["sg_frozen"]
+            tail_lock_status = auth_eval["tail_lock_status"]
+            cra_dict = auth_eval["cra_dict"]
+            restrictions = auth_eval["restrictions"]
+            disagreements = auth_eval["disagreements"]
+            p1_raw_sig = auth_eval["p1_raw_sig"]
+            p1_act = auth_eval["p1_action"]
+            p1_stk = auth_eval["p1_approved_stake"]
+            p1_authorized = auth_eval["p1_authorized"]
+            p2_state_str = auth_eval["p2_state_str"]
+            p2_act = auth_eval["p2_action"]
+            p2_stk = auth_eval["p2_approved_stake"]
+            p2_authorized = auth_eval["p2_authorized"]
+            lc_state = auth_eval["lifecycle_state"]
+            auth_stage = auth_eval["authorization_stage"]
             r_num = int(getattr(getattr(self, "scraper", None), "round_number", 0) or 0)
             comp_r = int(getattr(self, "_last_completed_round_number", r_num) or 0)
             targ_r = comp_r + 1 if comp_r > 0 else (r_num + 1 if r_num > 0 else 0)
-            p1_raw_sig = str(getattr(self, "last_signal", "WAIT") or "WAIT").upper()
-            p1_act = "BET" if p1_raw_sig == "BET" else ("STOP" if p1_raw_sig == "STOP" else ("UNKNOWN_RECONCILE" if p1_raw_sig == "UNKNOWN_RECONCILE" else ("FAILED_CLICK" if p1_raw_sig == "FAILED_CLICK" else "WAIT")))
-            p1_stk = float(getattr(self, "last_stake", 0.0) or 0.0) if p1_act == "BET" else 0.0
             p1_step = int(getattr(self.engine, "martingale_step", 0))
             p1_max_step = int(getattr(self.engine, "current_M", getattr(self.engine, "base_M", 0)) or 0)
-            p2_state_str = str(getattr(self, "sec_state", "IDLE") or "IDLE")
-            p2_act = "BET" if p2_state_str in ("WAITING_BET_1", "BET_1_PENDING", "COMPOUNDING", "COMPOUNDING_PENDING") and bool(getattr(self, "panel2_enabled", True)) else "WAIT"
-            p2_stk = float(getattr(self, "sec_current_stake", 0.0) or 0.0) if p2_act == "BET" else 0.0
             p2_tgt = float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
             p2_step = int(getattr(self, "sec_compound_step", 0) or 0)
             p2_max_step = int(getattr(self, "sec_target_rounds", 0) or 0)
-            cra_dict = self.last_capital_risk_decision.to_dict() if getattr(self, "last_capital_risk_decision", None) is not None else None
-            restrictions = []
-            if bool(self.dry_run):
-                restrictions.append("dry_run_virtual_mode")
-            if sg_frozen:
-                restrictions.append("settlement_guard_frozen")
-            if bool(getattr(self, "_p1_unknown_order", False)):
-                restrictions.append("p1_unknown_order_lock")
-            if bool(getattr(self, "_p2_unknown_order", False)):
-                restrictions.append("p2_unknown_order_lock")
-            if isinstance(tail_lock_status, dict) and tail_lock_status.get("active"):
-                restrictions.append("tail_lock_active")
-            if bool(getattr(self, "is_profit_target_locked", False)):
-                restrictions.append("profit_target_locked")
-            if bool(getattr(self, "is_stop_loss_locked", False)):
-                restrictions.append("stop_loss_locked")
             fusion_snap = getattr(self, "_last_fusion", None)
-            disagreements = []
-            if isinstance(fusion_snap, dict) and fusion_snap.get("decision_eligible") is False:
-                disagreements.append("fusion_not_decision_eligible")
-            if isinstance(cra_dict, dict) and str(cra_dict.get("action") or "").upper() in ("BLOCK", "DENY", "HOLD") and p1_raw_sig == "BET":
-                disagreements.append(f"cra_blocked_strategy_bet:{cra_dict.get('reason', '')}")
-            p1_authorized = bool(
-                p1_act == "BET"
-                and p1_stk > 0
-                and not sg_frozen
-                and not bool(getattr(self, "_p1_unknown_order", False))
-                and not (isinstance(cra_dict, dict) and str(cra_dict.get("action") or "").upper() in ("BLOCK", "DENY", "HOLD"))
-            )
-            p2_authorized = bool(
-                p2_act == "BET"
-                and p2_stk > 0
-                and not sg_frozen
-                and not bool(getattr(self, "_p2_unknown_order", False))
-                and bool(getattr(self, "panel2_enabled", True))
-            )
-            lc_state = "DECISION_READY" if (p1_authorized or p2_authorized) else "WAIT_BLOCKED"
-            auth_stage = "AUTO_EXECUTION" if bool(self.auto_bet_enabled) else ("FINAL_MANUAL_DIRECTIVE" if (p1_authorized or p2_authorized) else "BLOCKED")
             authoritative_decision = None
             if _build_decision_snapshot is not None:
                 authoritative_decision = _build_decision_snapshot(
@@ -2323,26 +2564,28 @@ class BettingManager:
                     authorization_stage=auth_stage,
                     panel1={
                         "action": p1_act,
-                        "approved_stake": p1_stk if p1_authorized else 0.0,
-                        "proposed_stake": float(getattr(self, "last_stake", 0.0) or 0.0),
+                        "approved_stake": p1_stk,
+                        "proposed_stake": auth_eval["p1_proposed_stake"],
                         "target_multiplier": 2.00,
                         "step": p1_step,
                         "max_step": p1_max_step,
                         "state": p1_raw_sig,
                         "authorized": p1_authorized,
                         "shadow_only": False,
+                        "blocking_reasons": auth_eval["p1_blocks"],
                         "reason": str(getattr(self, "last_reason", "") or ""),
                     },
                     panel2={
                         "action": p2_act,
-                        "approved_stake": p2_stk if p2_authorized else 0.0,
-                        "proposed_stake": float(getattr(self, "sec_current_stake", 0.0) or 0.0),
+                        "approved_stake": p2_stk,
+                        "proposed_stake": auth_eval["p2_proposed_stake"],
                         "target_multiplier": p2_tgt,
                         "step": p2_step,
                         "max_step": p2_max_step,
                         "state": p2_state_str,
                         "authorized": p2_authorized,
                         "shadow_only": False,
+                        "blocking_reasons": auth_eval["p2_blocks"],
                         "reason": f"sec_state={p2_state_str}",
                     },
                     hunter=hunter_status,
@@ -2370,10 +2613,18 @@ class BettingManager:
                         "precision_intelligence": intel_snap if isinstance(intel_snap, dict) else None,
                         "cra": cra_dict,
                         "safety_blocks": restrictions,
+                        "p1_authority": {
+                            "enabled": bool(getattr(self, "panel1_enabled", True)),
+                            "authorized": p1_authorized,
+                            "approved_stake": p1_stk,
+                            "blocking_reasons": auth_eval["p1_blocks"],
+                        },
                         "p2_authority": {
                             "enabled": bool(getattr(self, "panel2_enabled", True)),
                             "state": p2_state_str,
                             "authorized": p2_authorized,
+                            "approved_stake": p2_stk,
+                            "blocking_reasons": auth_eval["p2_blocks"],
                             "shadow_only": False,
                         },
                         "disagreements": disagreements,
@@ -2387,6 +2638,10 @@ class BettingManager:
                     source="betting_manager.save_status",
                     ttl_seconds=DEFAULT_DECISION_TTL_SECONDS,
                 )
+
+            # Never emit a contradictory legacy last_signal/last_stake when P1 is blocked
+            status_last_signal = p1_act if p1_raw_sig == "BET" else self.last_signal
+            status_last_stake = float(p1_stk) if p1_authorized else (0.0 if p1_raw_sig == "BET" else float(self.last_stake))
 
             status_data = {
                 "last_updated": datetime.now(timezone.utc).isoformat(),
@@ -2407,8 +2662,8 @@ class BettingManager:
                 "last_balance_event_type": str(getattr(self, "_last_balance_event_type", "BASELINE_INITIALIZED")),
                 "last_external_delta": float(getattr(self, "_last_external_delta", 0.0)),
                 "panels_count": len(self.panels),
-                "last_signal": self.last_signal,
-                "last_stake": float(self.last_stake),
+                "last_signal": status_last_signal,
+                "last_stake": status_last_stake,
                 "last_reason": self.last_reason,
                 "decision": authoritative_decision,
                 "control": {
@@ -10552,20 +10807,20 @@ class BettingManager:
                     _reasons.append(_hb)
             except Exception:
                 pass
-            # Mark pre-execution directive explicitly as EVALUATING_NEXT_ROUND when auto-bet
-            # still has to pass balance protection & final execution gate below.
-            _pre_exec_evaluating = bool(getattr(self, "auto_bet_enabled", False))
+            # Always publish pre-gate snapshot as EVALUATING_NEXT_ROUND / STANDBY (stake=0.0)
+            # so NO un-gated BET can leak into signal_state.json in auto OR manual mode;
+            # save_status() at end of handle_round_end publishes the final authorized decision.
             publish_signal(
-                action="STANDBY" if _pre_exec_evaluating else ("BET" if (sig == "BET" and stake > 0) else "STANDBY"),
+                action="STANDBY",
                 panel=1,
-                stake=float(stake if (sig == "BET" and stake > 0) else 0.0),
+                stake=0.0,
                 target=2.00,
                 step=int(getattr(self.engine, "martingale_step", 0)),
                 round_number=int(round_no + 1),
                 completed_round_number=int(round_no),
                 target_round_number=int(round_no + 1),
-                lifecycle_state="EVALUATING_NEXT_ROUND" if _pre_exec_evaluating else ("DECISION_READY" if (sig == "BET" and stake > 0) else "WAIT_BLOCKED"),
-                authorization_stage="CAPITAL_AUTHORIZED" if _pre_exec_evaluating else ("FINAL_MANUAL_DIRECTIVE" if (sig == "BET" and stake > 0) else "BLOCKED"),
+                lifecycle_state="EVALUATING_NEXT_ROUND",
+                authorization_stage="CAPITAL_AUTHORIZED",
                 reasons=_reasons,
                 reason=str(reason or ""),
                 fusion=getattr(self, "_last_fusion", None),
@@ -11509,6 +11764,9 @@ class BettingManager:
         p1_placed = False
         p2_placed = False
         target_to_configure = 2.00
+        # Reset post-gate stake trackers before executing P1/P2 for this round
+        self._last_p1_authorized_stake = None
+        self._last_p2_authorized_stake = None
 
         async def run_primary_task():
             nonlocal p1_placed, primary_action, primary_stake
@@ -11519,6 +11777,8 @@ class BettingManager:
                 _p1_can, _p1_why = self.exec_adapter.can_prepare("P1")
                 if getattr(self, "_p1_unknown_order", False) or not _p1_can:
                     logger.error(f"🛑 [P1 UNKNOWN LOCK] Retaining prior state & blocking new P1 bet: {_p1_why}")
+                    self._last_p1_authorized_stake = 0.0
+                    self.last_stake = 0.0
                     self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "P1", "UNKNOWN_LOCK_HOLD", _p1_why, round_no=round_no + 1, panel_id="P1")
                     return
 
@@ -11548,6 +11808,8 @@ class BettingManager:
                     p1_placed = False
                     self._p1_bet_active = False
                     self._pending_p1_stake = 0.0
+                    self._last_p1_authorized_stake = 0.0
+                    self.last_signal = "WAIT"
                     self.last_stake = 0.0
                     self.last_base_stake = 0.0
                     self.last_injection_stake = 0.0
@@ -11564,6 +11826,8 @@ class BettingManager:
                             pass
                     return
                 primary_stake = gate_stake
+                self._last_p1_authorized_stake = float(primary_stake)
+                self.last_stake = float(primary_stake)
                 self.bet_ledger.authorize(
                     _p1_entry.event_id,
                     approved_combined_int=int(primary_stake),
@@ -11625,6 +11889,7 @@ class BettingManager:
                     self._p1_bet_active = True
                     self._pending_p1_stake = float(primary_stake)
                     self.last_signal = "UNKNOWN_RECONCILE"
+                    self._last_p1_authorized_stake = 0.0
                     if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
                         try:
                             self.injector.settle("unknown", bet_id=self.injector.pending_bet.bet_id)
@@ -11641,6 +11906,7 @@ class BettingManager:
                     p1_placed = False
                     self._p1_bet_active = False
                     self._pending_p1_stake = 0.0
+                    self._last_p1_authorized_stake = 0.0
                     self.last_signal = "FAILED_CLICK"
                     self.last_stake = 0.0
                     self.last_base_stake = 0.0
@@ -11674,6 +11940,7 @@ class BettingManager:
                 _p2_can, _p2_why = self.exec_adapter.can_prepare("P2")
                 if getattr(self, "_p2_unknown_order", False) or not _p2_can:
                     logger.error(f"🛑 [P2 UNKNOWN LOCK] Blocking new P2 bet: {_p2_why}")
+                    self._last_p2_authorized_stake = 0.0
                     self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "P2", "UNKNOWN_LOCK_HOLD", _p2_why, round_no=round_no + 1, panel_id="P2")
                     return
 
@@ -11703,9 +11970,12 @@ class BettingManager:
                     p2_placed = False
                     self._p2_bet_active = False
                     self._pending_p2_stake = 0.0
+                    self._last_p2_authorized_stake = 0.0
+                    self.sec_current_stake = 0.0
                     self.sec_state = "IDLE" if self.sec_state == "WAITING_BET_1" else "IDLE"
                     return
                 secondary_stake = _p2_gate_stake
+                self._last_p2_authorized_stake = float(secondary_stake)
                 self.sec_current_stake = secondary_stake
                 self.bet_ledger.authorize(_p2_entry.event_id, approved_combined_int=int(secondary_stake), reason=_p2_gate_reason)
                 self.bet_ledger.reserve(_p2_entry.event_id, "capital_auth_reserved")
@@ -11796,6 +12066,7 @@ class BettingManager:
                         self._active_p2_order_id = _p2_rid
                         self._p2_bet_active = True
                         self._pending_p2_stake = secondary_stake
+                        self._last_p2_authorized_stake = 0.0
                     else:
                         _sec_reason = str(getattr(self, "_last_exec_reason", "EXECUTION_REJECTED") or "EXECUTION_REJECTED")
                         if self.dry_run:
@@ -11835,6 +12106,8 @@ class BettingManager:
                                 p2_placed = False
                                 self._p2_bet_active = False
                                 self._pending_p2_stake = 0.0
+                                self._last_p2_authorized_stake = 0.0
+                                self.sec_current_stake = 0.0
                                 if self.sec_state == "WAITING_BET_1":
                                     self.sec_state = "IDLE"
                                 else:
@@ -11848,6 +12121,8 @@ class BettingManager:
                             p2_placed = False
                             self._p2_bet_active = False
                             self._pending_p2_stake = 0.0
+                            self._last_p2_authorized_stake = 0.0
+                            self.sec_current_stake = 0.0
                             if self.sec_state == "WAITING_BET_1":
                                 self.sec_state = "IDLE"
                             else:
