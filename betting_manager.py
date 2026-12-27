@@ -4093,9 +4093,36 @@ class BettingManager:
             self._active_p2_order_id = None
         if not hasattr(self, "_last_exec_outcome"):
             self._last_exec_outcome = "IDLE"
+        if not hasattr(self, "_last_exec_reason"):
+            self._last_exec_reason = "IDLE"
         if not hasattr(self, "_last_exec_order_id"):
             self._last_exec_order_id = ""
         self._p0_initialized = True
+
+    def _is_secondary_missing_panel_sim_authorized(self) -> bool:
+        """
+        Explicit authorization gate for simulating a secondary (P2) bet when the
+        second DOM panel is unavailable during dry-run. Defaults to False (fail-closed)
+        so genuine failures or unexpected missing panels never silently book SIMULATED_PLACED.
+        """
+        if not bool(getattr(self, "dry_run", False)):
+            return False
+        explicit_attr = getattr(self, "allow_missing_secondary_panel_sim", None)
+        if isinstance(explicit_attr, bool):
+            return explicit_attr
+        cfg = getattr(self, "config", None)
+        if not isinstance(cfg, dict):
+            return False
+        bot_cfg = cfg.get("bot") if isinstance(cfg.get("bot"), dict) else {}
+        if "dry_run_allow_missing_panel_sim" in bot_cfg:
+            return bool(bot_cfg.get("dry_run_allow_missing_panel_sim"))
+        sec_cfg = cfg.get("secondary_betting") if isinstance(cfg.get("secondary_betting"), dict) else {}
+        if "allow_missing_panel_sim" in sec_cfg:
+            return bool(sec_cfg.get("allow_missing_panel_sim"))
+        sec_nested = cfg.get("secondary") if isinstance(cfg.get("secondary"), dict) else {}
+        if "allow_missing_panel_sim" in sec_nested:
+            return bool(sec_nested.get("allow_missing_panel_sim"))
+        return False
 
     def reconcile_unknown_order(
         self,
@@ -4259,9 +4286,11 @@ class BettingManager:
         self._ensure_p0_authorities()
         panel_id = "P1" if panel_index == 0 else "P2"
         self._last_exec_outcome = "REJECTED"
+        self._last_exec_reason = "REJECTED"
 
         if self.is_profit_target_locked or self.is_stop_loss_locked or not getattr(self.engine, "session_active", True):
             logger.info(f"🛡️ [Session Locked] Refusing to place bet on panel #{panel_index + 1}: {self.session_lock_reason or 'Session is locked'}")
+            self._last_exec_reason = "SESSION_LOCKED"
             return False
 
         # P0 F05: Durable UNKNOWN-order lock check BEFORE touching DOM
@@ -4271,6 +4300,7 @@ class BettingManager:
             msg = f"Panel {panel_id} blocked by unresolved UNKNOWN order — reconcile before next entry."
             logger.error(f"🛑 [UNKNOWN LOCK] {msg}")
             self._last_exec_outcome = "UNKNOWN"
+            self._last_exec_reason = "PANEL_UNKNOWN_LOCK"
             self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "PANEL_UNKNOWN_LOCK", msg, panel_id=panel_id)
             return False
 
@@ -4278,11 +4308,13 @@ class BettingManager:
         if not can_prep:
             logger.error(f"🛑 [EXECUTION ADAPTER LOCK] Panel {panel_id} cannot prepare new order: {prep_why}")
             self._last_exec_outcome = "UNKNOWN" if "UNKNOWN" in prep_why else "REJECTED"
+            self._last_exec_reason = "ADAPTER_PREPARE_BLOCKED"
             self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "ADAPTER_PREPARE_BLOCKED", prep_why, panel_id=panel_id)
             return False
 
         if len(self.panels) <= panel_index:
             logger.warning(f"⚠️ Panel #{panel_index + 1} is not available.")
+            self._last_exec_reason = "PANEL_UNAVAILABLE"
             return False
 
         try:
@@ -4298,6 +4330,7 @@ class BettingManager:
                 else:
                     self._p2_unknown_order = True
                 self._last_exec_outcome = "UNKNOWN"
+                self._last_exec_reason = "EXCEPTION_POST_CLICK"
                 self._emit_diag(
                     DiagnosticSeverity.LEVEL_3_CRITICAL,
                     "execution",
@@ -4306,10 +4339,13 @@ class BettingManager:
                     panel_id=panel_id,
                 )
             elif rec is not None and rec.state == OrderState.PREPARED:
-                self.exec_adapter.mark_outcome(active_oid, OrderState.REJECTED, f"EXCEPTION_PRE_CLICK: {e}")
-                self._last_exec_outcome = "REJECTED"
+                _pre_state = OrderState.SIMULATED_REJECTED if self.dry_run else OrderState.REJECTED
+                self.exec_adapter.mark_outcome(active_oid, _pre_state, f"EXCEPTION_PRE_CLICK: {e}")
+                self._last_exec_outcome = _pre_state.value
+                self._last_exec_reason = "EXCEPTION_PRE_CLICK"
                 self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "execution", "EXCEPTION_PRE_CLICK", str(e), panel_id=panel_id)
             else:
+                self._last_exec_reason = "EXCEPTION"
                 self.log_error("execute_bet", "EXCEPTION", str(e), panel_index, stake)
                 self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "execution", "EXCEPTION", str(e), panel_id=panel_id)
             return False
@@ -4319,12 +4355,14 @@ class BettingManager:
         panel_id = "P1" if panel_index == 0 else "P2"
         if self.is_profit_target_locked or self.is_stop_loss_locked or not getattr(self.engine, "session_active", True):
             logger.info(f"🛡️ [Session Locked] Refusing to place bet on panel #{panel_index + 1}: {self.session_lock_reason or 'Session is locked'}")
-            self._last_exec_outcome = "REJECTED"
+            self._last_exec_outcome = "SIMULATED_REJECTED" if self.dry_run else "REJECTED"
+            self._last_exec_reason = "SESSION_LOCKED"
             return False
 
         if len(self.panels) <= panel_index:
             logger.warning(f"⚠️ Panel index {panel_index} out of bounds during bet execution. Available panels: {len(self.panels)}")
-            self._last_exec_outcome = "REJECTED"
+            self._last_exec_outcome = "SIMULATED_REJECTED" if self.dry_run else "REJECTED"
+            self._last_exec_reason = "PANEL_UNAVAILABLE"
             return False
 
         # Canonical P0 stake policy: WHOLE KES floored DOWN (never inflate)
@@ -4336,7 +4374,8 @@ class BettingManager:
         if not _exec_approval.approved:
             logger.warning(f"🛡️ [Stake Policy] Refusing bet on panel #{panel_index + 1}: {_exec_approval.reason} (proposed={stake})")
             self.log_error("execute_bet", "STAKE_POLICY_REJECTED", _exec_approval.reason, panel_index, stake)
-            self._last_exec_outcome = "REJECTED"
+            self._last_exec_outcome = "SIMULATED_REJECTED" if self.dry_run else "REJECTED"
+            self._last_exec_reason = "STAKE_POLICY_REJECTED"
             return False
         stake_int = _exec_approval.approved_int
         actual_stake = float(stake_int)
@@ -4378,8 +4417,10 @@ class BettingManager:
                 except Exception as read_err:
                     logger.error(f"🚨 [DOM VERIFICATION ABORT] Failed to read stake input on panel #{panel_index + 1}: {read_err}")
                     self.log_error("execute_bet", "STAKE_READBACK_ERROR", str(read_err), panel_index, stake)
-                    self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"STAKE_READBACK_ERROR: {read_err}")
-                    self._last_exec_outcome = "REJECTED"
+                    _rej_state = OrderState.SIMULATED_REJECTED if self.dry_run else OrderState.REJECTED
+                    self.exec_adapter.mark_outcome(oid, _rej_state, f"STAKE_READBACK_ERROR: {read_err}")
+                    self._last_exec_outcome = _rej_state.value
+                    self._last_exec_reason = "STAKE_READBACK_ERROR"
                     return False
                 _dom_ok, _dom_num, _dom_reason = verify_exact_dom_stake(final_val, stake_int)
                 if not _dom_ok:
@@ -4388,8 +4429,10 @@ class BettingManager:
                         f"({_dom_reason}). Aborting bet placement."
                     )
                     self.log_error("execute_bet", "STAKE_CORRUPTION_ABORT", f"{_dom_reason} (dom={final_val!r})", panel_index, stake)
-                    self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"{_dom_reason} (dom={final_val!r})")
-                    self._last_exec_outcome = "REJECTED"
+                    _rej_state = OrderState.SIMULATED_REJECTED if self.dry_run else OrderState.REJECTED
+                    self.exec_adapter.mark_outcome(oid, _rej_state, f"{_dom_reason} (dom={final_val!r})")
+                    self._last_exec_outcome = _rej_state.value
+                    self._last_exec_reason = "STAKE_CORRUPTION_ABORT"
                     return False
                 verified_dom_val = final_val
                 logger.info(f"⚡ Verified EXACT stake input on panel #{panel_index + 1}: '{final_val.strip()}' == {stake_str} KES")
@@ -4398,8 +4441,10 @@ class BettingManager:
                 logger.info(f"💵 Stake on panel #{panel_index + 1} is already set to '{current_val.strip()}' (exact match {stake_str} KES). Skipping input.")
         else:
             self.log_error("execute_bet", "INPUT_MISSING", "Could not find stake input field", panel_index, stake)
-            self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, "INPUT_MISSING")
-            self._last_exec_outcome = "REJECTED"
+            _rej_state = OrderState.SIMULATED_REJECTED if self.dry_run else OrderState.REJECTED
+            self.exec_adapter.mark_outcome(oid, _rej_state, "INPUT_MISSING")
+            self._last_exec_outcome = _rej_state.value
+            self._last_exec_reason = "INPUT_MISSING"
             return False
 
         # 2. Click the "BET" button (single click ONLY — no fallback second click)
@@ -4411,11 +4456,13 @@ class BettingManager:
                 sub_ok, sub_why = self.exec_adapter.verify_and_begin_submit(oid, verified_dom_val, dry_run=True)
                 if not sub_ok:
                     self._last_exec_outcome = "SIMULATED_REJECTED"
+                    self._last_exec_reason = "DRY_RUN_VERIFY_FAILED"
                     self.log_error("execute_bet", "DRY_RUN_VERIFY_FAILED", sub_why, panel_index, stake)
                     return False
                 logger.info(f"🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #{panel_index + 1} with {stake_str} KES (no DOM click).")
                 self.exec_adapter.mark_outcome(oid, OrderState.SIMULATED_PLACED, "DRY_RUN_SIMULATED_ONLY")
                 self._last_exec_outcome = "SIMULATED_PLACED"
+                self._last_exec_reason = "DRY_RUN_SIMULATED_ONLY"
                 sim_bal_str = f"{self.dry_run_balance:.2f} KES"
                 alert_msg = (
                     f"🧪 *[DRY RUN / VIRTUAL] Bet Simulated* on Panel #{panel_index + 1}\n"
@@ -4509,11 +4556,14 @@ class BettingManager:
         elif state == "CANCEL":
             self.exec_adapter.mark_outcome(oid, OrderState.ACCEPTED, "ALREADY_CANCEL_STATE")
             self._last_exec_outcome = "ACCEPTED"
+            self._last_exec_reason = "ALREADY_CANCEL_STATE"
             logger.info(f"ℹ️ Bet already placed on panel #{panel_index + 1} (button is in CANCEL state).")
             return True
         else:
-            self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"INVALID_BUTTON_STATE({state})")
-            self._last_exec_outcome = "REJECTED"
+            _rej_state = OrderState.SIMULATED_REJECTED if self.dry_run else OrderState.REJECTED
+            self.exec_adapter.mark_outcome(oid, _rej_state, f"INVALID_BUTTON_STATE({state})")
+            self._last_exec_outcome = _rej_state.value
+            self._last_exec_reason = "INVALID_BUTTON_STATE"
             self.log_error("execute_bet", "INVALID_BUTTON_STATE", f"Bet button is in invalid state to place bet: {state}", panel_index, stake)
             alert_msg = f"⚠️ *Bet Placement Blocked* on Panel #{panel_index + 1} (button is in invalid state: {state})!"
             asyncio.create_task(self.send_telegram_alert(alert_msg))
@@ -11543,29 +11593,54 @@ class BettingManager:
                         self._p2_bet_active = True
                         self._pending_p2_stake = secondary_stake
                     else:
+                        _sec_reason = str(getattr(self, "_last_exec_reason", "EXECUTION_REJECTED") or "EXECUTION_REJECTED")
                         if self.dry_run:
-                            logger.info("🧪 [P2 SIM] execute_bet returned False in dry-run — booking SIMULATED_PLACED (never ACCEPTED).")
-                            self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_fallback_sim")
-                            self.capital_auth.release(_p2_rid)
-                            self._active_p2_event_id = _p2_entry.event_id
-                            self._active_p2_order_id = _p2_rid
-                            p2_placed = True
-                            self._p2_bet_active = True
-                            self._pending_p2_stake = secondary_stake
-                            try:
-                                self.consume_p2_generation(secondary_stake)
-                            except Exception:
-                                pass
-                            if self.sec_state == "WAITING_BET_1":
-                                self.sec_state = "BET_1_PENDING"
-                                self.sec_bet_round_no = round_no + 1
-                            elif self.sec_state == "COMPOUNDING":
-                                self.sec_state = "COMPOUNDING_PENDING"
-                                self.sec_bet_round_no = round_no + 1
+                            if _sec_reason == "PANEL_UNAVAILABLE" and self._is_secondary_missing_panel_sim_authorized():
+                                logger.info(
+                                    "🧪 [P2 SIM] Secondary panel unavailable under explicit simulation authorization "
+                                    "— booking SIMULATED_PLACED (never ACCEPTED)."
+                                )
+                                self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_panel_unavailable_authorized")
+                                self.capital_auth.release(_p2_rid)
+                                self._active_p2_event_id = _p2_entry.event_id
+                                self._active_p2_order_id = _p2_rid
+                                p2_placed = True
+                                self._p2_bet_active = True
+                                self._pending_p2_stake = secondary_stake
+                                try:
+                                    self.consume_p2_generation(secondary_stake)
+                                except Exception:
+                                    pass
+                                if self.sec_state == "WAITING_BET_1":
+                                    self.sec_state = "BET_1_PENDING"
+                                    self.sec_bet_round_no = round_no + 1
+                                elif self.sec_state == "COMPOUNDING":
+                                    self.sec_state = "COMPOUNDING_PENDING"
+                                    self.sec_bet_round_no = round_no + 1
+                            else:
+                                logger.error(
+                                    f"❌ [P2 DRY-RUN REJECTED] Secondary execute_bet failed ({_sec_reason}) "
+                                    f"— recording SIMULATED_REJECTED (never SIMULATED_PLACED)."
+                                )
+                                self.bet_ledger.mark_simulated_rejected(
+                                    _p2_entry.event_id, f"dry_run_execution_rejected:{_sec_reason}"
+                                )
+                                self.capital_auth.release(_p2_rid)
+                                self._active_p2_event_id = None
+                                self._active_p2_order_id = None
+                                p2_placed = False
+                                self._p2_bet_active = False
+                                self._pending_p2_stake = 0.0
+                                if self.sec_state == "WAITING_BET_1":
+                                    self.sec_state = "IDLE"
+                                else:
+                                    self.sec_state = "FAILED"
                         else:
                             logger.error("❌ Failed to place secondary panel bet.")
-                            self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.REJECTED, "execution_rejected")
+                            self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.REJECTED, f"execution_rejected:{_sec_reason}")
                             self.capital_auth.release(_p2_rid)
+                            self._active_p2_event_id = None
+                            self._active_p2_order_id = None
                             p2_placed = False
                             self._p2_bet_active = False
                             self._pending_p2_stake = 0.0
@@ -11574,13 +11649,13 @@ class BettingManager:
                             else:
                                 self.sec_state = "FAILED"
                 else:
-                    # Dry-run / sim: panels may be missing in DOM — mark explicitly SIMULATED_PLACED (never ACCEPTED)
-                    if self.dry_run or not self.auto_bet_enabled:
+                    # Only simulate missing secondary panel when dry-run fallback is explicitly authorized
+                    if self._is_secondary_missing_panel_sim_authorized():
                         logger.info(
-                            f"🧪 [P2 SIM] Panels < 2 on screen — booking SIMULATED_PLACED "
+                            f"🧪 [P2 SIM] Panels < 2 on screen (explicitly authorized) — booking SIMULATED_PLACED "
                             f"{secondary_stake:.2f} KES (state={self.sec_state})"
                         )
-                        self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_panels_missing")
+                        self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_panels_missing_authorized")
                         self.capital_auth.release(_p2_rid)
                         self._active_p2_event_id = _p2_entry.event_id
                         self._active_p2_order_id = _p2_rid
@@ -11597,10 +11672,28 @@ class BettingManager:
                         elif self.sec_state == "COMPOUNDING":
                             self.sec_state = "COMPOUNDING_PENDING"
                             self.sec_bet_round_no = round_no + 1
+                    elif self.dry_run:
+                        logger.warning(
+                            "⚠️ [P2 DRY-RUN REJECTED] Less than 2 panels available and missing-panel simulation "
+                            "fallback is not explicitly authorized — recording SIMULATED_REJECTED."
+                        )
+                        self.bet_ledger.mark_simulated_rejected(_p2_entry.event_id, "dry_run_panels_missing_unauthorized")
+                        self.capital_auth.release(_p2_rid)
+                        self._active_p2_event_id = None
+                        self._active_p2_order_id = None
+                        p2_placed = False
+                        self._p2_bet_active = False
+                        self._pending_p2_stake = 0.0
+                        if self.sec_state == "WAITING_BET_1":
+                            self.sec_state = "IDLE"
+                        else:
+                            self.sec_state = "FAILED"
                     else:
                         logger.warning("⚠️ Cannot place secondary bet: Less than 2 panels available on screen.")
                         self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.REJECTED, "panels_missing")
                         self.capital_auth.release(_p2_rid)
+                        self._active_p2_event_id = None
+                        self._active_p2_order_id = None
                         p2_placed = False
                         self._p2_bet_active = False
                         self._pending_p2_stake = 0.0

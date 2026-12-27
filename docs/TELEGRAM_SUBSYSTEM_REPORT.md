@@ -4,7 +4,7 @@
 **Repository:** `https://github.com/thecockpitf35/f35`  
 **Scope:** Telegram subsystem only (`telegram_pipeline.py`, `betting_manager.py`, `f35_telegram_broadcaster.py`, `test_telegram_pipeline.py`, `test_telegram_health.py`, `.github/workflows/ci.yml`).  
 **Protected files untouched:** `config_enhanced.yaml`, `research/phase1b/`.  
-**Git / CI note:** No `.git` directory is present in the workspace container (`HAS_DOT_GIT: False`). A new commit SHA and live GitHub Actions execution must be completed after pushing from Windows.
+**Repository & CI status:** The Telegram hardening changes are reconciled in commit `10e380f541966b9dc4b6a004c6fe4bfa6664571c`, pushed to `main`, and verified green in GitHub Actions [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446). (This documentation reconciliation update itself was authored in the `/app/applet` workspace container, which has no `.git` directory; commit and push this follow-up diff from the synced Windows checkout.)
 
 ---
 
@@ -19,7 +19,7 @@
 | TG-05 | **P1** | F-35 integrated broadcaster ignored API `ok` and lacked retry/dedup/redaction | Fire-and-forget dispatch logged delivery without verifying `resp["ok"]` | Hardened `betting_manager._dispatch_f35_broadcast()`: verifies `resp.get("ok") is True`, tracks per-channel stats, deduplicates `(channel_id, round_no, action, int(stake))` for 300s, handles HTTP 429 `retry_after` and transient/5xx backoff (max 3 attempts), never retries permanent 400/401/403/404, redacts tokens | **CLOSED** (`TestF35IntegratedBroadcaster`) |
 | TG-06 | **P1** | Standalone `f35_telegram_broadcaster.py` timestamp, delayed queue, retry, health, and 401/403 fallback defects | Naive vs aware timestamp mismatch, dropped rate-limited delayed items, plain-text retry on non-400 errors, health bound to `0.0.0.0` | Added UTC-safe `_parse_signal_age_seconds()` (fail-closed on invalid timestamps), retained rate-limited delayed items, requeued failed delayed items to `retry_queue`, restricted plain-text retry to HTTP 400 Markdown parse errors, added 300s dedup, redacted tokens, bound health server to `127.0.0.1` with real status | **CLOSED** (`TestStandaloneBroadcasterFixes`) |
 | TG-07 | **P2** | Coarse health reporting & incomplete shutdown awaiting | Process liveness alone implied healthy; cancelled tasks not awaited | Added `get_telegram_health_status()` distinguishing `DISABLED` / `MISCONFIGURED` / `MISCONFIGURED_NO_ADMIN` / `DEGRADED` / `STARTING` / `STOPPED` / `OPERATIONAL`, exposed in `get_health_status_data()`, tracked restart counters in `ensure_telegram_bots_running()`, awaited cancelled tasks in `stop()` | **CLOSED** (`TestTelegramHealthStatesAndLifecycle`) |
-| TG-08 | **P2** | Telegram tests missing from CI workflow | `.github/workflows/ci.yml` did not run Telegram and P0 suites | Added `test_telegram_pipeline`, `test_telegram_health`, and `test_p0_upgrade_roadmap` steps to `.github/workflows/ci.yml` | **CLOSED** (workflow updated; live run pending push) |
+| TG-08 | **P2** | Telegram tests missing from CI workflow | `.github/workflows/ci.yml` did not run Telegram and P0 suites | Added `test_telegram_pipeline`, `test_telegram_health`, and `test_p0_upgrade_roadmap` steps to `.github/workflows/ci.yml` | **CLOSED** (verified green in [CI Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446) on `10e380f541966b9dc4b6a004c6fe4bfa6664571c`) |
 
 ---
 
@@ -116,7 +116,7 @@ Updated `/.github/workflows/ci.yml` to run:
 - `test_telegram_health`
 - `test_p0_upgrade_roadmap`
 
-> **Honest boundary:** Because this container has no `.git` repository and no GitHub Actions runner, the updated workflow has not executed on GitHub yet. Commit and push from Windows to trigger CI.
+> **Verified status:** Pushed to `main` in commit `10e380f541966b9dc4b6a004c6fe4bfa6664571c` and verified green in GitHub Actions [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446). *(Historical note: initial implementation runs were executed in an isolated container without `.git` before the changes were pushed and CI-verified on GitHub.)*
 
 ---
 
@@ -146,16 +146,21 @@ python -m unittest test_telegram_pipeline test_telegram_health test_p0_upgrade_r
 
 ## 11. Remaining Operational Limitations
 
-1. **No live Telegram API validation:** This container has no live bot tokens or outbound Telegram connectivity; real BotFather auth, SSL/truststore behavior on Windows, webhook clearing (`409 Conflict`), and live channel formatting must be verified in a dedicated dry-run staging session with real test bots.
-2. **No `.git` / GitHub Actions execution here:** Commit SHA minting and CI workflow execution must run after pushing from Windows.
-3. **Unavailable optional runtime deps in container:** `flask` / Playwright / full browser runtime were not exercised here (tested via pure-stdlib AST extraction and isolated harnesses).
-4. **Standalone broadcaster token fallback:** `f35_telegram_broadcaster.py` retains a fallback from `f35_cockpit_broadcast.bot_token` to secondary/primary tokens only when invoked standalone; supply a dedicated `F35_BROADCAST_BOT_TOKEN` if running the optional fallback daemon.
-5. **Journal compaction:** `TelegramCommandJournal` keeps the newest `max_entries=2000` records; very high-volume multi-day bursts beyond 2,000 updates rely on polling offset progression (`offsets`) once older entries rotate out.
+1. **No live Telegram API validation yet:** Automated tests and the 12-step lifecycle simulation used mocked Telegram API responses; real BotFather auth, Windows SSL/truststore behavior, webhook clearing (`409 Conflict`), and live channel formatting still require one controlled live test-bot dry-run verification.
+2. **Optional runtime deps in container:** `flask` / Playwright / full browser runtime were not exercised in the container (see GitHub Actions [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446) for the pushed CI run, and run local Windows `.venv` smoke checks during live dry-run launch).
+3. **Standalone broadcaster token fallback:** `f35_telegram_broadcaster.py` retains a fallback from `f35_cockpit_broadcast.bot_token` to secondary/primary tokens only when invoked standalone; supply a dedicated `F35_BROADCAST_BOT_TOKEN` if running the optional fallback daemon.
+4. **Journal compaction:** `TelegramCommandJournal` keeps the newest `max_entries=2000` records; very high-volume multi-day bursts beyond 2,000 updates rely on polling offset progression (`offsets`) once older entries rotate out.
 
 ---
 
-## 12. Windows Handoff & Git Checklist
+## 12. Completed vs. Outstanding Verification Checklist
 
-- Review diffs in `telegram_pipeline.py`, `betting_manager.py`, `f35_telegram_broadcaster.py`, `test_telegram_pipeline.py`, `test_telegram_health.py`, `.github/workflows/ci.yml`, and `docs/TELEGRAM_SUBSYSTEM_REPORT.md`.
-- Confirm `config_enhanced.yaml` and `research/phase1b/` remain unmodified.
-- Commit, push to `main` (or a PR branch), confirm GitHub Actions runs all three newly added test steps green, and perform one controlled live test-bot dry-run verification (verify `/status`, unauthorized denial, `/stop`, and one test broadcast delivery).
+### Completed
+- [x] P0/P1/P2 Telegram hardening changes integrated in `telegram_pipeline.py`, `betting_manager.py`, `f35_telegram_broadcaster.py`, `test_telegram_pipeline.py`, `test_telegram_health.py`, and `.github/workflows/ci.yml`.
+- [x] Reconciled commit `10e380f541966b9dc4b6a004c6fe4bfa6664571c` pushed to `main`.
+- [x] GitHub Actions [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446) passed green.
+- [x] `config_enhanced.yaml` and `research/phase1b/` remain unmodified.
+
+### Genuinely Outstanding
+- [ ] Run one controlled live test-bot dry-run verification (BotFather token, `/status`, unauthorized denial, `/stop`, and one test channel broadcast delivery).
+- [ ] Push the follow-up secondary-panel dry-run rejection fix and reconciled docs from the synced Windows checkout (since `/app/applet` has no `.git` directory).

@@ -793,5 +793,325 @@ class TestRejoinderFinalIntegration(unittest.TestCase):
             self.assertIn(key, bm)
 
 
+class TestSecondaryDryRunRejectionSemantics(unittest.TestCase):
+    """Regression tests exercising real AST-extracted execute_bet / run_secondary_task dry-run paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        import asyncio
+        import logging
+        import types
+        from execution_adapter import verify_exact_dom_stake
+        from stake_policy import finalise_stake_int
+
+        with open("betting_manager.py", "r", encoding="utf-8") as fh:
+            src = fh.read()
+        tree = ast.parse(src, filename="betting_manager.py")
+
+        methods = {}
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and node.name == "BettingManager":
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in (
+                        "_is_secondary_missing_panel_sim_authorized",
+                        "execute_bet",
+                        "_execute_bet_internal",
+                    ):
+                        methods[item.name] = ast.get_source_segment(src, item)
+
+        run_sec_src = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "run_secondary_task":
+                run_sec_src = ast.get_source_segment(src, node)
+                break
+
+        assert len(methods) == 3 and run_sec_src is not None
+
+        def _dedent(code: str) -> str:
+            lines = code.splitlines()
+            indent = len(lines[0]) - len(lines[0].lstrip())
+            return "\n".join(ln[indent:] if len(ln) >= indent else ln for ln in lines)
+
+        class _FakeDB:
+            @staticmethod
+            def insert_bet(**kw):
+                pass
+
+        ns = {
+            "asyncio": asyncio,
+            "time": __import__("time"),
+            "logger": logging.getLogger("TestP2DryRun"),
+            "OrderState": OrderState,
+            "LifecycleStatus": LifecycleStatus,
+            "DiagnosticSeverity": DiagnosticSeverity,
+            "finalise_stake_int": finalise_stake_int,
+            "verify_exact_dom_stake": verify_exact_dom_stake,
+            "db_manager": _FakeDB(),
+        }
+        cls_code = "class _Harness:\n"
+        for m_src in methods.values():
+            cls_code += "\n".join("    " + ln for ln in _dedent(m_src).splitlines()) + "\n\n"
+        exec(cls_code, ns)
+        cls.HarnessCls = ns["_Harness"]
+
+        # Wrap extracted nested run_secondary_task so nonlocal vars bind cleanly in a driver coroutine
+        wrapped = (
+            "async def _drive_secondary(self, *, secondary_action, secondary_stake, primary_stake, p1_placed, round_no):\n"
+            "    p2_placed = False\n"
+            "    target_to_configure = 2.0\n"
+        )
+        for ln in _dedent(run_sec_src).splitlines():
+            wrapped += "    " + ln + "\n"
+        wrapped += (
+            "    await run_secondary_task()\n"
+            "    return p2_placed, target_to_configure, secondary_stake\n"
+        )
+        exec(wrapped, ns)
+        cls.drive_secondary = staticmethod(ns["_drive_secondary"])
+        cls.types = types
+        cls.asyncio = asyncio
+
+    def _build_bm(self, tmp, *, panels, allow_missing=None, config=None, dry_run=True, auto_bet=True):
+        bm = self.HarnessCls()
+        bm.config = dict(config or {})
+        bm.dry_run = dry_run
+        bm.dry_run_balance = 1000.0
+        bm.auto_bet_enabled = auto_bet
+        bm.is_profit_target_locked = False
+        bm.is_stop_loss_locked = False
+        bm.session_lock_reason = ""
+        bm.min_stake = 1
+        bm.current_round_no = 99
+        bm.panels = panels
+        bm.sec_state = "WAITING_BET_1"
+        bm.sec_target_multiplier = 2.0
+        bm.sec_configured_multiplier = 2.0
+        bm.auto_cashout_configured_sec = True
+        bm.sec_current_stake = 0.0
+        bm.sec_compound_step = 0
+        bm.sec_bet_round_no = 0
+        bm._p1_unknown_order = False
+        bm._p2_unknown_order = False
+        bm._p2_bet_active = False
+        bm._pending_p2_stake = 0.0
+        bm._active_p2_event_id = None
+        bm._active_p2_order_id = None
+        bm._last_exec_outcome = "IDLE"
+        bm._last_exec_reason = "IDLE"
+        bm._last_exec_order_id = ""
+        bm.engine = self.types.SimpleNamespace(session_active=True, martingale_step=0, current_M=6)
+        bm.exec_adapter = ExecutionAdapter(state_path=os.path.join(tmp, "exec.json"))
+        bm.bet_ledger = BetLifecycleLedger("1000.00", state_path=os.path.join(tmp, "led.json"))
+        bm.capital_auth = CapitalAuthorizationService(reserve_floor_kes="5.00", state_path=os.path.join(tmp, "cap.json"))
+        bm.health_monitor = SystemHealthMonitor(log_path=os.path.join(tmp, "diag.jsonl"))
+        bm.logged_errors = []
+        bm.consumed_p2_total = 0.0
+        bm.alerts = []
+        bm.click_attempts = 0
+        if allow_missing is not None:
+            bm.allow_missing_secondary_panel_sim = allow_missing
+
+        bm._ensure_p0_authorities = lambda: None
+        bm._emit_diag = lambda sev, comp, code, msg, **kw: bm.health_monitor.record(sev, comp, code, msg, **kw)
+        bm.log_error = lambda *a, **kw: bm.logged_errors.append((a, kw))
+        bm.consume_p2_generation = lambda amt: (setattr(bm, "consumed_p2_total", bm.consumed_p2_total + float(amt)) or float(amt))
+        bm.sg_register_place = lambda *a, **kw: None
+
+        async def _find_panels():
+            return bm.panels
+
+        async def _setup_ac(*a, **kw):
+            return True
+
+        async def _send_alert(msg, *a, **kw):
+            bm.alerts.append(msg)
+
+        async def _set_input(el, val, **kw):
+            el.after_write()
+
+        async def _get_btn(idx):
+            btn = self.types.SimpleNamespace()
+            async def _click(**kw):
+                bm.click_attempts += 1
+                raise AssertionError("Physical click MUST NEVER occur in dry_run!")
+            btn.click = _click
+            return "BET", btn
+
+        bm.find_betting_panels = _find_panels
+        bm.setup_auto_cashout = _setup_ac
+        bm.send_telegram_alert = _send_alert
+        bm._set_input_field_value = _set_input
+        bm.get_button_state_and_el = _get_btn
+        bm._final_execution_gate = lambda action, stake, other_panel_reserved=0.0, panel_id="P2", reservation_id="", commit_reservation=True: (
+            "BET",
+            float(int(stake)),
+            "approved_test",
+        ) if bm.capital_auth.authorize_panel(
+            reservation_id=reservation_id,
+            panel_id=panel_id,
+            proposed_base=str(int(stake)),
+            authoritative_balance="1000.00",
+        ).approved else ("WAIT", 0.0, "cap_denied")
+        return bm
+
+    def _make_panel(self, readback_values):
+        seq = list(readback_values)
+        class _Input:
+            async def input_value(self):
+                if isinstance(seq[0], Exception):
+                    raise seq[0]
+                return seq[0]
+            def after_write(self):
+                if len(seq) > 1:
+                    seq.pop(0)
+        inp = _Input()
+        class _Panel:
+            async def query_selector_all(self, sel):
+                return []
+            async def query_selector(self, sel):
+                return inp
+        return _Panel()
+
+    def test_1_missing_panel_authorized_sim_fallback_books_simulated_placed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bm = self._build_bm(tmp, panels=[object()], allow_missing=True)
+            p2_placed, _, _ = self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=20.0, primary_stake=0.0, p1_placed=False, round_no=100)
+            )
+            self.assertTrue(p2_placed)
+            self.assertEqual(bm.click_attempts, 0)
+            self.assertEqual(bm.consumed_p2_total, 20.0)
+            self.assertEqual(bm.sec_state, "BET_1_PENDING")
+            entry = bm.bet_ledger.get_entry(bm._active_p2_event_id)
+            self.assertEqual(entry.placement_status, LifecycleStatus.SIMULATED_PLACED)
+            self.assertEqual(bm.bet_ledger.virtual_summary()["simulated_status_counts"].get("SIMULATED_PLACED"), 1)
+            self.assertEqual(bm.bet_ledger.realized_pnl, Decimal("0"))
+
+    def test_2_missing_panel_unauthorized_records_simulated_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bm = self._build_bm(tmp, panels=[object()], allow_missing=None)
+            p2_placed, _, _ = self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=20.0, primary_stake=0.0, p1_placed=False, round_no=101)
+            )
+            self.assertFalse(p2_placed)
+            self.assertIsNone(bm._active_p2_event_id)
+            self.assertEqual(bm.consumed_p2_total, 0.0)
+            self.assertEqual(bm.sec_state, "IDLE")
+            self.assertEqual(bm.click_attempts, 0)
+            vsum = bm.bet_ledger.virtual_summary()
+            self.assertEqual(vsum["simulated_status_counts"].get("SIMULATED_PLACED", 0), 0)
+            self.assertEqual(vsum["simulated_status_counts"].get("SIMULATED_REJECTED"), 1)
+            self.assertEqual(vsum["virtual_realized_pnl"], "0.00")
+
+    def test_3_dom_stake_mismatch_records_simulated_rejected_never_placed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Initial read "10", after write DOM holds wrong value "200" != intended 20
+            bad_panel = self._make_panel(["10", "200"])
+            bm = self._build_bm(tmp, panels=[object(), bad_panel], allow_missing=True)
+            p2_placed, _, _ = self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=20.0, primary_stake=0.0, p1_placed=False, round_no=102)
+            )
+            self.assertFalse(p2_placed)
+            self.assertEqual(bm._last_exec_reason, "STAKE_CORRUPTION_ABORT")
+            self.assertEqual(bm._last_exec_outcome, "SIMULATED_REJECTED")
+            self.assertIsNone(bm._active_p2_event_id)
+            self.assertEqual(bm.consumed_p2_total, 0.0)
+            self.assertEqual(bm.sec_state, "IDLE")
+            self.assertEqual(bm.click_attempts, 0)
+            # Both ExecutionAdapter and BetLifecycleLedger MUST be SIMULATED_REJECTED
+            oid = bm._last_exec_order_id
+            self.assertEqual(bm.exec_adapter.get_order(oid).state, OrderState.SIMULATED_REJECTED)
+            self.assertEqual(bm.exec_adapter.get_order(oid).click_count, 0)
+            entry = bm.bet_ledger.get_entry(oid)
+            self.assertEqual(entry.placement_status, LifecycleStatus.SIMULATED_REJECTED)
+            self.assertEqual(entry.actual_submitted_int, 0)
+            self.assertIsNone(bm.capital_auth.get_reservation(oid))
+
+    def test_4_stake_verification_failure_records_simulated_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Readback fails after write (exception) AND adapter verify failure
+            err_panel = self._make_panel(["10", RuntimeError("detached_input")])
+            bm = self._build_bm(tmp, panels=[object(), err_panel], allow_missing=True)
+            p2_placed, _, _ = self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=20.0, primary_stake=0.0, p1_placed=False, round_no=103)
+            )
+            self.assertFalse(p2_placed)
+            self.assertEqual(bm._last_exec_reason, "STAKE_READBACK_ERROR")
+            oid1 = bm._last_exec_order_id
+            self.assertEqual(bm.exec_adapter.get_order(oid1).state, OrderState.SIMULATED_REJECTED)
+            self.assertEqual(bm.bet_ledger.get_entry(oid1).placement_status, LifecycleStatus.SIMULATED_REJECTED)
+
+            # Also verify ExecutionAdapter.verify_and_begin_submit returning False -> SIMULATED_REJECTED
+            ok_panel = self._make_panel(["20"])
+            bm.panels = [object(), ok_panel]
+            bm.sec_state = "COMPOUNDING"
+            bm.exec_adapter.verify_and_begin_submit = lambda oid, dom, *, dry_run=False: (False, "forced_verify_fail")
+            p2_placed_2, _, _ = self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=20.0, primary_stake=0.0, p1_placed=False, round_no=104)
+            )
+            self.assertFalse(p2_placed_2)
+            self.assertEqual(bm._last_exec_reason, "DRY_RUN_VERIFY_FAILED")
+            self.assertEqual(bm.sec_state, "FAILED")
+            self.assertEqual(bm.click_attempts, 0)
+            oid2 = bm._last_exec_order_id
+            self.assertEqual(bm.bet_ledger.get_entry(oid2).placement_status, LifecycleStatus.SIMULATED_REJECTED)
+
+    def test_5_rejected_secondary_cannot_affect_virtual_counts_pnl_or_real_equity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_panel = self._make_panel(["10", "999"])
+            bm = self._build_bm(tmp, panels=[object(), bad_panel], allow_missing=True)
+            self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=50.0, primary_stake=0.0, p1_placed=False, round_no=105)
+            )
+            oid = bm._last_exec_order_id
+            # Attempted virtual or real settlement on rejected entry MUST be refused
+            v_ok, v_pnl = bm.bet_ledger.settle_simulated(oid, won=True, payout_multiplier=2.0)
+            r_ok, r_pnl = bm.bet_ledger.settle(oid, won=True, payout_multiplier=2.0)
+            self.assertFalse(v_ok)
+            self.assertEqual(v_pnl, Decimal("0"))
+            self.assertFalse(r_ok)
+            self.assertEqual(r_pnl, Decimal("0"))
+            vsum = bm.bet_ledger.virtual_summary()
+            self.assertEqual(vsum["simulated_status_counts"].get("SIMULATED_PLACED", 0), 0)
+            self.assertEqual(vsum["virtual_settled_count"], 0)
+            self.assertEqual(vsum["virtual_realized_pnl"], "0.00")
+            self.assertEqual(bm.bet_ledger.realized_pnl, Decimal("0"))
+            self.assertEqual(bm.bet_ledger.ending_equity, Decimal("1000.00"))
+            conserved, diff, _ = bm.bet_ledger.verify_conservation()
+            self.assertTrue(conserved)
+            self.assertEqual(diff, Decimal("0.00"))
+            self.assertEqual(bm.click_attempts, 0)
+
+    def test_6_restart_and_reconciliation_preserve_terminal_simulated_rejected_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_panel = self._make_panel(["10", "50"])
+            bm = self._build_bm(tmp, panels=[object(), bad_panel], allow_missing=False)
+            self.asyncio.run(
+                self.drive_secondary(bm, secondary_action="BET", secondary_stake=25.0, primary_stake=0.0, p1_placed=False, round_no=106)
+            )
+            oid = bm._last_exec_order_id
+            led_path = os.path.join(tmp, "led.json")
+            exec_path = os.path.join(tmp, "exec.json")
+
+            # Restart reload from persisted JSON
+            led2 = BetLifecycleLedger("1000.00", state_path=led_path)
+            ad2 = ExecutionAdapter(state_path=exec_path)
+            self.assertEqual(led2.get_entry(oid).placement_status, LifecycleStatus.SIMULATED_REJECTED)
+            self.assertEqual(led2.get_entry(oid).settlement_status, "SIMULATED_REJECTED")
+            self.assertEqual(ad2.get_order(oid).state, OrderState.SIMULATED_REJECTED)
+            self.assertEqual(ad2.get_order(oid).click_count, 0)
+            self.assertEqual(ad2.get_unresolved_for_panel("P2"), [])
+
+            # Reconcile transitions SIMULATED_REJECTED -> RECONCILED cleanly with zero P&L
+            rec_entry = led2.reconcile(oid, "audit_verified_dry_run_reject")
+            self.assertEqual(rec_entry.placement_status, LifecycleStatus.RECONCILED)
+            v_ok, _ = led2.settle_simulated(oid, won=True, payout_multiplier=2.0)
+            self.assertFalse(v_ok)
+            self.assertEqual(led2.virtual_realized_pnl, Decimal("0"))
+            self.assertEqual(led2.realized_pnl, Decimal("0"))
+            self.assertEqual(led2.ending_equity, Decimal("1000.00"))
+
+
 if __name__ == "__main__":
     unittest.main()

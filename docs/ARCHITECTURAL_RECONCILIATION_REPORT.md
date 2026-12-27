@@ -2,9 +2,11 @@
 
 Date: 2026-12-26  
 Project: **THE COCKPIT — F-35**  
-Reported Baseline Commit: `93456ebb11f5b83d9dab9b5eb61f88b839532010`  
-Container Git Status: **No `.git` directory present in `/app/applet`** — commit SHA and push must be executed from the synced Windows checkout.  
-Protected Files Untouched: `config_enhanced.yaml` (sha256 prefix `8ee8ef23b4985909`, validator hash `a95783a1e8023834`), `research/phase1b/`.
+Historical Baseline Commit: `93456ebb11f5b83d9dab9b5eb61f88b839532010`  
+Latest Reconciled Commit (pushed to `main`): `10e380f541966b9dc4b6a004c6fe4bfa6664571c`  
+Latest Verified CI Run: GitHub Actions [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446) (**success**)  
+Protected Files Untouched: `config_enhanced.yaml` (sha256 prefix `8ee8ef23b4985909`, validator hash `a95783a1e8023834`), `research/phase1b/`.  
+Follow-up Workspace Note: The secondary-panel dry-run rejection fix and this documentation reconciliation were applied in `/app/applet` (which has no `.git` directory); commit/push of *this follow-up diff* must be performed from the synced Windows checkout.
 
 ---
 
@@ -38,8 +40,9 @@ Protected Files Untouched: `config_enhanced.yaml` (sha256 prefix `8ee8ef23b49859
 - **Execution Boundary Enforcement:** `ExecutionAdapter.verify_and_begin_submit(order_id, dom_text, dry_run=True)` refuses physical `OrderState.SUBMITTING`, keeps `click_count == 0`, transitions valid DOM matches to `SIMULATED_SUBMITTED`, and rejects mismatches to `SIMULATED_REJECTED`.
 - **Ledger Isolation:** `BetLifecycleLedger.settle()` strictly requires `LifecycleStatus.ACCEPTED` (refusing `SIMULATED_PLACED` and `UNKNOWN`); `settle_simulated()` strictly requires `SIMULATED_PLACED` and updates only `virtual_realized_pnl` (never `realized_pnl` or `ending_equity`).
 - **Cross-Lane Block:** `_ALLOWED_TRANSITIONS[LifecycleStatus.SUBMITTED]` excludes `SIMULATED_PLACED`, preventing accidental cross-lane contamination.
+- **Secondary-Panel Dry-Run Rejection Semantics (follow-up fix):** In `betting_manager.py`, `run_secondary_task()` previously converted any `execute_bet(1, ...) -> False` during dry-run into `SIMULATED_PLACED` (`"dry_run_fallback_sim"`), which could mask DOM stake mismatches, readback errors, verification aborts, or invalid button states. It now tracks `_last_exec_reason` on every `execute_bet()` / `_execute_bet_internal()` return path, marks dry-run pre-submit failures as `OrderState.SIMULATED_REJECTED` inside `ExecutionAdapter`, and restricts virtual missing-panel fallback strictly to unavailable panels when `_is_secondary_missing_panel_sim_authorized()` is explicitly `True` (default `False`). All genuine failures and unauthorized missing panels record `SIMULATED_REJECTED`, release `capital_auth`, clear `_active_p2_event_id`/`_active_p2_order_id`/`_pending_p2_stake`, skip `consume_p2_generation()`, and keep virtual counts, virtual P&L, and real equity strictly unchanged.
 - **Alert & UI Separation:** Telegram placement alerts, `save_status()`, and `dashboard_server.py` explicitly surface `mode` (`DRY_RUN_VIRTUAL` vs `LIVE_REAL`), `virtual_ledger`, and `unified_runtime`.
-- **Residual Operational Note:** Because `dry_run` mode never triggers real Playwright clicks, live DOM click-failure behavior (`UNKNOWN` post-click lock) must still be tested once in the Windows `.venv` dry-run harness.
+- **Residual Operational Note:** Because `dry_run` mode never triggers real Playwright clicks, live DOM click-failure behavior (`UNKNOWN` post-click lock) must still be exercised in the Windows `.venv` dry-run harness.
 
 ---
 
@@ -68,9 +71,9 @@ Protected Files Untouched: `config_enhanced.yaml` (sha256 prefix `8ee8ef23b49859
 | `SystemHealthMonitor` overall status | `HEALTHY` |
 | `AdaptiveGovernor.snapshot()["research_context"]` populated | `True` |
 
-### Container Verification Boundaries (Not Run Here)
-- `test_capital_risk_harmony.py` & `test_balance_and_lifecycle_audit.py`: blocked by missing `flask` in container Python (`ModuleNotFoundError: No module named 'flask'`).
-- Live Playwright browser DOM soak, SportPesa session authentication, and Flask `dashboard_server.py` HTTP smoke test: must run in Windows `.venv`.
+### Verified CI vs. Remaining Environment Boundaries
+- **Completed in GitHub CI:** Commit `10e380f541966b9dc4b6a004c6fe4bfa6664571c` is pushed to `main` and passed GitHub Actions [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446). *(Historical note: prior pre-push runs inside the isolated container Python lacked `flask`, so `test_capital_risk_harmony.py` and `test_balance_and_lifecycle_audit.py` were originally deferred there.)*
+- **Genuinely outstanding:** Live Playwright browser DOM soak, SportPesa session authentication, live Flask `dashboard_server.py` HTTP smoke test, and live Telegram test-bot verification in Windows `.venv`.
 
 ---
 
@@ -99,11 +102,12 @@ python cockpit_launcher.py --with-scraper --open
 #      /reconcile_unknown P1 accepted "bet_history_id_123"
 #      /reconcile_unknown P1 rejected "not_in_history"
 
-# 7. Commit and push verified changes from Windows checkout (no .git exists in container)
+# 7. Commit and push this follow-up reconciliation diff from Windows checkout
+#    (Base F01-F10 + Telegram hardening is already pushed in 10e380f541966b9dc4b6a004c6fe4bfa6664571c / CI Run #13)
 git status
 git diff --stat
-git add stake_policy.py capital_authorization.py bet_lifecycle_ledger.py execution_adapter.py round_event_processor.py final_stake_injector.py boxcar_recovery_engine.py heavy_tail_engine.py pbdrm_shadow_engine.py system_health_monitor.py adaptive_governor.py dashboard_server.py betting_manager.py test_p0_upgrade_roadmap.py docs/
-git commit -m "Complete F01-F10 reconciliation, unified UNKNOWN reconcile, and isolated dry-run lifecycle"
+git add betting_manager.py test_p0_upgrade_roadmap.py docs/TELEGRAM_SUBSYSTEM_REPORT.md docs/ARCHITECTURAL_RECONCILIATION_REPORT.md
+git commit -m "Fix secondary dry-run rejection semantics and reconcile report status"
 git push origin main
 ```
 
@@ -127,5 +131,9 @@ git push origin main
   - `dashboard_server.py` — exposes `mode`, `virtual_ledger`, and `unified_runtime` in `account` dict
   - `test_p0_upgrade_roadmap.py` — added `TestRejoinderFinalIntegration` (84/84 total tests passing)
   - `docs/DEFECT_CLOSURE_REGISTER.md`, `docs/RESEARCH_IMPLEMENTATION_MATRIX.md`, `docs/UNIFIED_UPGRADE_ROADMAP.md`, `docs/ARCHITECTURAL_RECONCILIATION_REPORT.md`
+- **Modified in this follow-up reconciliation pass (pending Windows commit/push):**
+  - `betting_manager.py` — structured `_last_exec_reason`, dry-run `OrderState.SIMULATED_REJECTED` on pre-submit failures, explicit `_is_secondary_missing_panel_sim_authorized()` (default `False`), removed unconditional `"dry_run_fallback_sim"` masking in `run_secondary_task()`
+  - `test_p0_upgrade_roadmap.py` — added `TestSecondaryDryRunRejectionSemantics` (6 AST-extracted behavioral regression tests)
+  - `docs/TELEGRAM_SUBSYSTEM_REPORT.md`, `docs/ARCHITECTURAL_RECONCILIATION_REPORT.md` — reconciled to commit `10e380f541966b9dc4b6a004c6fe4bfa6664571c` and GitHub Actions Run #13
 - **Untouched protected files:** `config_enhanced.yaml`, `research/phase1b/`
-- **Git status note:** No `.git` directory exists in `/app/applet`; no commit SHA can be minted in this container.
+- **Git status note:** Reconciled baseline `10e380f541966b9dc4b6a004c6fe4bfa6664571c` is already pushed to `main` (CI [Run #13](https://github.com/thecockpitf35/f35/actions/runs/52073273446) green). No `.git` directory exists in `/app/applet`, so this follow-up diff must be committed and pushed from the synced Windows checkout.
