@@ -1571,6 +1571,10 @@ class AdaptiveGovernor:
             "critical": buffer_used > 0.80,
         }
 
+    def attach_research_snapshot(self, snapshot):
+        """Store read-only shadow research & health telemetry for governance visibility."""
+        self.last_research_snapshot = dict(snapshot) if isinstance(snapshot, dict) else None
+
     def snapshot(self):
         rounds_per_hour = (self.gap_detector.active_rate_per_hour()
                            or self.rounds_per_hour_assumed)
@@ -1598,6 +1602,7 @@ class AdaptiveGovernor:
             "metrics": metrics,
             "forecast": forecast,
             "observed_vs_theoretical": obs_vs_theo,
+            "research_context": getattr(self, "last_research_snapshot", None),
             "composite_trajectory": traj,
             "bankroll": self.bankroll,
             "m_safe_defensive": m_safe_def,

@@ -13,7 +13,9 @@ Execution permission: READ-ONLY ADVISORY (never overrides capital or execution g
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import statistics
 import time
 from collections import deque
@@ -69,6 +71,7 @@ class BoxcarRecoveryEngine:
         recovery_threshold: float = 2.0,
         censor_after_rounds: int = 40,
         max_history: int = 200,
+        state_path: Optional[str] = None,
     ) -> None:
         self.window_size = max(4, int(window_size))
         self.min_plateau_rounds = max(3, int(min_plateau_rounds))
@@ -76,12 +79,15 @@ class BoxcarRecoveryEngine:
         self.max_span_ratio = float(max_span_ratio)
         self.recovery_threshold = float(recovery_threshold)
         self.censor_after_rounds = max(5, int(censor_after_rounds))
+        self.state_path = state_path
         self._buf: Deque[tuple[int, float]] = deque(maxlen=self.window_size)
         self._history: Deque[BoxcarPlateau] = deque(maxlen=max_history)
         self._active: Optional[BoxcarPlateau] = None
         self._pending_recoveries: List[BoxcarPlateau] = []
         self._next_id: int = 1
         self._last_round_no: Optional[int] = None
+        if self.state_path and os.path.exists(self.state_path):
+            self._load()
 
     def update(self, round_no: int, crash_val: float) -> Dict[str, Any]:
         """Ingest one finalized round causally. Returns updated plateau snapshot."""
@@ -158,7 +164,49 @@ class BoxcarRecoveryEngine:
                 self._active.median_level = round(med, 4)
                 self._active.dispersion_mad = round(mad, 4)
 
+        self._save()
         return self.get_status()
+
+    def _save(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            payload = {
+                "last_round_no": self._last_round_no,
+                "next_id": self._next_id,
+                "buf": [[r, v] for r, v in self._buf],
+                "active": self._active.to_dict() if self._active else None,
+                "history": [p.to_dict() for p in self._history],
+            }
+            parent = os.path.dirname(os.path.abspath(self.state_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.state_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self.state_path)
+        except Exception:
+            pass
+
+    def _load(self) -> None:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self._last_round_no = data.get("last_round_no")
+            self._next_id = int(data.get("next_id", 1) or 1)
+            for item in data.get("buf", []):
+                self._buf.append((int(item[0]), float(item[1])))
+            act = data.get("active")
+            if isinstance(act, dict):
+                self._active = BoxcarPlateau(**act)
+            for h in data.get("history", []):
+                if isinstance(h, dict):
+                    p = BoxcarPlateau(**h)
+                    self._history.append(p)
+                    if p.recovery_round is None and not p.right_censored and p.exit_direction == "DOWN":
+                        self._pending_recoveries.append(p)
+        except Exception:
+            pass
 
     def get_status(self) -> Dict[str, Any]:
         completed = [p for p in self._history if p.recovery_rounds is not None]

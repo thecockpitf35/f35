@@ -1483,6 +1483,21 @@ class BettingManager:
         ]:
             if task and not task.done():
                 task.cancel()
+        for task in [
+            getattr(self, "telegram_bot_task", None),
+            getattr(self, "secondary_telegram_bot_task", None),
+            getattr(self, "telegram_hourly_task", None),
+            getattr(self, "daily_summary_task", None),
+            getattr(self, "auto_backtest_task", None),
+            getattr(self, "health_server_task", None),
+        ]:
+            if task:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
         if self.health_server:
             await self.health_server.stop()
         if getattr(self, "_tg_pipeline", None) is not None:
@@ -2046,6 +2061,11 @@ class BettingManager:
                 if getattr(self, "injector", None) is not None and getattr(self.injector, "advisor", None) is not None
                 else {}
             ),
+            "telegram_health": (
+                self.get_telegram_health_status()
+                if hasattr(self, "get_telegram_health_status")
+                else {}
+            ),
         }
         return status
 
@@ -2256,6 +2276,17 @@ class BettingManager:
                     "cumulative_gap": sg_gap,
                     "identity_fails": int(getattr(self, "_sg_identity_fails", 0) or 0),
                 },
+                "mode": "DRY_RUN_VIRTUAL" if self.dry_run else "LIVE_REAL",
+                "virtual_ledger": (
+                    self.bet_ledger.virtual_summary()
+                    if getattr(self, "bet_ledger", None) is not None
+                    else {"isolated_from_real_equity": True}
+                ),
+                "unified_runtime": (
+                    self.get_unified_runtime_status()
+                    if hasattr(self, "get_unified_runtime_status")
+                    else None
+                ),
                 "panels": panels_info or []
             }
             try:
@@ -4037,11 +4068,17 @@ class BettingManager:
                 log_path=os.path.join(_p0_dir, "diagnostic_events.jsonl"),
             )
         if getattr(self, "boxcar_engine", None) is None:
-            self.boxcar_engine = BoxcarRecoveryEngine()
+            self.boxcar_engine = BoxcarRecoveryEngine(
+                state_path=os.path.join(_p0_dir, "boxcar_recovery.json"),
+            )
         if getattr(self, "heavy_tail_engine", None) is None:
-            self.heavy_tail_engine = HeavyTailEngine()
+            self.heavy_tail_engine = HeavyTailEngine(
+                state_path=os.path.join(_p0_dir, "heavy_tail.json"),
+            )
         if getattr(self, "pbdrm_shadow", None) is None:
-            self.pbdrm_shadow = PBDRMShadowEngine()
+            self.pbdrm_shadow = PBDRMShadowEngine(
+                state_path=os.path.join(_p0_dir, "pbdrm_shadow.json"),
+            )
 
         # Sync restored UNKNOWN panel locks immediately (fail-closed across restarts)
         self._p1_unknown_order = bool(self.exec_adapter.has_unknown_order("P1")) or bool(getattr(self, "_p1_unknown_order", False))
@@ -4060,6 +4097,117 @@ class BettingManager:
             self._last_exec_order_id = ""
         self._p0_initialized = True
 
+    def reconcile_unknown_order(
+        self,
+        panel_id: str,
+        *,
+        order_was_accepted: bool,
+        evidence: str,
+        actual_stake_int: Optional[int] = None,
+        settle_won: Optional[bool] = None,
+        payout_multiplier: Optional[float] = None,
+    ) -> dict:
+        """
+        Single authoritative operational reconciliation workflow for UNKNOWN orders.
+        Coordinates ExecutionAdapter, BetLifecycleLedger, CapitalAuthorizationService,
+        FinalStakeInjector, and panel lock flags atomically.
+        """
+        self._ensure_p0_authorities()
+        pid = str(panel_id or "").strip().upper()
+        if pid not in ("P1", "P2"):
+            return {"ok": False, "error": f"Invalid panel_id {panel_id!r} (expected P1 or P2)"}
+        ev = str(evidence or "").strip()
+        if not ev:
+            return {"ok": False, "error": "Non-empty confirmation evidence is required"}
+
+        oid = getattr(self, "_active_p1_order_id" if pid == "P1" else "_active_p2_order_id", None)
+        eid = getattr(self, "_active_p1_event_id" if pid == "P1" else "_active_p2_event_id", None)
+        if not oid:
+            # Recover from durable ExecutionAdapter state after restart
+            unresolved = [o for o in self.exec_adapter.get_unresolved_for_panel(pid) if o.state == OrderState.UNKNOWN]
+            if unresolved:
+                oid = unresolved[0].order_id
+                eid = eid or oid
+        if not oid:
+            return {"ok": False, "error": f"No UNKNOWN order found for panel {pid}"}
+
+        # 1. ExecutionAdapter: UNKNOWN -> ACCEPTED or REJECTED
+        rec = self.exec_adapter.reconcile_unknown(oid, order_was_accepted=bool(order_was_accepted), reason=ev)
+
+        # 2. BetLifecycleLedger: UNKNOWN -> ACCEPTED or REJECTED (+ optional settlement)
+        settled_now = False
+        pnl_delta = "0.00"
+        if eid and self.bet_ledger.get_entry(eid) is not None:
+            entry = self.bet_ledger.get_entry(eid)
+            if entry.placement_status == LifecycleStatus.UNKNOWN:
+                self.bet_ledger.resolve_unknown(eid, accepted=bool(order_was_accepted), evidence=ev)
+            if order_was_accepted and settle_won is not None:
+                ok_s, d_pnl = self.bet_ledger.settle(
+                    eid,
+                    won=bool(settle_won),
+                    payout_multiplier=payout_multiplier,
+                    note=f"reconcile_settle: {ev}",
+                )
+                if ok_s:
+                    settled_now = True
+                    pnl_delta = str(d_pnl)
+                    self.exec_adapter.mark_outcome(oid, OrderState.SETTLED, f"reconcile_settled: {ev}")
+
+        # 3. CapitalAuthorizationService: reconcile amount or release reservation
+        if order_was_accepted and not settled_now:
+            self.capital_auth.reconcile_reservation(
+                eid or oid,
+                actual_amount_int=actual_stake_int,
+                note=f"reconcile_accepted: {ev}",
+            )
+        else:
+            self.capital_auth.release(eid or oid)
+
+        # 4. FinalStakeInjector (P1 only): resolve FROZEN state consistently
+        if pid == "P1" and getattr(self, "injector", None) is not None and getattr(self.injector, "state", None) == InjectorState.FROZEN:
+            try:
+                if not order_was_accepted:
+                    self.injector.manual_resolve("void")
+                elif settle_won is not None:
+                    self.injector.manual_resolve("win" if settle_won else "loss")
+            except Exception as inj_rec_err:
+                self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "injector", "RECONCILE_NOTE", str(inj_rec_err), panel_id=pid)
+
+        # 5. Clear panel UNKNOWN lock ONLY after all authorities are reconciled
+        if pid == "P1":
+            self._p1_unknown_order = bool(self.exec_adapter.has_unknown_order("P1"))
+            if not order_was_accepted or settled_now:
+                self._pending_p1_stake = 0.0
+                self._p1_bet_active = False
+                self._active_p1_event_id = None
+                self._active_p1_order_id = None
+        else:
+            self._p2_unknown_order = bool(self.exec_adapter.has_unknown_order("P2"))
+            if not order_was_accepted or settled_now:
+                self._pending_p2_stake = 0.0
+                self._p2_bet_active = False
+                self._active_p2_event_id = None
+                self._active_p2_order_id = None
+
+        self._emit_diag(
+            DiagnosticSeverity.LEVEL_1_INFO,
+            "reconciliation",
+            "UNKNOWN_ORDER_RECONCILED",
+            f"panel={pid} order={oid} accepted={order_was_accepted} settled={settled_now} pnl={pnl_delta} evidence={ev}",
+            panel_id=pid,
+        )
+        return {
+            "ok": True,
+            "panel_id": pid,
+            "order_id": oid,
+            "event_id": eid,
+            "order_state": rec.state.value,
+            "order_was_accepted": bool(order_was_accepted),
+            "settled": settled_now,
+            "realized_pnl": pnl_delta,
+            "panel_lock_cleared": not bool(self.exec_adapter.has_unknown_order(pid)),
+        }
+
     def get_unified_runtime_status(self) -> dict:
         """Read-only status snapshot of P0 authorities, shadow engines, and health."""
         self._ensure_p0_authorities()
@@ -4077,10 +4225,12 @@ class BettingManager:
             quarantined_rounds=int(rp_status.get("total_quarantined", 0) or 0),
         )
         return {
+            "mode": "DRY_RUN_VIRTUAL" if getattr(self, "dry_run", True) else "LIVE_REAL",
             "health": health,
             "capital_auth": self.capital_auth.snapshot(),
             "execution_adapter": exec_status,
             "round_processor": rp_status,
+            "virtual_ledger": self.bet_ledger.virtual_summary(),
             "ledger_conservation": {
                 "ok": cons_ok,
                 "discrepancy": str(cons_diff) if cons_diff is not None else None,
@@ -4257,15 +4407,21 @@ class BettingManager:
         if state == "BET" and btn:
             stake_str = f"{stake:.2f}"
             if self.dry_run:
-                logger.info(f"🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #{panel_index + 1} with {stake_str} KES.")
-                self.exec_adapter.mark_outcome(oid, OrderState.RECONCILED, "DRY_RUN_SIMULATED_ONLY")
+                # Final execution boundary guard: ExecutionAdapter enforces dry_run=True
+                sub_ok, sub_why = self.exec_adapter.verify_and_begin_submit(oid, verified_dom_val, dry_run=True)
+                if not sub_ok:
+                    self._last_exec_outcome = "SIMULATED_REJECTED"
+                    self.log_error("execute_bet", "DRY_RUN_VERIFY_FAILED", sub_why, panel_index, stake)
+                    return False
+                logger.info(f"🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #{panel_index + 1} with {stake_str} KES (no DOM click).")
+                self.exec_adapter.mark_outcome(oid, OrderState.SIMULATED_PLACED, "DRY_RUN_SIMULATED_ONLY")
                 self._last_exec_outcome = "SIMULATED_PLACED"
                 sim_bal_str = f"{self.dry_run_balance:.2f} KES"
                 alert_msg = (
-                    f"🧪 *[DRY RUN] Bet Simulated* on Panel #{panel_index + 1}\n"
-                    f"• Stake: *{stake:.2f} KES*\n"
+                    f"🧪 *[DRY RUN / VIRTUAL] Bet Simulated* on Panel #{panel_index + 1}\n"
+                    f"• Virtual Stake: *{stake:.2f} KES*\n"
                     f"• Martingale Step: *{self.engine.martingale_step + 1}/{self.engine.current_M}*\n"
-                    f"• Virtual Balance: *{sim_bal_str}* (Demo Bankroll)"
+                    f"• Virtual Balance: *{sim_bal_str}* (Isolated Virtual Bankroll)"
                 )
                 asyncio.create_task(self.send_telegram_alert(alert_msg))
                 return True
@@ -4278,7 +4434,7 @@ class BettingManager:
                     return False
 
                 # Persist SUBMITTING with click_count=1 BEFORE physical click (fail-closed crash safety, F04/F09)
-                sub_ok, sub_why = self.exec_adapter.verify_and_begin_submit(oid, verified_dom_val)
+                sub_ok, sub_why = self.exec_adapter.verify_and_begin_submit(oid, verified_dom_val, dry_run=False)
                 if not sub_ok:
                     self.log_error("execute_bet", "PRE_SUBMIT_VERIFY_FAILED", sub_why, panel_index, stake)
                     self._last_exec_outcome = "REJECTED"
@@ -8274,20 +8430,31 @@ class BettingManager:
             except Exception:
                 pass
 
-            # P0 F02/F06/F07: Settle active P1 ledger entry ONLY if ACCEPTED (never UNKNOWN/SIMULATED_PLACED)
+            # P0 F02/F06/F07: Settle active P1 ledger entry strictly within its real vs virtual lane
             try:
                 _p1_eid = getattr(self, "_active_p1_event_id", None)
                 _p1_oid = getattr(self, "_active_p1_order_id", None)
                 if _p1_eid and not getattr(self, "_p1_unknown_order", False):
-                    _applied, _pnl_d = self.bet_ledger.settle(
-                        _p1_eid, won=bool(won), payout_multiplier=2.0, note=f"round_{round_no}"
-                    )
-                    if _applied:
-                        self.capital_auth.release(_p1_eid)
-                        if _p1_oid:
-                            self.exec_adapter.mark_outcome(_p1_oid, OrderState.SETTLED, f"round_{round_no}_{'WIN' if won else 'LOSS'}")
-                        self._active_p1_event_id = None
-                        self._active_p1_order_id = None
+                    _p1_entry = self.bet_ledger.get_entry(_p1_eid)
+                    if _p1_entry is not None and _p1_entry.placement_status == LifecycleStatus.SIMULATED_PLACED:
+                        _ap_v, _ = self.bet_ledger.settle_simulated(
+                            _p1_eid, won=bool(won), payout_multiplier=2.0, note=f"dry_round_{round_no}"
+                        )
+                        if _ap_v:
+                            if _p1_oid and self.exec_adapter.get_order(_p1_oid):
+                                self.exec_adapter.mark_outcome(_p1_oid, OrderState.SIMULATED_SETTLED, f"dry_round_{round_no}_{'WIN' if won else 'LOSS'}")
+                            self._active_p1_event_id = None
+                            self._active_p1_order_id = None
+                    else:
+                        _applied, _pnl_d = self.bet_ledger.settle(
+                            _p1_eid, won=bool(won), payout_multiplier=2.0, note=f"round_{round_no}"
+                        )
+                        if _applied:
+                            self.capital_auth.release(_p1_eid)
+                            if _p1_oid:
+                                self.exec_adapter.mark_outcome(_p1_oid, OrderState.SETTLED, f"round_{round_no}_{'WIN' if won else 'LOSS'}")
+                            self._active_p1_event_id = None
+                            self._active_p1_order_id = None
             except Exception as _p1_settle_err:
                 self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "P1_ledger", "SETTLE_ERROR", str(_p1_settle_err), round_no=round_no, panel_id="P1")
 
@@ -8445,7 +8612,16 @@ class BettingManager:
             if _p2_eid:
                 try:
                     _p2_entry = self.bet_ledger.get_entry(_p2_eid)
-                    if _p2_entry and _p2_entry.placement_status == LifecycleStatus.ACCEPTED:
+                    if _p2_entry and _p2_entry.placement_status == LifecycleStatus.SIMULATED_PLACED:
+                        _p2_t = float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
+                        _p2_won = float(crash_val) >= _p2_t
+                        _ap2v, _ = self.bet_ledger.settle_simulated(_p2_eid, won=_p2_won, payout_multiplier=_p2_t, note=f"dry_round_{round_no}")
+                        if _ap2v:
+                            if _p2_oid and self.exec_adapter.get_order(_p2_oid):
+                                self.exec_adapter.mark_outcome(_p2_oid, OrderState.SIMULATED_SETTLED, f"dry_round_{round_no}_{'WIN' if _p2_won else 'LOSS'}")
+                            self._active_p2_event_id = None
+                            self._active_p2_order_id = None
+                    elif _p2_entry and _p2_entry.placement_status == LifecycleStatus.ACCEPTED:
                         _p2_t = float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
                         _p2_won = float(crash_val) >= _p2_t
                         _ap2, _ = self.bet_ledger.settle(_p2_eid, won=_p2_won, payout_multiplier=_p2_t, note=f"round_{round_no}")
@@ -11141,7 +11317,10 @@ class BettingManager:
                     reason=gate_reason,
                 )
                 self.bet_ledger.reserve(_p1_entry.event_id, "capital_auth_reserved")
-                self.bet_ledger.mark_submitted(_p1_entry.event_id, int(primary_stake), f"order={_p1_rid}")
+                if self.dry_run:
+                    self.bet_ledger.mark_simulated_submitted(_p1_entry.event_id, int(primary_stake), f"dry_order={_p1_rid}")
+                else:
+                    self.bet_ledger.mark_submitted(_p1_entry.event_id, int(primary_stake), f"order={_p1_rid}")
 
                 logger.info(f"🎯 Placer: Signal is BET! Initiating bet execution for stake {primary_stake:.2f} KES on panel #1...")
                 success = await self.execute_bet(0, primary_stake, order_id=_p1_rid)
@@ -11150,6 +11329,8 @@ class BettingManager:
                     if self.dry_run or _exec_out == "SIMULATED_PLACED":
                         self.bet_ledger.mark_simulated(_p1_entry.event_id, int(primary_stake), "dry_run_p1")
                         self.capital_auth.release(_p1_rid)
+                        self._active_p1_event_id = _p1_entry.event_id
+                        self._active_p1_order_id = _p1_rid
                     else:
                         self.bet_ledger.mark_placement(_p1_entry.event_id, LifecycleStatus.ACCEPTED, "confirmed_dom")
                         self._active_p1_event_id = _p1_entry.event_id
@@ -11197,7 +11378,10 @@ class BettingManager:
                             pass
                 else:
                     logger.error("❌ Failed to place bet on panel #1 (explicitly rejected pre-click).")
-                    self.bet_ledger.mark_placement(_p1_entry.event_id, LifecycleStatus.REJECTED, "execution_rejected")
+                    if self.dry_run:
+                        self.bet_ledger.mark_simulated_rejected(_p1_entry.event_id, "dry_run_execution_rejected")
+                    else:
+                        self.bet_ledger.mark_placement(_p1_entry.event_id, LifecycleStatus.REJECTED, "execution_rejected")
                     self.capital_auth.release(_p1_rid)
                     self.real_bet_placed_in_current_round = False
                     p1_placed = False
@@ -11297,7 +11481,10 @@ class BettingManager:
                                 self.sec_state = "IDLE"
                                 return
 
-                    self.bet_ledger.mark_submitted(_p2_entry.event_id, int(secondary_stake), f"order={_p2_rid}")
+                    if self.dry_run:
+                        self.bet_ledger.mark_simulated_submitted(_p2_entry.event_id, int(secondary_stake), f"dry_order={_p2_rid}")
+                    else:
+                        self.bet_ledger.mark_submitted(_p2_entry.event_id, int(secondary_stake), f"order={_p2_rid}")
                     logger.info(f"🚀 Placing secondary panel bet of {secondary_stake:.2f} KES on panel #2 (Target: {target_to_configure:.2f}x)...")
                     sec_ok = await self.execute_bet(1, secondary_stake, order_id=_p2_rid)
                     _sec_out = str(getattr(self, "_last_exec_outcome", "REJECTED"))
@@ -11305,6 +11492,8 @@ class BettingManager:
                         if self.dry_run or _sec_out == "SIMULATED_PLACED":
                             self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_p2")
                             self.capital_auth.release(_p2_rid)
+                            self._active_p2_event_id = _p2_entry.event_id
+                            self._active_p2_order_id = _p2_rid
                         else:
                             self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.ACCEPTED, "confirmed_dom")
                             self._active_p2_event_id = _p2_entry.event_id
@@ -11358,6 +11547,8 @@ class BettingManager:
                             logger.info("🧪 [P2 SIM] execute_bet returned False in dry-run — booking SIMULATED_PLACED (never ACCEPTED).")
                             self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_fallback_sim")
                             self.capital_auth.release(_p2_rid)
+                            self._active_p2_event_id = _p2_entry.event_id
+                            self._active_p2_order_id = _p2_rid
                             p2_placed = True
                             self._p2_bet_active = True
                             self._pending_p2_stake = secondary_stake
@@ -11391,6 +11582,8 @@ class BettingManager:
                         )
                         self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_panels_missing")
                         self.capital_auth.release(_p2_rid)
+                        self._active_p2_event_id = _p2_entry.event_id
+                        self._active_p2_order_id = _p2_rid
                         p2_placed = True
                         self._p2_bet_active = True
                         self._pending_p2_stake = secondary_stake
@@ -11454,13 +11647,15 @@ class BettingManager:
                 f"[dry={self.dry_run}; commit deferred to settlement]"
             )
             
-            # Send Telegram Alert for Panel #1
+            # Send Telegram Alert for Panel #1 (strictly distinguish virtual dry-run from real money)
             bal_str = f"{bal_after_p1:.2f} KES"
+            _p1_hdr = "🧪 *[DRY RUN / VIRTUAL] Simulated Bet Placed* on Panel #1" if self.dry_run else "🚀 *Real Bet Placed* on Panel #1"
+            _bal_lbl = "Virtual Balance" if self.dry_run else "Current Balance"
             alert_msg = (
-                f"🚀 *Real Bet Placed* on Panel #1\n"
+                f"{_p1_hdr}\n"
                 f"• Stake: *{primary_stake:.2f} KES*\n"
                 f"• Martingale Step: *{self.engine.martingale_step + 1}*\n"
-                f"• Current Balance: *{bal_str}*"
+                f"• {_bal_lbl}: *{bal_str}*"
             )
             asyncio.create_task(self.send_telegram_alert(alert_msg))
             # Feed live stake into chat-rain qualification window (no-op if module absent)
@@ -11480,24 +11675,26 @@ class BettingManager:
                 self.current_balance = bal_after_p2
             logger.info(f"💰 [Implied Ledger] Panel #2 stake deducted: {prev_for_p2:.2f} KES ➡️ {bal_after_p2:.2f} KES (-{secondary_stake:.2f} KES)")
 
-            # Send Telegram Alert for Panel #2
+            # Send Telegram Alert for Panel #2 (strictly distinguish virtual dry-run from real money)
             bal_str = f"{bal_after_p2:.2f} KES"
+            _p2_mode = "🧪 [DRY RUN / VIRTUAL] " if self.dry_run else ""
+            _p2_bal_lbl = "Virtual Balance" if self.dry_run else "Current Balance"
             if self.sec_state == "BET_1_PENDING":
                 sec_alert_msg = (
-                    f"🔥 *EXPLOITATION SHIFT TRIGGERED* 🔥\n"
-                    f"• Action: *Secondary Panel Bet 1 PLACED!*\n"
+                    f"{_p2_mode}🔥 *EXPLOITATION SHIFT TRIGGERED* 🔥\n"
+                    f"• Action: *Secondary Panel Bet 1 {'SIMULATED' if self.dry_run else 'PLACED'}!*\n"
                     f"• Target Multiplier: *{target_to_configure:.2f}x* (Dynamic Class)\n"
                     f"• Stake: *{secondary_stake:.2f} KES*\n"
                     f"• Planned Compounding Depth: *{self.sec_target_rounds}* rounds (at 2.00x)\n"
-                    f"• Current Balance: *{bal_str}*"
+                    f"• {_p2_bal_lbl}: *{bal_str}*"
                 )
             else:
                 sec_alert_msg = (
-                    f"📈 *SECONDARY PANEL COMPOUND BET PLACED* 📈\n"
+                    f"{_p2_mode}📈 *SECONDARY PANEL COMPOUND BET {'SIMULATED' if self.dry_run else 'PLACED'}* 📈\n"
                     f"• Step: *{self.sec_compound_step + 1} / {self.sec_target_rounds}*\n"
                     f"• Target Multiplier: *2.00x* (Flat)\n"
                     f"• Stake: *{secondary_stake:.2f} KES*\n"
-                    f"• Current Balance: *{bal_str}*"
+                    f"• {_p2_bal_lbl}: *{bal_str}*"
                 )
             asyncio.create_task(self.send_telegram_alert(sec_alert_msg))
             try:
@@ -11540,10 +11737,26 @@ class BettingManager:
         self._sync_sequence_contract()
 
         # P0 F10: Update strictly read-only / shadow-gated research engines (zero execution authority)
+        _rec_meta = getattr(self, "_last_round_metadata", None)
+        _rec_meta = _rec_meta if isinstance(_rec_meta, dict) else {}
         _player_ctx = {
             "player_count": player_count,
+            "player_count_peak": _rec_meta.get("player_count_peak", player_count),
+            "player_count_at_crash": _rec_meta.get("player_count_at_crash"),
+            "player_count_final": _rec_meta.get("player_count_final"),
+            "total_bets_placed": _rec_meta.get("total_bets_placed"),
+            "total_stake": _rec_meta.get("total_stake"),
             "total_win": total_win,
+            "total_win_peak_kes": _rec_meta.get("total_win_peak_kes", total_win),
         }
+        try:
+            _ts_num = float(_player_ctx["total_stake"]) if _player_ctx.get("total_stake") is not None else 0.0
+            _tw_num = float(_player_ctx["total_win_peak_kes"]) if _player_ctx.get("total_win_peak_kes") is not None else 0.0
+            if _ts_num > 0 and _tw_num >= 0:
+                _player_ctx["cashout_ratio"] = _tw_num / _ts_num
+        except (TypeError, ValueError):
+            pass
+
         for _eng_name, _fn in (
             ("boxcar_engine", lambda: self.boxcar_engine.update(round_no, crash_val)),
             ("heavy_tail_engine", lambda: self.heavy_tail_engine.update(round_no, crash_val)),
@@ -11559,6 +11772,24 @@ class BettingManager:
                     str(_sh_err),
                     round_no=round_no,
                 )
+
+        # Feed read-only shadow research + health snapshot to Adaptive Governor (zero execution change)
+        try:
+            if getattr(self, "governor", None) is not None and hasattr(self.governor, "attach_research_snapshot"):
+                self.governor.attach_research_snapshot({
+                    "round_no": round_no,
+                    "boxcar": self.boxcar_engine.get_status(),
+                    "heavy_tail": self.heavy_tail_engine.get_status(),
+                    "pbdrm": self.pbdrm_shadow.get_status(),
+                })
+        except Exception as _gov_feed_err:
+            self._emit_diag(
+                DiagnosticSeverity.LEVEL_2_DEGRADED,
+                "adaptive_governor",
+                "RESEARCH_FEED_ERROR",
+                str(_gov_feed_err),
+                round_no=round_no,
+            )
 
         # P0 F03: Advance durable watermark & mark event PROCESSED ONLY after round pipeline succeeds!
         self._last_processed_round_no = round_no
@@ -11704,7 +11935,11 @@ class BettingManager:
         return "\n".join(lines)
 
     def _dispatch_f35_broadcast(self, payload: dict) -> None:
-        """Sync entry from publish_signal hook — schedules async sends."""
+        """
+        Canonical integrated F-35 broadcast publisher (registered via publish_signal hook).
+        Verifies Telegram API 'ok' response, handles HTTP 429 & transient errors with bounded retries,
+        prevents duplicate delivery per channel/round/action, and records per-channel delivery telemetry.
+        """
         try:
             action = str(payload.get("action") or "").upper()
             if action not in ("BET", "WIN", "LOSS", "STOP"):
@@ -11715,17 +11950,16 @@ class BettingManager:
                 return
             if action == "STANDBY":
                 return
-            # Debounce identical panel+action within 2.5s
-            import time as _time
-            _key = f"{payload.get('panel')}:{action}:{int(stake)}:{payload.get('round_number')}"
-            _now = _time.time()
+            round_no = payload.get("round_number")
+            panel = payload.get("panel")
+            _key = f"{panel}:{action}:{int(stake)}:{round_no}"
+            _now = time.time()
             _last = getattr(self, "_f35_last_broadcast", {})
             if not isinstance(_last, dict):
                 _last = {}
             if _now - float(_last.get(_key, 0)) < 2.5:
                 return
             _last[_key] = _now
-            # prune
             if len(_last) > 50:
                 _last = {k: v for k, v in _last.items() if _now - v < 60}
             self._f35_last_broadcast = _last
@@ -11735,38 +11969,123 @@ class BettingManager:
                 return
             msg = self.format_f35_broadcast_message(payload)
 
-            async def _send_all():
-                for tgt in targets:
-                    if action not in tgt["events"]:
-                        continue
-                    if stake < float(tgt.get("min_stake_to_broadcast") or 0):
-                        continue
-                    delay = float(tgt.get("delay_seconds") or 0)
-                    if delay > 0:
-                        await asyncio.sleep(delay)
+            if not hasattr(self, "_f35_broadcast_stats") or not isinstance(self._f35_broadcast_stats, dict):
+                self._f35_broadcast_stats = {
+                    "owner": "betting_manager_hook_canonical",
+                    "attempted": 0,
+                    "delivered": 0,
+                    "failed": 0,
+                    "rate_limited_429": 0,
+                    "retried": 0,
+                    "deduped": 0,
+                    "last_delivery_ts": None,
+                    "last_error": None,
+                    "per_channel": {},
+                }
+            if not hasattr(self, "_f35_sent_delivery_keys") or not isinstance(self._f35_sent_delivery_keys, dict):
+                self._f35_sent_delivery_keys = {}
+
+            async def _send_to_target(tgt: dict):
+                if action not in tgt["events"]:
+                    return
+                if stake < float(tgt.get("min_stake_to_broadcast") or 0):
+                    return
+                ch_id = str(tgt["channel_id"])
+                ch_name = str(tgt.get("name") or ch_id)
+                tok = str(tgt["bot_token"])
+                stats = self._f35_broadcast_stats
+                per_ch = stats["per_channel"].setdefault(ch_id, {
+                    "name": ch_name, "attempted": 0, "delivered": 0, "failed": 0,
+                    "rate_limited_429": 0, "last_delivery_ts": None, "last_error": None,
+                })
+                delivery_key = f"{ch_id}|{round_no}|{action}|{int(stake)}"
+                prev_sent = self._f35_sent_delivery_keys.get(delivery_key)
+                if prev_sent is not None and (time.time() - prev_sent) < 300.0:
+                    stats["deduped"] += 1
+                    return
+
+                delay = float(tgt.get("delay_seconds") or 0)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+
+                max_attempts = 3
+                for attempt in range(1, max_attempts + 1):
+                    stats["attempted"] += 1
+                    per_ch["attempted"] += 1
                     try:
-                        await async_telegram_request(
-                            tgt["bot_token"],
+                        resp = await async_telegram_request(
+                            tok,
                             "sendMessage",
                             {
-                                "chat_id": tgt["channel_id"],
+                                "chat_id": ch_id,
                                 "text": msg,
                                 "parse_mode": "Markdown",
                                 "disable_web_page_preview": True,
                             },
                         )
-                        logger.info(
-                            f"📡 [F35 Broadcast] {action} → {tgt['name']} ({tgt['channel_id']}) "
-                            f"stake={stake:.2f} delay={delay:.0f}s"
-                        )
                     except Exception as e:
-                        logger.warning(f"📡 [F35 Broadcast] failed {tgt['name']}: {e}")
+                        resp = {
+                            "ok": False,
+                            "error_code": 0,
+                            "description": _redact_telegram_secret(f"{type(e).__name__}: {e}", tok),
+                            "transport_error": True,
+                        }
+
+                    if isinstance(resp, dict) and resp.get("ok") is True:
+                        now_ok = time.time()
+                        stats["delivered"] += 1
+                        stats["last_delivery_ts"] = now_ok
+                        per_ch["delivered"] += 1
+                        per_ch["last_delivery_ts"] = now_ok
+                        per_ch["last_error"] = None
+                        self._f35_sent_delivery_keys[delivery_key] = now_ok
+                        if len(self._f35_sent_delivery_keys) > 500:
+                            cutoff = now_ok - 600.0
+                            self._f35_sent_delivery_keys = {
+                                k: v for k, v in self._f35_sent_delivery_keys.items() if v >= cutoff
+                            }
+                        logger.info(
+                            f"📡 [F35 Broadcast] DELIVERED {action} → {ch_name} ({ch_id}) "
+                            f"stake={stake:.2f} delay={delay:.0f}s attempt={attempt}"
+                        )
+                        return
+
+                    err_code = int((resp or {}).get("error_code") or 0) if isinstance(resp, dict) else 0
+                    raw_desc = (resp or {}).get("description", "empty_or_invalid_response") if isinstance(resp, dict) else "empty_or_invalid_response"
+                    desc = _redact_telegram_secret(str(raw_desc), tok)
+                    is_transport = bool(isinstance(resp, dict) and resp.get("transport_error"))
+
+                    if err_code == 429:
+                        stats["rate_limited_429"] += 1
+                        per_ch["rate_limited_429"] += 1
+                        if attempt < max_attempts:
+                            retry_after = float(((resp or {}).get("parameters") or {}).get("retry_after", 2.0) or 2.0)
+                            retry_after = min(30.0, max(1.0, retry_after))
+                            stats["retried"] += 1
+                            await asyncio.sleep(retry_after)
+                            continue
+                    elif (is_transport or err_code >= 500) and attempt < max_attempts:
+                        stats["retried"] += 1
+                        await asyncio.sleep(min(8.0, 1.0 * (2 ** (attempt - 1))))
+                        continue
+
+                    stats["failed"] += 1
+                    stats["last_error"] = f"{ch_name} code={err_code}: {desc[:160]}"
+                    per_ch["failed"] += 1
+                    per_ch["last_error"] = f"code={err_code}: {desc[:160]}"
+                    logger.warning(
+                        f"📡 [F35 Broadcast] FAILED {action} → {ch_name} ({ch_id}) "
+                        f"code={err_code} attempt={attempt}/{max_attempts}: {desc}"
+                    )
+                    return
+
+            async def _send_all():
+                await asyncio.gather(*(_send_to_target(t) for t in targets), return_exceptions=True)
 
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(_send_all())
             except RuntimeError:
-                # No running loop — fire-and-forget thread
                 import threading
                 def _run():
                     try:
@@ -11803,9 +12122,9 @@ class BettingManager:
     def get_primary_telegram_credentials(self) -> tuple:
         """
         Returns (token, chat_id, enabled) for the primary telegram bot.
-        Intelligently sanitizes dummy/placeholder values and falls back to secondary,
-        alert_chat_id, admin_user_ids, or environment configs to ensure alerts and
-        remote control are never broken. Logs non-secret diagnostics when env vars
+        Sanitizes dummy/placeholder values and falls back only within primary settings
+        (alert_chat_id, admin_user_ids, or env overrides) — never cross-borrows the
+        secondary bot token or chat ID. Logs non-secret diagnostics when env vars
         override config_enhanced.yaml or when credentials fail validation.
         """
         tg_cfg = self.config.get("telegram")
@@ -11826,17 +12145,6 @@ class BettingManager:
         else:
             token = ""
 
-        if not token:
-            sec_cfg = self.get_secondary_telegram_config()
-            sec_env_tok = _sanitize_telegram_token(os.environ.get("SECONDARY_TELEGRAM_BOT_TOKEN"))
-            sec_cfg_tok = _sanitize_telegram_token(sec_cfg.get("bot_token"))
-            if sec_env_tok:
-                token = sec_env_tok
-                token_source = "env:SECONDARY_TELEGRAM_BOT_TOKEN"
-            elif sec_cfg_tok:
-                token = sec_cfg_tok
-                token_source = "yaml:secondary_telegram.bot_token"
-
         env_cid_raw = os.environ.get("TELEGRAM_CHAT_ID")
         cfg_cid_raw = tg_cfg.get("chat_id")
         env_cid = _sanitize_telegram_chat_id(env_cid_raw)
@@ -11854,17 +12162,12 @@ class BettingManager:
         if not chat_id:
             alert_cid = _sanitize_telegram_chat_id(tg_cfg.get("alert_chat_id"))
             admin_ids = _normalize_telegram_id_list(tg_cfg.get("admin_user_ids"))
-            sec_cfg = self.get_secondary_telegram_config()
-            sec_cid = _sanitize_telegram_chat_id(sec_cfg.get("chat_id"))
             if alert_cid:
                 chat_id = alert_cid
                 chat_source = "yaml:telegram.alert_chat_id"
             elif admin_ids:
                 chat_id = admin_ids[0]
                 chat_source = "yaml:telegram.admin_user_ids[0]"
-            elif sec_cid:
-                chat_id = sec_cid
-                chat_source = "yaml:secondary_telegram.chat_id"
 
         cfg_enabled = bool(tg_cfg.get("enabled", True))
         enabled = cfg_enabled
@@ -11947,8 +12250,136 @@ class BettingManager:
             return OutboundPriority.LOW
         return OutboundPriority.NORMAL
 
+    def _resolve_primary_admin_ids(self, chat_id: str = "") -> List[str]:
+        """Resolve validated primary administrator IDs (fail-closed: malformed/empty => [])."""
+        curr_tg = self.config.get("telegram") if isinstance(getattr(self, "config", None), dict) else {}
+        if not isinstance(curr_tg, dict):
+            return []
+        raw_admins = curr_tg.get("admin_user_ids")
+        if raw_admins is not None and not isinstance(raw_admins, (list, tuple, set, str, int)):
+            return []
+        # Reject booleans which are subclasses of int in Python
+        if isinstance(raw_admins, bool):
+            return []
+        admin_ids = []
+        for aid in _normalize_telegram_id_list(raw_admins):
+            s = str(aid).strip()
+            if s.isdigit() and int(s) > 0 and s not in admin_ids:
+                admin_ids.append(s)
+        cid_s = str(chat_id or "").strip()
+        if cid_s and cid_s.lstrip("-").isdigit() and cid_s not in ("0", "-0") and cid_s not in admin_ids:
+            admin_ids.append(cid_s)
+        return admin_ids
+
+    def _tg_health_bucket(self) -> dict:
+        bucket = getattr(self, "_tg_health", None)
+        if not isinstance(bucket, dict):
+            bucket = {
+                "primary_polling": False,
+                "primary_last_api_ok_ts": None,
+                "primary_last_delivery_ts": None,
+                "primary_last_error": None,
+                "primary_last_update_id": None,
+                "primary_restarts": 0,
+                "secondary_polling": False,
+                "secondary_last_api_ok_ts": None,
+                "secondary_last_delivery_ts": None,
+                "secondary_last_error": None,
+                "secondary_last_update_id": None,
+                "secondary_restarts": 0,
+                "failed_delivery_count": 0,
+                "recovery_state": "IDLE",
+            }
+            self._tg_health = bucket
+        return bucket
+
+    def get_telegram_health_status(self) -> dict:
+        """
+        Comprehensive Telegram runtime health distinguishing disabled, misconfigured,
+        degraded, and operational states (process liveness alone never implies healthy).
+        """
+        prim_tok, prim_chat, prim_en = self.get_primary_telegram_credentials()
+        sec_tok, sec_chat, sec_en = self.get_secondary_telegram_credentials()
+        admin_ids = self._resolve_primary_admin_ids(prim_chat)
+        hb = self._tg_health_bucket()
+        pl = getattr(self, "_tg_pipeline", None)
+        ob = getattr(self, "_tg_outbound", None)
+        pl_status = pl.get_status() if pl is not None else {"running": False}
+        ob_status = ob.get_status() if ob is not None else {"running": False}
+        b_stats = getattr(self, "_f35_broadcast_stats", None) or {
+            "owner": "betting_manager_hook_canonical",
+            "attempted": 0, "delivered": 0, "failed": 0, "rate_limited_429": 0,
+            "retried": 0, "deduped": 0, "last_delivery_ts": None, "last_error": None,
+        }
+
+        def _bot_state(enabled: bool, token: str, polling: bool, last_err: Any, last_ok: Any) -> str:
+            if not enabled:
+                return "DISABLED"
+            if not token:
+                return "MISCONFIGURED"
+            if last_err and (not last_ok or (time.time() - float(last_ok)) > 120.0):
+                return "DEGRADED"
+            if polling and last_ok:
+                return "OPERATIONAL"
+            if polling:
+                return "STARTING"
+            return "STOPPED"
+
+        prim_state = _bot_state(prim_en, prim_tok, bool(hb.get("primary_polling")), hb.get("primary_last_error"), hb.get("primary_last_api_ok_ts"))
+        if prim_en and prim_tok and not admin_ids:
+            prim_state = "MISCONFIGURED_NO_ADMIN"
+        sec_state = _bot_state(sec_en, sec_tok, bool(hb.get("secondary_polling")), hb.get("secondary_last_error"), hb.get("secondary_last_api_ok_ts"))
+
+        states = [s for s in (prim_state, sec_state) if s != "DISABLED"]
+        if not states:
+            overall = "DISABLED"
+        elif any(s.startswith("MISCONFIGURED") for s in states):
+            overall = "MISCONFIGURED"
+        elif any(s in ("DEGRADED", "STOPPED") for s in states):
+            overall = "DEGRADED"
+        elif all(s == "OPERATIONAL" for s in states):
+            overall = "OPERATIONAL"
+        else:
+            overall = "STARTING"
+
+        p_task = getattr(self, "telegram_bot_task", None)
+        s_task = getattr(self, "secondary_telegram_bot_task", None)
+        return {
+            "overall_status": overall,
+            "primary": {
+                "state": prim_state,
+                "enabled": bool(prim_en),
+                "configured": bool(prim_tok),
+                "admin_count": len(admin_ids),
+                "polling": bool(hb.get("primary_polling")),
+                "task_alive": bool(p_task and not p_task.done()),
+                "last_api_ok_ts": hb.get("primary_last_api_ok_ts"),
+                "last_delivery_ts": hb.get("primary_last_delivery_ts"),
+                "last_update_id": hb.get("primary_last_update_id"),
+                "last_error": hb.get("primary_last_error"),
+                "restarts": int(hb.get("primary_restarts", 0)),
+            },
+            "secondary": {
+                "state": sec_state,
+                "enabled": bool(sec_en),
+                "configured": bool(sec_tok),
+                "polling": bool(hb.get("secondary_polling")),
+                "task_alive": bool(s_task and not s_task.done()),
+                "last_api_ok_ts": hb.get("secondary_last_api_ok_ts"),
+                "last_delivery_ts": hb.get("secondary_last_delivery_ts"),
+                "last_update_id": hb.get("secondary_last_update_id"),
+                "last_error": hb.get("secondary_last_error"),
+                "restarts": int(hb.get("secondary_restarts", 0)),
+            },
+            "failed_delivery_count": int(hb.get("failed_delivery_count", 0)),
+            "recovery_state": hb.get("recovery_state", "IDLE"),
+            "pipeline": pl_status,
+            "outbound": ob_status,
+            "broadcaster": b_stats,
+        }
+
     def _ensure_telegram_pipeline(self):
-        """Lazily initializes and starts the priority command pipeline & outbound dispatcher."""
+        """Lazily initializes and starts the priority command pipeline, durable journal & outbound dispatcher."""
         if TelegramCommandPipeline is None or TelegramOutboundDispatcher is None:
             return None, None
         outbound = getattr(self, "_tg_outbound", None)
@@ -11981,10 +12412,15 @@ class BettingManager:
                     priority=prio,
                 )
 
+            _cfg_p = str(getattr(self, "config_file_path", "") or "")
+            _ddir = os.path.dirname(os.path.abspath(_cfg_p)) if _cfg_p else os.getcwd()
+            _journal_path = os.path.join(_ddir, "p0_state", "telegram_command_journal.json")
+
             pipeline = TelegramCommandPipeline(
                 execute_fn=_dispatch_cmd,
                 notify_fn=_notify_cmd,
                 readonly_workers=2,
+                journal_path=_journal_path,
             )
             self._tg_pipeline = pipeline
         pipeline.ensure_started()
@@ -12019,15 +12455,24 @@ class BettingManager:
         except Exception as pl_err:
             logger.warning(f"⚠️ Could not ensure Telegram priority pipeline: {pl_err}")
 
+        hb = getattr(self, "_tg_health", None)
         token, chat_id, enabled = self.get_primary_telegram_credentials()
         if enabled and token:
-            if not getattr(self, "telegram_bot_task", None) or self.telegram_bot_task.done():
+            p_prev = getattr(self, "telegram_bot_task", None)
+            if not p_prev or p_prev.done():
+                if p_prev is not None and p_prev.done() and not p_prev.cancelled() and isinstance(hb, dict):
+                    hb["primary_restarts"] = int(hb.get("primary_restarts", 0)) + 1
+                    hb["recovery_state"] = "PRIMARY_RESTARTED"
                 self.telegram_bot_task = asyncio.create_task(self.run_telegram_bot())
                 logger.info("🚀 Primary Telegram Bot remote task spawned/verified.")
 
         sec_token, sec_chat, sec_enabled = self.get_secondary_telegram_credentials()
         if sec_enabled and sec_token and sec_token != token:
-            if not getattr(self, "secondary_telegram_bot_task", None) or self.secondary_telegram_bot_task.done():
+            s_prev = getattr(self, "secondary_telegram_bot_task", None)
+            if not s_prev or s_prev.done():
+                if s_prev is not None and s_prev.done() and not s_prev.cancelled() and isinstance(hb, dict):
+                    hb["secondary_restarts"] = int(hb.get("secondary_restarts", 0)) + 1
+                    hb["recovery_state"] = "SECONDARY_RESTARTED"
                 self.secondary_telegram_bot_task = asyncio.create_task(self.run_secondary_telegram_bot())
                 logger.info("🚀 Dedicated Secondary Telegram Bot task spawned/verified.")
 
@@ -12312,10 +12757,32 @@ class BettingManager:
         if is_automatic and mode in ("SLEEP", "STOPPED"):
             return
 
-        base_token, base_chat_id, enabled = self.get_primary_telegram_credentials()
-        token = _sanitize_telegram_token(custom_token) if custom_token else base_token
-        chat_id = _sanitize_telegram_chat_id(target_chat_id) if target_chat_id else base_chat_id
-        
+        base_token, base_chat_id, prim_enabled = self.get_primary_telegram_credentials()
+        sec_token = ""
+        _sec_chat_id = ""
+        if custom_token:
+            sec_token, _sec_chat_id, sec_enabled = (
+                self.get_secondary_telegram_credentials()
+                if hasattr(self, "get_secondary_telegram_credentials")
+                else ("", "", False)
+            )
+            token = _sanitize_telegram_token(custom_token)
+            if token and sec_token and token == sec_token:
+                enabled = bool(sec_enabled)
+            elif token and base_token and token == base_token:
+                enabled = bool(prim_enabled)
+            else:
+                enabled = bool(token)
+        else:
+            token = base_token
+            enabled = bool(prim_enabled)
+        if target_chat_id:
+            chat_id = _sanitize_telegram_chat_id(target_chat_id)
+        elif custom_token and sec_token and token == sec_token:
+            chat_id = _sec_chat_id
+        else:
+            chat_id = base_chat_id
+
         if enabled and token and chat_id:
             outbound = getattr(self, "_tg_outbound", None)
             if outbound is not None and outbound.is_running() and OutboundPriority is not None:
@@ -12336,12 +12803,22 @@ class BettingManager:
                     "parse_mode": "Markdown"
                 }
                 resp = await async_telegram_request(token, "sendMessage", data)
+            hb = getattr(self, "_tg_health", None)
             if resp is None:
+                if isinstance(hb, dict):
+                    hb["failed_delivery_count"] = int(hb.get("failed_delivery_count", 0)) + 1
                 logger.warning(f"⚠️ Telegram alert delivery returned no response for chat {chat_id} (alert_type={alert_type}).")
             elif not resp.get("ok"):
+                if isinstance(hb, dict):
+                    hb["failed_delivery_count"] = int(hb.get("failed_delivery_count", 0)) + 1
                 desc = _redact_telegram_secret(resp.get("description", "unknown error"), token)
                 err_code = resp.get("error_code")
                 logger.warning(f"⚠️ Telegram alert delivery failed to {chat_id} (code={err_code}, alert_type={alert_type}): {desc}")
+            elif isinstance(hb, dict):
+                if custom_token and base_token != token:
+                    hb["secondary_last_delivery_ts"] = time.time()
+                else:
+                    hb["primary_last_delivery_ts"] = time.time()
         else:
             now_t = time.time()
             if now_t - float(_TG_DIAG_CACHE.get("last_alert_skip_ts", 0.0)) >= 60.0:
@@ -13030,7 +13507,20 @@ class BettingManager:
         await loop.run_in_executor(None, self._delete_telegram_webhook, token)
 
         logger.info(f"🤖 Starting Primary Telegram Remote Control Bot Service (Chat ID: {chat_id or 'Auto-Detect'}, truststore={_TRUSTSTORE_ACTIVE})...")
+        hb = self._tg_health_bucket() if hasattr(self, "_tg_health_bucket") else None
         offset = 0
+        try:
+            _init_pl, _ = self._ensure_telegram_pipeline() if hasattr(self, "_ensure_telegram_pipeline") else (None, None)
+            if _init_pl is not None and getattr(_init_pl, "journal", None) is not None:
+                offset = _init_pl.journal.get_offset(token)
+                _unfin = _init_pl.journal.get_unfinished()
+                _ambig = _init_pl.journal.get_ambiguous()
+                if _unfin or _ambig:
+                    logger.warning(
+                        f"📬 [TG Recovery] Found {len(_unfin)} unfinished and {len(_ambig)} AMBIGUOUS_RESTART command(s) in journal (will NOT blindly replay)."
+                    )
+        except Exception:
+            pass
         
         # Send initial boot notification if chat_id is known
         if chat_id:
@@ -13049,8 +13539,12 @@ class BettingManager:
             try:
                 token, chat_id, enabled = self.get_primary_telegram_credentials()
                 if not enabled or not token:
+                    if isinstance(hb, dict):
+                        hb["primary_polling"] = False
                     await asyncio.sleep(5.0)
                     continue
+                if isinstance(hb, dict):
+                    hb["primary_polling"] = True
 
                 loop = asyncio.get_running_loop()
                 updates = await loop.run_in_executor(
@@ -13062,10 +13556,15 @@ class BettingManager:
                 
                 if updates and updates.get("ok"):
                     consecutive_errors = 0
+                    if isinstance(hb, dict):
+                        hb["primary_last_api_ok_ts"] = time.time()
+                        hb["primary_last_error"] = None
                     pipeline, _ = self._ensure_telegram_pipeline()
                     batch_cmds = []
                     for update in (updates.get("result") or []):
                         offset = update["update_id"] + 1
+                        if isinstance(hb, dict):
+                            hb["primary_last_update_id"] = int(update["update_id"])
                         message = update.get("message")
                         if not message:
                             continue
@@ -13081,16 +13580,19 @@ class BettingManager:
                         if not text:
                             continue
                         
-                        curr_tg = self.config.get("telegram") or {}
-                        admin_ids = _normalize_telegram_id_list(curr_tg.get("admin_user_ids"))
-                        if chat_id and str(chat_id) not in admin_ids:
-                            admin_ids.append(str(chat_id))
-
-                        is_admin = (
-                            not admin_ids or 
-                            sender_id in admin_ids or 
-                            from_id in admin_ids
+                        admin_ids = (
+                            self._resolve_primary_admin_ids(chat_id)
+                            if hasattr(self, "_resolve_primary_admin_ids")
+                            else []
                         )
+
+                        # P0 FAIL-CLOSED: empty/malformed admin_ids MUST deny admin access!
+                        is_admin = bool(admin_ids) and (
+                            (sender_id and sender_id in admin_ids) or
+                            (from_id and from_id in admin_ids)
+                        )
+                        if not admin_ids:
+                            logger.error("🔒 [P0 FAIL-CLOSED] Primary Telegram admin_user_ids is empty/malformed — denying command.")
 
                         if is_admin:
                             if text.startswith("/"):
@@ -13118,16 +13620,16 @@ class BettingManager:
                             sec_token, sec_chat, sec_enabled = self.get_secondary_telegram_credentials()
                             if sec_enabled:
                                 sec_cfg = self.get_secondary_telegram_config()
-                                open_reg = bool(sec_cfg.get("open_registration", True))
+                                open_reg = bool(sec_cfg.get("open_registration", False))
                                 if not hasattr(self, "secondary_subscribers") or not self.secondary_subscribers:
                                     self.secondary_subscribers = self._load_secondary_subscribers()
 
                                 is_guest = (
-                                    sender_id in self.secondary_subscribers or 
-                                    from_id in self.secondary_subscribers or 
-                                    (sec_chat and (sender_id == str(sec_chat) or from_id == str(sec_chat)))
+                                    (sender_id and sender_id in self.secondary_subscribers) or 
+                                    (from_id and from_id in self.secondary_subscribers) or 
+                                    (sec_chat and ((sender_id and sender_id == str(sec_chat)) or (from_id and from_id == str(sec_chat))))
                                 )
-                                if not is_guest and open_reg:
+                                if not is_guest and open_reg and sender_id:
                                     self.register_secondary_subscriber(sender_id)
                                     is_guest = True
                                     logger.info(f"👥 [Guest Auto-Registration] Auto-registered {first_name} ({sender_id}) as secondary observer.")
@@ -13152,15 +13654,46 @@ class BettingManager:
                                             logger.error(f"❌ Error processing Guest Telegram command '{text}': {cmd_err}")
                                             err_msg = f"❌ *Command Error:* Failed to execute `{text}`: `{cmd_err}`"
                                             await self.send_telegram_alert(err_msg, target_chat_id=sender_id, is_automatic=False, custom_token=token)
+                                elif not is_guest:
+                                    if pipeline is not None and getattr(pipeline, "journal", None) is not None:
+                                        try:
+                                            pipeline.journal.record_receipt(
+                                                token=token, update_id=update["update_id"],
+                                                chat_id=sender_id, from_id=from_id,
+                                                command=text.split()[0].lower() if text else "",
+                                                cmd_text=text, authorized=False, is_secondary=False,
+                                                message_date=msg_date, result_summary="unauthorized_denied",
+                                            )
+                                        except Exception:
+                                            pass
+                                    logger.warning(f"🔒 Unauthorized access attempt from Chat ID: {sender_id} (From: {from_id}). Text: {text}")
                             else:
+                                if pipeline is not None and getattr(pipeline, "journal", None) is not None:
+                                    try:
+                                        pipeline.journal.record_receipt(
+                                            token=token, update_id=update["update_id"],
+                                            chat_id=sender_id, from_id=from_id,
+                                            command=text.split()[0].lower() if text else "",
+                                            cmd_text=text, authorized=False, is_secondary=False,
+                                            message_date=msg_date, result_summary="unauthorized_denied",
+                                        )
+                                    except Exception:
+                                        pass
                                 logger.warning(f"🔒 Unauthorized access attempt from Chat ID: {sender_id} (From: {from_id}). Text: {text}")
 
                     if batch_cmds and pipeline is not None:
                         await pipeline.submit_batch(batch_cmds)
+                    elif pipeline is not None and getattr(pipeline, "journal", None) is not None and offset > 0:
+                        try:
+                            pipeline.journal.advance_offset(token, offset)
+                        except Exception:
+                            pass
 
                 elif not updates or not updates.get("ok"):
                     desc = _redact_telegram_secret((updates or {}).get("description", "empty response"), token)
                     err_code = (updates or {}).get("error_code")
+                    if isinstance(hb, dict):
+                        hb["primary_last_error"] = f"code={err_code}: {desc[:160]}"
                     if "conflict" in desc.lower():
                         logger.warning(f"⚠️ Telegram conflict in polling loop: {desc}")
                         await asyncio.sleep(5.0)
@@ -13262,7 +13795,7 @@ class BettingManager:
 
         sec_cfg = self.get_secondary_telegram_config()
         poll_int = float(sec_cfg.get("poll_interval", 2.0))
-        open_reg = bool(sec_cfg.get("open_registration", True))
+        open_reg = bool(sec_cfg.get("open_registration", False))
         allowed_cmds = [
             c.lower().strip() for c in sec_cfg.get(
                 "allowed_commands", 
@@ -13271,7 +13804,14 @@ class BettingManager:
         ]
 
         logger.info(f"🤖 Starting Secondary Telegram Bot Service (Observers: {len(self.secondary_subscribers)}, Open Reg: {open_reg}, Allowed: {len(allowed_cmds)} commands)...")
+        hb = self._tg_health_bucket() if hasattr(self, "_tg_health_bucket") else None
         offset = 0
+        try:
+            _init_pl, _ = self._ensure_telegram_pipeline() if hasattr(self, "_ensure_telegram_pipeline") else (None, None)
+            if _init_pl is not None and getattr(_init_pl, "journal", None) is not None:
+                offset = _init_pl.journal.get_offset(token)
+        except Exception:
+            pass
 
         # Send initial boot alert if system_status alert is permitted
         if self._should_forward_to_secondary("system_status", "Online"):
@@ -13303,12 +13843,16 @@ class BettingManager:
                 # Re-check credentials in case of hot reload
                 token, chat_id, enabled = self.get_secondary_telegram_credentials()
                 if not enabled or not token:
+                    if isinstance(hb, dict):
+                        hb["secondary_polling"] = False
                     await asyncio.sleep(10.0)
                     continue
+                if isinstance(hb, dict):
+                    hb["secondary_polling"] = True
 
                 sec_cfg = self.get_secondary_telegram_config()
                 poll_int = float(sec_cfg.get("poll_interval", 2.0))
-                open_reg = bool(sec_cfg.get("open_registration", True))
+                open_reg = bool(sec_cfg.get("open_registration", False))
                 allowed_cmds = [
                     c.lower().strip() for c in sec_cfg.get(
                         "allowed_commands", 
@@ -13326,10 +13870,15 @@ class BettingManager:
 
                 if updates and updates.get("ok"):
                     sec_consecutive_errors = 0
+                    if isinstance(hb, dict):
+                        hb["secondary_last_api_ok_ts"] = time.time()
+                        hb["secondary_last_error"] = None
                     pipeline, _ = self._ensure_telegram_pipeline()
                     sec_batch_cmds = []
                     for update in (updates.get("result") or []):
                         offset = update["update_id"] + 1
+                        if isinstance(hb, dict):
+                            hb["secondary_last_update_id"] = int(update["update_id"])
                         message = update.get("message")
                         if not message:
                             continue
@@ -13345,20 +13894,31 @@ class BettingManager:
                         if not hasattr(self, "secondary_subscribers") or not self.secondary_subscribers:
                             self.secondary_subscribers = self._load_secondary_subscribers()
 
-                        # Check if user is known / authorized
+                        # Check if user is known / authorized (never match empty sender/from IDs)
                         is_known = (
-                            sender_id in self.secondary_subscribers or 
-                            from_id in self.secondary_subscribers or 
-                            (chat_id and (sender_id == str(chat_id) or from_id == str(chat_id)))
+                            (sender_id and sender_id in self.secondary_subscribers) or 
+                            (from_id and from_id in self.secondary_subscribers) or 
+                            (chat_id and ((sender_id and sender_id == str(chat_id)) or (from_id and from_id == str(chat_id))))
                         )
 
                         if not is_known:
-                            if open_reg or not chat_id:
-                                # Auto-register guest as an authorized observer
+                            # P0 FIX: open_registration must be explicitly True; empty chat_id NEVER grants access!
+                            if open_reg and sender_id:
                                 self.register_secondary_subscriber(sender_id)
                                 is_known = True
                                 logger.info(f"👥 [Guest Auto-Registration] Auto-registered {first_name} (Chat ID: {sender_id}) as secondary observer.")
                             else:
+                                if pipeline is not None and getattr(pipeline, "journal", None) is not None:
+                                    try:
+                                        pipeline.journal.record_receipt(
+                                            token=token, update_id=update["update_id"],
+                                            chat_id=sender_id, from_id=from_id,
+                                            command=text.split()[0].lower() if text else "",
+                                            cmd_text=text, authorized=False, is_secondary=True,
+                                            message_date=msg_date, result_summary="closed_registration_denied",
+                                        )
+                                    except Exception:
+                                        pass
                                 logger.warning(f"🔒 Unauthorized access attempt to Secondary Bot from Chat ID: {sender_id} (From: {from_id}). Text: {text}")
                                 try:
                                     unauth_msg = (
@@ -15117,7 +15677,7 @@ class BettingManager:
             if not hasattr(self, "secondary_subscribers") or not self.secondary_subscribers:
                 self.secondary_subscribers = self._load_secondary_subscribers()
             sec_cfg = self.get_secondary_telegram_config()
-            open_reg = bool(sec_cfg.get("open_registration", True))
+            open_reg = bool(sec_cfg.get("open_registration", False))
             sub_list = sorted(list(self.secondary_subscribers))
             sub_str = "\n".join([f"  • `{cid}`" for cid in sub_list]) if sub_list else "  • No registered observers yet."
             response_text = (
@@ -15734,6 +16294,31 @@ class BettingManager:
                         ok, msg = True, f"Manual resolution '{outcome_arg}' applied."
                     self.save_status()
                     response_text = f"✅ *Injector State Manually Resolved!* {msg}"
+
+        elif command in ("/reconcile_unknown", "/reconcile"):
+            if len(args) < 2:
+                response_text = "❌ *Usage:* `/reconcile_unknown <P1|P2> <accepted|rejected> [evidence]`"
+            else:
+                pid = args[0].upper()
+                verdict = args[1].lower()
+                if verdict not in ("accepted", "rejected"):
+                    response_text = "❌ *Error:* Verdict must be `accepted` or `rejected`."
+                else:
+                    ev = " ".join(args[2:]).strip() or f"telegram_manual_{verdict}"
+                    res = self.reconcile_unknown_order(
+                        pid,
+                        order_was_accepted=(verdict == "accepted"),
+                        evidence=ev,
+                    )
+                    self.save_status()
+                    if res.get("ok"):
+                        response_text = (
+                            f"✅ *UNKNOWN Order Reconciled*\n"
+                            f"• Panel: `{res['panel_id']}` | Order: `{res['order_id']}`\n"
+                            f"• State: `{res['order_state']}` | Lock Cleared: `{res['panel_lock_cleared']}`"
+                        )
+                    else:
+                        response_text = f"❌ *Reconcile failed:* {res.get('error')}"
 
         elif command in ("/intel", "/toggle_intel", "/intelligence"):
             if not hasattr(self, "injector") or not self.injector:

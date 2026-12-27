@@ -551,5 +551,247 @@ class TestShadowResearchAndHealthEnginesF10(unittest.TestCase):
             self.assertEqual(hm.evaluate(unknown_orders=1)["overall_status"], "CRITICAL_HOLD")
 
 
+class TestRejoinderFinalIntegration(unittest.TestCase):
+    def test_virtual_money_lifecycle_strictly_isolated_from_real_equity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger_virt.json")
+            led = BetLifecycleLedger("1000.00", state_path=path)
+
+            # Virtual win: PROPOSED -> AUTHORIZED -> RESERVED -> SIMULATED_SUBMITTED -> SIMULATED_PLACED -> SIMULATED_SETTLED
+            ev = led.propose(round_id=200, panel_id="P1", strategy_id="AGM_PRIMARY", proposed_base="10.00", event_id="v_200")
+            led.authorize(ev.event_id, approved_combined_int=10, reason="dry_ok")
+            led.reserve(ev.event_id, "dry_res")
+            led.mark_simulated_submitted(ev.event_id, 10, "dry_order=v_200")
+            led.mark_simulated(ev.event_id, 10, "dry_run_p1")
+
+            # Real settle() MUST refuse SIMULATED_PLACED entries
+            ok_real, pnl_real = led.settle(ev.event_id, won=True, payout_multiplier="2.00")
+            self.assertFalse(ok_real)
+            self.assertEqual(pnl_real, Decimal("0"))
+
+            # Virtual settle updates ONLY virtual_realized_pnl
+            ok_v1, pnl_v1 = led.settle_simulated(ev.event_id, won=True, payout_multiplier="2.00", note="dry_win")
+            self.assertTrue(ok_v1)
+            self.assertEqual(pnl_v1, Decimal("10.00"))
+            self.assertEqual(led.virtual_realized_pnl, Decimal("10.00"))
+            self.assertEqual(led.realized_pnl, Decimal("0.00"))
+            self.assertEqual(led.ending_equity, Decimal("1000.00"))
+
+            # Duplicate virtual settlement is idempotent
+            ok_v2, pnl_v2 = led.settle_simulated(ev.event_id, won=True, payout_multiplier="2.00", note="dup")
+            self.assertFalse(ok_v2)
+            self.assertEqual(pnl_v2, Decimal("0"))
+            self.assertEqual(led.virtual_realized_pnl, Decimal("10.00"))
+
+            # Virtual rejection: SIMULATED_SUBMITTED -> SIMULATED_REJECTED
+            ev_r = led.propose(round_id=201, panel_id="P2", strategy_id="P2_COMPOUND", proposed_base="5.00", event_id="v_201")
+            led.authorize(ev_r.event_id, approved_combined_int=5)
+            led.reserve(ev_r.event_id)
+            led.mark_simulated_submitted(ev_r.event_id, 5)
+            led.mark_simulated_rejected(ev_r.event_id, "dry_invalid_dom")
+            self.assertEqual(led.get_entry("v_201").placement_status, LifecycleStatus.SIMULATED_REJECTED)
+
+            # Physical SUBMITTED -> SIMULATED_PLACED MUST be illegal
+            ev_bad = led.propose(round_id=202, panel_id="P1", strategy_id="AGM", proposed_base="5.00", event_id="live_202")
+            led.authorize(ev_bad.event_id, approved_combined_int=5)
+            led.reserve(ev_bad.event_id)
+            led.mark_submitted(ev_bad.event_id, 5)
+            with self.assertRaises(ValueError):
+                led.mark_simulated(ev_bad.event_id, 5, "illegal_cross_lane")
+
+            # Restart preserves virtual ledger isolation and exact real conservation
+            led2 = BetLifecycleLedger("0", state_path=path)
+            self.assertEqual(led2.virtual_realized_pnl, Decimal("10.00"))
+            self.assertEqual(led2.realized_pnl, Decimal("0.00"))
+            exact, diff, info = led2.verify_conservation()
+            self.assertTrue(exact, info)
+            self.assertEqual(diff, Decimal("0.00"))
+            vsum = led2.virtual_summary()
+            self.assertEqual(vsum["virtual_settled_count"], 1)
+            self.assertEqual(vsum["simulated_status_counts"].get("SIMULATED_REJECTED"), 1)
+            self.assertTrue(vsum["isolated_from_real_equity"])
+
+    def test_execution_adapter_dry_run_never_enters_submitting_or_clicks(self):
+        ad = ExecutionAdapter()
+        rec = ad.prepare("dry_ord_1", "P1", 300, 10)
+        ok, why = ad.verify_and_begin_submit(rec.order_id, "10.00", dry_run=True)
+        self.assertTrue(ok)
+        self.assertEqual(why, "SIMULATED_SUBMITTED")
+        self.assertEqual(ad.get_order(rec.order_id).state, OrderState.SIMULATED_SUBMITTED)
+        self.assertEqual(ad.get_order(rec.order_id).click_count, 0)
+        ad.mark_outcome(rec.order_id, OrderState.SIMULATED_PLACED, "dry_ok")
+        can_prep, _ = ad.can_prepare("P1")
+        self.assertTrue(can_prep)
+
+        rec_bad = ad.prepare("dry_ord_2", "P2", 301, 10)
+        ok_b, _ = ad.verify_and_begin_submit(rec_bad.order_id, "11.00", dry_run=True)
+        self.assertFalse(ok_b)
+        self.assertEqual(ad.get_order(rec_bad.order_id).state, OrderState.SIMULATED_REJECTED)
+        self.assertEqual(ad.get_order(rec_bad.order_id).click_count, 0)
+
+    def test_shadow_engines_persist_state_and_full_player_context(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = os.path.join(tmp, "boxcar.json")
+            hp = os.path.join(tmp, "heavy.json")
+            pp = os.path.join(tmp, "pbdrm.json")
+
+            bx = BoxcarRecoveryEngine(window_size=6, min_plateau_rounds=4, censor_after_rounds=4, state_path=bp)
+            ht = HeavyTailEngine(window_size=30, short_window=10, state_path=hp)
+            pb = PBDRMShadowEngine(window_size=30, state_path=pp)
+
+            for r in range(1, 20):
+                val = 1.50 if r <= 8 else (50.0 if r == 15 else 1.10)
+                bx.update(r, val)
+                ht.update(r, val)
+                pb.update(r, val, player_context={
+                    "player_count": 100 + r * 2,
+                    "player_count_peak": 120 + r * 2,
+                    "player_count_at_crash": 40 + r,
+                    "player_count_final": 10 + r,
+                    "total_bets_placed": 150 + r * 3,
+                    "total_stake": 5000.0 + r * 100,
+                    "total_win": 3000.0 + r * 80,
+                    "total_win_peak_kes": 3200.0 + r * 90,
+                    "cashout_ratio": 0.65 + (r * 0.005),
+                })
+
+            bx_s = bx.get_status()
+            ht_s = ht.get_status()
+            pb_s = pb.get_status()
+
+            bx2 = BoxcarRecoveryEngine(window_size=6, min_plateau_rounds=4, censor_after_rounds=4, state_path=bp)
+            ht2 = HeavyTailEngine(window_size=30, short_window=10, state_path=hp)
+            pb2 = PBDRMShadowEngine(window_size=30, state_path=pp)
+
+            self.assertEqual(bx2.get_status()["last_round_no"], bx_s["last_round_no"])
+            self.assertEqual(bx2.get_status()["right_censored_non_recoveries"], bx_s["right_censored_non_recoveries"])
+            self.assertEqual(ht2.get_status()["sample_size"], ht_s["sample_size"])
+            self.assertEqual(pb2.get_status()["shadow_p_ge_target"], pb_s["shadow_p_ge_target"])
+            self.assertEqual(pb2.get_status()["calibration_brier"], pb_s["calibration_brier"])
+            for field in (
+                "player_count",
+                "player_count_peak",
+                "player_count_at_crash",
+                "player_count_final",
+                "total_bets_placed",
+                "total_stake",
+                "total_win",
+                "total_win_peak_kes",
+                "cashout_ratio",
+            ):
+                self.assertIn(field, pb2.get_status()["player_context_associations"])
+                self.assertEqual(
+                    pb2.get_status()["player_context_associations"][field]["interpretation"],
+                    "CORRELATIONAL_ONLY_NOT_CAUSAL",
+                )
+
+    def test_adaptive_governor_research_snapshot_is_read_only(self):
+        from adaptive_governor import AdaptiveGovernor
+        gov = AdaptiveGovernor(base_config={}, bankroll=2500.0)
+        snap_before = gov.snapshot()
+        self.assertIsNone(snap_before.get("research_context"))
+        gov.attach_research_snapshot({"round_no": 42, "boxcar": {"in_plateau": False}})
+        snap_after = gov.snapshot()
+        self.assertEqual(snap_after["research_context"]["round_no"], 42)
+        self.assertEqual(snap_after.get("state"), snap_before.get("state"))
+
+    def test_reconcile_unknown_order_coordinates_all_authorities(self):
+        import ast
+        import types
+        from typing import Optional
+
+        with open("betting_manager.py", "r", encoding="utf-8") as fh:
+            src = fh.read()
+        tree = ast.parse(src)
+        method_src = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "reconcile_unknown_order":
+                method_src = ast.get_source_segment(src, node)
+                break
+        self.assertIsNotNone(method_src)
+        # Dedent class method and bind onto a minimal stub harness
+        lines = method_src.splitlines()
+        indent = len(lines[0]) - len(lines[0].lstrip())
+        dedented = "\n".join(ln[indent:] if len(ln) >= indent else ln for ln in lines)
+        ns = {
+            "Optional": Optional,
+            "OrderState": OrderState,
+            "LifecycleStatus": LifecycleStatus,
+            "InjectorState": InjectorState,
+            "DiagnosticSeverity": DiagnosticSeverity,
+        }
+        exec(dedented, ns)
+        reconcile_fn = ns["reconcile_unknown_order"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = types.SimpleNamespace()
+            stub._ensure_p0_authorities = lambda: None
+            stub.exec_adapter = ExecutionAdapter(state_path=os.path.join(tmp, "exec.json"))
+            stub.bet_ledger = BetLifecycleLedger("500.00", state_path=os.path.join(tmp, "led.json"))
+            stub.capital_auth = CapitalAuthorizationService(reserve_floor_kes="5.00", state_path=os.path.join(tmp, "cap.json"))
+            stub.injector = FinalStakeInjector(config={"enabled": True, "min_balance_required": 100, "max_injection_bets": 3}, state_path=os.path.join(tmp, "inj.json"))
+            stub.injector.sequence_allocated_reserve = Decimal("20")
+            stub.injector.state = InjectorState.ARMED
+            inj_bid = stub.injector.commit_injection(Decimal("5"), Decimal("5"), 500, Decimal("500"))
+            stub.injector.settle("unknown", bet_id=inj_bid)
+            stub.health_monitor = SystemHealthMonitor(log_path=os.path.join(tmp, "diag.jsonl"))
+            stub._emit_diag = lambda sev, comp, code, msg, **kw: stub.health_monitor.record(sev, comp, code, msg, **kw)
+
+            oid = "P1_r500_unk"
+            stub.capital_auth.authorize_panel(reservation_id=oid, panel_id="P1", proposed_base="10", authoritative_balance="500")
+            stub.capital_auth.mark_unknown(oid, "click_timeout")
+            stub.exec_adapter.prepare(oid, "P1", 500, 10)
+            stub.exec_adapter.verify_and_begin_submit(oid, "10.00", dry_run=False)
+            stub.exec_adapter.mark_outcome(oid, OrderState.UNKNOWN, "click_timeout")
+            ev = stub.bet_ledger.propose(round_id=500, panel_id="P1", strategy_id="AGM", proposed_base="10", event_id=oid)
+            stub.bet_ledger.authorize(ev.event_id, approved_combined_int=10)
+            stub.bet_ledger.reserve(ev.event_id)
+            stub.bet_ledger.mark_submitted(ev.event_id, 10)
+            stub.bet_ledger.mark_placement(ev.event_id, LifecycleStatus.UNKNOWN)
+
+            stub._p1_unknown_order = True
+            stub._p1_bet_active = True
+            stub._pending_p1_stake = 10.0
+            # Simulate post-restart missing in-memory IDs — must recover from exec_adapter!
+            stub._active_p1_order_id = None
+            stub._active_p1_event_id = None
+
+            res = reconcile_fn(
+                stub,
+                "P1",
+                order_was_accepted=True,
+                evidence="bet_history_id_500",
+                actual_stake_int=10,
+                settle_won=True,
+                payout_multiplier=2.0,
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["settled"])
+            self.assertTrue(res["panel_lock_cleared"])
+            self.assertFalse(stub._p1_unknown_order)
+            self.assertFalse(stub._p1_bet_active)
+            self.assertEqual(stub.exec_adapter.get_order(oid).state, OrderState.SETTLED)
+            self.assertEqual(stub.bet_ledger.ending_equity, Decimal("510.00"))
+            self.assertIsNone(stub.capital_auth.get_reservation(oid))
+            self.assertNotEqual(stub.injector.state, InjectorState.FROZEN)
+
+    def test_dry_run_alerts_dashboard_and_telegram_reconcile_wiring(self):
+        with open("betting_manager.py", "r", encoding="utf-8") as fh:
+            bm = fh.read()
+        with open("dashboard_server.py", "r", encoding="utf-8") as fh:
+            ds = fh.read()
+
+        self.assertIn("[DRY RUN / VIRTUAL] Simulated Bet Placed", bm)
+        self.assertIn("mark_simulated_submitted", bm)
+        self.assertIn("mark_simulated_rejected", bm)
+        self.assertIn('"/reconcile_unknown"', bm)
+        self.assertIn("attach_research_snapshot", bm)
+        self.assertIn("self._active_p1_event_id = _p1_entry.event_id", bm)
+        self.assertIn("self._active_p2_event_id = _p2_entry.event_id", bm)
+        for key in ('"mode":', '"virtual_ledger":', '"unified_runtime":'):
+            self.assertIn(key, ds)
+            self.assertIn(key, bm)
+
+
 if __name__ == "__main__":
     unittest.main()

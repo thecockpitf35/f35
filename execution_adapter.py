@@ -28,6 +28,10 @@ class OrderState(str, Enum):
     PREPARED = "PREPARED"
     SUBMITTING = "SUBMITTING"
     ACCEPTED = "ACCEPTED"
+    SIMULATED_SUBMITTED = "SIMULATED_SUBMITTED"
+    SIMULATED_PLACED = "SIMULATED_PLACED"
+    SIMULATED_SETTLED = "SIMULATED_SETTLED"
+    SIMULATED_REJECTED = "SIMULATED_REJECTED"
     UNKNOWN = "UNKNOWN"
     REJECTED = "REJECTED"
     SETTLED = "SETTLED"
@@ -167,19 +171,25 @@ class ExecutionAdapter:
             self._save()
             return rec
 
-    def verify_and_begin_submit(self, order_id: str, dom_text: object) -> Tuple[bool, str]:
+    def verify_and_begin_submit(self, order_id: str, dom_text: object, *, dry_run: bool = False) -> Tuple[bool, str]:
         with self._lock:
             rec = self._orders[order_id]
             rec.dom_readback = "" if dom_text is None else str(dom_text)
             ok, _val, reason = verify_exact_dom_stake(dom_text, rec.approved_stake_int)
             rec.updated_at = time.time()
             if not ok:
-                rec.state = OrderState.REJECTED
+                rec.state = OrderState.SIMULATED_REJECTED if dry_run else OrderState.REJECTED
                 rec.reason = reason
                 if self._active_by_panel.get(rec.panel_id) == order_id:
                     self._active_by_panel.pop(rec.panel_id, None)
                 self._save()
                 return False, reason
+            if dry_run:
+                # Final execution boundary guard: dry-run NEVER transitions to physical SUBMITTING
+                rec.state = OrderState.SIMULATED_SUBMITTED
+                rec.reason = "DRY_RUN_SIMULATED_SUBMITTED"
+                self._save()
+                return True, "SIMULATED_SUBMITTED"
             rec.state = OrderState.SUBMITTING
             rec.click_count += 1
             rec.reason = "EXACT_MATCH_SUBMITTING"
@@ -209,7 +219,14 @@ class ExecutionAdapter:
             rec.updated_at = time.time()
             if state == OrderState.UNKNOWN:
                 self._active_by_panel[rec.panel_id] = order_id
-            elif state in (OrderState.REJECTED, OrderState.SETTLED, OrderState.RECONCILED):
+            elif state in (
+                OrderState.REJECTED,
+                OrderState.SETTLED,
+                OrderState.RECONCILED,
+                OrderState.SIMULATED_PLACED,
+                OrderState.SIMULATED_SETTLED,
+                OrderState.SIMULATED_REJECTED,
+            ):
                 if self._active_by_panel.get(rec.panel_id) == order_id:
                     self._active_by_panel.pop(rec.panel_id, None)
             self._save()

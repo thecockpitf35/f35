@@ -59,5 +59,14 @@ jobs:
       - name: Run module fusion registry & eligibility contract suite (required)
         run: python -m unittest test_module_fusion_contract -v
 
+      - name: Run Telegram command pipeline & durability suite (required)
+        run: python -m unittest test_telegram_pipeline -v
+
+      - name: Run Telegram auth, independence, broadcast & health suite (required)
+        run: python -m unittest test_telegram_health -v
+
+      - name: Run P0 upgrade roadmap & virtual-isolation suite (required)
+        run: python -m unittest test_p0_upgrade_roadmap -v
+
       - name: Run config validator strict release gate (required)
         run: python config_validator.py --config config_enhanced.yaml --strict

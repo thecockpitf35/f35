@@ -10,15 +10,21 @@ Round End Event
   └─ _handle_round_end_background() [RoundEnd lock + fail-safe diagnostics]
        └─ _process_round_end()
             ├─ RoundEventProcessor.begin()          [persists PROCESSING immediately, F03]
-            ├─ P1/P2 Settlement
-            │    ├─ BetLifecycleLedger.settle()     [ACCEPTED only, idempotent, F02/F07]
-            │    ├─ CapitalAuthorizationService.release()  [F01/F06]
-            │    └─ ExecutionAdapter.mark_outcome(SETTLED) [F09]
-            ├─ Shadow Engines (BETTING_PERMISSION = False, F10)
+            ├─ P1/P2 Settlement (strictly lane-isolated)
+            │    ├─ Virtual lane (SIMULATED_PLACED)
+            │    │    ├─ BetLifecycleLedger.settle_simulated()  [updates ONLY virtual_realized_pnl]
+            │    │    └─ ExecutionAdapter.mark_outcome(SIMULATED_SETTLED)
+            │    └─ Live lane (ACCEPTED only)
+            │         ├─ BetLifecycleLedger.settle()            [idempotent, updates real equity]
+            │         ├─ CapitalAuthorizationService.release()  [F01/F06]
+            │         └─ ExecutionAdapter.mark_outcome(SETTLED) [F09]
+            ├─ Shadow Engines (BETTING_PERMISSION = False, persisted JSON, F10)
             │    ├─ BoxcarRecoveryEngine.update()   [right-censored non-recoveries]
             │    ├─ HeavyTailEngine.update()        [classical vs robust dispersion]
-            │    └─ PBDRMShadowEngine.update()      [correlational-only player context]
+            │    └─ PBDRMShadowEngine.update()      [9 scraper fields + cashout_ratio, correlational-only]
+            ├─ AdaptiveGovernor.attach_research_snapshot() [read-only research_context]
             ├─ SystemHealthMonitor / DiagnosticEventManager [Level 1/2/3, F10]
+            ├─ save_status() → dashboard_server.py  [exposes mode, virtual_ledger, unified_runtime]
             └─ RoundEventProcessor.commit()         [watermark advances ONLY on success, F03]
 
 Next Entry Signal
@@ -27,18 +33,26 @@ Next Entry Signal
        ├─ BetLifecycleLedger.propose()              [F02]
        ├─ _final_execution_gate()
        │    └─ CapitalAuthorizationService.authorize_panel() [Decimal ROUND_DOWN, durable, no dup overwrite, F01/F06/F08]
-       ├─ execute_bet()                             [NO detached retry, NO fallback 2nd click, F04]
-       │    ├─ verify_exact_dom_stake()             [exact equality only]
-       │    ├─ ExecutionAdapter.verify_and_begin_submit() [persists SUBMITTING before click, F09]
-       │    └─ Outcome: ACCEPTED | SIMULATED_PLACED (dry-run) | REJECTED | UNKNOWN (retains pending/reserve/injector)
-       └─ Settlement / Explicit Resolve (resolve_unknown with evidence) [F07]
+       ├─ Lane Split:
+       │    ├─ dry_run=True  → BetLifecycleLedger.mark_simulated_submitted()
+       │    │                  → execute_bet() → ExecutionAdapter.verify_and_begin_submit(dry_run=True) [click_count=0]
+       │    │                  → SIMULATED_PLACED (records _active_p1/_p2 IDs) | SIMULATED_REJECTED
+       │    └─ dry_run=False → BetLifecycleLedger.mark_submitted()
+       │                       → execute_bet() → verify_exact_dom_stake()
+       │                       → ExecutionAdapter.verify_and_begin_submit(dry_run=False) [persists SUBMITTING before 1 click]
+       │                       → ACCEPTED | REJECTED | UNKNOWN (retains pending/reserve/injector)
+       └─ Unified Reconciliation: reconcile_unknown_order() / Telegram /reconcile_unknown
+            └─ Coordinates ExecutionAdapter + BetLifecycleLedger + CapitalAuthorizationService + FinalStakeInjector + panel locks
 ```
 
 ## Durable State Directory (`<data_dir>/p0_state/`)
 - `capital_auth.json` — Active & `UNKNOWN` capital reservations across P1/P2/injector
-- `bet_lifecycle_ledger.json` — Immutable event-ID lifecycle ledger & Decimal conservation totals
+- `bet_lifecycle_ledger.json` — Immutable event-ID lifecycle ledger, real equity conservation, & isolated `virtual_realized_pnl`
 - `execution_adapter.json` — Order state machine & restart-persistent `UNKNOWN` panel locks
 - `round_event_processor.json` — Post-commit watermark, `PROCESSING`/`FAILED_RETRYABLE`/`QUARANTINED` records
+- `boxcar_recovery.json` — Plateau buffer, active plateau, history, and pending downward recoveries
+- `heavy_tail.json` — Rolling buffer, extreme interarrivals, and cluster counters
+- `pbdrm_shadow.json` — Beta(1,1) baseline calibration, Brier score, and 9-field player-context correlations
 - `diagnostic_events.jsonl` — Structured Level 1/2/3 diagnostic event log
 
 ## Windows `.venv` Verification & Migration Commands (PowerShell)

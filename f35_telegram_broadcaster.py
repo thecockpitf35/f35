@@ -34,10 +34,33 @@ import threading
 import urllib.request
 import urllib.parse
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import deque
 from typing import Dict, Any, Optional, List, Tuple
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+def _redact_token(msg: Any, token: str = "") -> str:
+    txt = str(msg or "")
+    if token:
+        txt = txt.replace(token, "<REDACTED>")
+    return txt
+
+
+def _parse_signal_age_seconds(ts: Any, now_utc: Optional[datetime] = None) -> Optional[float]:
+    """Parse ISO timestamp safely across naive and timezone-aware formats."""
+    if not ts:
+        return None
+    raw = str(ts).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    ref = now_utc.astimezone(timezone.utc) if now_utc is not None else datetime.now(timezone.utc)
+    return max(0.0, (ref - dt).total_seconds())
 
 # Cross-platform Windows UTF-8 console fix
 if sys.platform == "win32":
@@ -186,20 +209,26 @@ def send_telegram_msg(token: str, chat_id: str, text: str) -> Tuple[bool, Option
                 return False, retry_after
             except Exception:
                 return False, 5
-        # Fallback to plain text on Markdown syntax failure
-        try:
-            plain_payload = {
-                "chat_id": str(chat_id),
-                "text": text.replace("*", "").replace("`", "").replace("_", ""),
-                "disable_web_page_preview": False
-            }
-            data = json.dumps(plain_payload).encode("utf-8")
-            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-                return bool(res.get("ok")), None
-        except Exception:
-            return False, None
+        if he.code == 400:
+            try:
+                err_body = he.read().decode("utf-8", errors="ignore").lower()
+            except Exception:
+                err_body = ""
+            if "parse entities" in err_body or "markdown" in err_body:
+                try:
+                    plain_payload = {
+                        "chat_id": str(chat_id),
+                        "text": text.replace("*", "").replace("`", "").replace("_", ""),
+                        "disable_web_page_preview": False
+                    }
+                    data = json.dumps(plain_payload).encode("utf-8")
+                    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=8) as resp:
+                        res = json.loads(resp.read().decode("utf-8"))
+                        return bool(res.get("ok")), None
+                except Exception:
+                    return False, None
+        return False, None
     except Exception:
         return False, None
 
@@ -215,6 +244,10 @@ class F35CockpitBroadcaster:
         self.last_round_number = None
         self.started_at = time.time()
         self.total_broadcasts = 0
+        self.failed_broadcasts = 0
+        self.last_delivery_ts: Optional[float] = None
+        self.last_error: Optional[str] = None
+        self._sent_keys: Dict[str, float] = {}
         self.rate_limiter = RateLimiter(rate=25, per_seconds=1.0)
         self.delayed_queue = DelayedQueue()
         self.retry_queue: deque = deque(maxlen=200)
@@ -394,9 +427,12 @@ class F35CockpitBroadcaster:
             ok, retry_after = send_telegram_msg(ch_tok, ch_id, msg)
             if ok:
                 self.total_broadcasts += 1
+                self.last_delivery_ts = time.time()
+                self.last_error = None
                 print(f"📡 [F35 Retry Succeeded] Delivered queued signal ({action}) to channel {ch_id}")
             elif retry_after:
                 self.backoff_until = now + retry_after
+                self.last_error = f"HTTP 429 retry_after={retry_after}s"
                 print(f"[Telegram 429 Backoff] Backing off sending for {retry_after}s")
                 retained.append((now + retry_after + 1.0, attempts + 1, ch_tok, ch_id, msg, action))
                 break
@@ -404,6 +440,8 @@ class F35CockpitBroadcaster:
                 if attempts + 1 <= 3:
                     retained.append((now + 3.0, attempts + 1, ch_tok, ch_id, msg, action))
                 else:
+                    self.failed_broadcasts += 1
+                    self.last_error = f"retry_exhausted:{action}:{ch_id}"
                     print(f"⚠️ [F35 Retry Dropped] Signal ({action}) to {ch_id} exceeded max 3 retry attempts.")
         self.retry_queue = retained
 
@@ -423,14 +461,28 @@ class F35CockpitBroadcaster:
         if now < self.backoff_until:
             return
 
-        # 2. Drain and deliver ready messages from the DelayedQueue (e.g. 30s free tier)
-        for del_time, d_tok, d_chan, d_txt in self.delayed_queue.drain_ready():
-            if self.rate_limiter.acquire():
-                ok, retry_after = send_telegram_msg(d_tok, d_chan, d_txt)
-                if not ok and retry_after:
-                    self.backoff_until = time.time() + retry_after
-                    self.retry_queue.append((time.time() + retry_after + 1.0, 1, d_tok, d_chan, d_txt, "DELAYED"))
-                    break
+        # 2. Drain and deliver ready messages from the DelayedQueue (NEVER drop on rate-limit or failure!)
+        ready_delayed = self.delayed_queue.drain_ready()
+        for idx, (del_time, d_tok, d_chan, d_txt) in enumerate(ready_delayed):
+            if not self.rate_limiter.acquire():
+                # Re-enqueue unconsumed ready item + remaining items so nothing is silently dropped
+                for rem_time, rem_tok, rem_chan, rem_txt in ready_delayed[idx:]:
+                    self.delayed_queue.enqueue(max(rem_time, time.time() + 0.5), rem_tok, rem_chan, rem_txt)
+                break
+            ok, retry_after = send_telegram_msg(d_tok, d_chan, d_txt)
+            if ok:
+                self.total_broadcasts += 1
+                self.last_delivery_ts = time.time()
+                self.last_error = None
+            elif retry_after:
+                self.backoff_until = time.time() + retry_after
+                self.last_error = f"HTTP 429 retry_after={retry_after}s"
+                self.retry_queue.append((time.time() + retry_after + 1.0, 1, d_tok, d_chan, d_txt, "DELAYED"))
+                for rem_time, rem_tok, rem_chan, rem_txt in ready_delayed[idx + 1:]:
+                    self.delayed_queue.enqueue(max(rem_time, self.backoff_until + 0.5), rem_tok, rem_chan, rem_txt)
+                break
+            else:
+                self.retry_queue.append((time.time() + 2.0, 1, d_tok, d_chan, d_txt, "DELAYED"))
 
         if not active_channels:
             return
@@ -449,14 +501,15 @@ class F35CockpitBroadcaster:
         r_num = sig.get("round_number")
         stake = float(sig.get("stake", 1.0))
 
-        # Staleness check: Skip sending if signal is older than 15s
+        # Staleness check (UTC-safe across naive & timezone-aware timestamps; fail-closed on unparseable timestamp)
         if ts:
             try:
-                age = (datetime.now() - datetime.fromisoformat(ts)).total_seconds()
-                if age > SIGNAL_STALE_MAX_AGE:
+                age = _parse_signal_age_seconds(ts)
+                if age is None or age > SIGNAL_STALE_MAX_AGE:
                     return
-            except Exception:
-                pass
+            except Exception as ts_err:
+                self.last_error = f"invalid_signal_timestamp:{type(ts_err).__name__}"
+                return
 
         if ts and (ts != self.last_signal_timestamp or action != self.last_action):
             self.last_signal_timestamp = ts
@@ -490,8 +543,13 @@ class F35CockpitBroadcaster:
                     msg = self.format_loss_message(sig, channel_link, dashboard_url, include_url=inc_url)
 
                 if msg:
+                    dedup_key = f"{ch_id}|{r_num}|{action}|{int(stake)}"
+                    prev_sent = self._sent_keys.get(dedup_key)
+                    if prev_sent is not None and (time.time() - prev_sent) < 300.0:
+                        continue
                     if delay_sec > 0:
                         deliver_at = time.time() + delay_sec
+                        self._sent_keys[dedup_key] = time.time()
                         self.delayed_queue.enqueue(deliver_at, ch_token, ch_id, msg)
                         print(f"⏳ [DelayedQueue] Enqueued signal ({action}) for channel {ch_id} (deliver in {delay_sec}s)")
                     else:
@@ -499,9 +557,13 @@ class F35CockpitBroadcaster:
                             ok, retry_after = send_telegram_msg(ch_token, ch_id, msg)
                             if ok:
                                 self.total_broadcasts += 1
+                                self.last_delivery_ts = time.time()
+                                self.last_error = None
+                                self._sent_keys[dedup_key] = self.last_delivery_ts
                                 print(f"📡 [F35 Broadcast] Sent live signal ({action}) to channel {ch_id} ({ch.get('name')})")
                             elif retry_after:
                                 self.backoff_until = time.time() + retry_after
+                                self.last_error = f"HTTP 429 retry_after={retry_after}s"
                                 print(f"[Telegram 429 Backoff] Backing off sending for {retry_after}s")
                                 if action in ("BET", "WIN", "LOSS"):
                                     self.retry_queue.append((time.time() + retry_after + 1.0, 1, ch_token, ch_id, msg, action))
@@ -509,6 +571,11 @@ class F35CockpitBroadcaster:
                             else:
                                 if action in ("BET", "WIN", "LOSS"):
                                     self.retry_queue.append((time.time() + 2.0, 1, ch_token, ch_id, msg, action))
+                        else:
+                            self.retry_queue.append((time.time() + 0.5, 1, ch_token, ch_id, msg, action))
+                    if len(self._sent_keys) > 500:
+                        cutoff = time.time() - 600.0
+                        self._sent_keys = {k: v for k, v in self._sent_keys.items() if v >= cutoff}
 
     def run_forever(self):
         print("=" * 68)
@@ -545,28 +612,43 @@ class BroadcasterHealthHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         uptime = round(time.time() - broadcaster.started_at, 1)
+        b_cfg = broadcaster.get_broadcast_config()
         _, active_channels = broadcaster.resolve_active_channels()
+        if not b_cfg.get("enabled", False):
+            svc_status = "disabled"
+        elif broadcaster.validation_errors or not active_channels:
+            svc_status = "misconfigured"
+        elif broadcaster.last_error or time.time() < broadcaster.backoff_until:
+            svc_status = "degraded"
+        elif broadcaster.last_delivery_ts is not None:
+            svc_status = "operational"
+        else:
+            svc_status = "standby_unverified"
         resp = {
-            "status": "online",
+            "status": svc_status,
             "service": "f35_telegram_broadcaster",
+            "ownership": "optional_standalone_fallback_not_auto_started",
             "uptime_seconds": uptime,
             "last_signal_timestamp": broadcaster.last_signal_timestamp,
+            "last_delivery_ts": broadcaster.last_delivery_ts,
             "total_broadcasts": broadcaster.total_broadcasts,
+            "failed_broadcasts": broadcaster.failed_broadcasts,
+            "last_error": _redact_token(broadcaster.last_error or "", broadcaster.resolve_token()),
             "active_channels_count": len(active_channels),
             "delayed_queue_size": len(broadcaster.delayed_queue.items),
             "retry_queue_size": len(broadcaster.retry_queue),
             "backoff_active": time.time() < broadcaster.backoff_until,
-            "config_warnings": broadcaster.validation_errors
+            "config_warnings": broadcaster.validation_errors,
         }
         self.wfile.write(json.dumps(resp).encode("utf-8"))
 
     def log_message(self, format, *args):
         pass # Silence health server request logging
 
-def run_health_server(port=5001):
+def run_health_server(port=5001, host="127.0.0.1"):
     global _health_server
     try:
-        _health_server = HTTPServer(("0.0.0.0", port), BroadcasterHealthHandler)
+        _health_server = HTTPServer((host, port), BroadcasterHealthHandler)
         _health_server.serve_forever()
     except Exception:
         pass

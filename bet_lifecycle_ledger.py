@@ -33,7 +33,10 @@ class LifecycleStatus(str, Enum):
     RESERVED = "RESERVED"
     SUBMITTED = "SUBMITTED"
     ACCEPTED = "ACCEPTED"
+    SIMULATED_SUBMITTED = "SIMULATED_SUBMITTED"
     SIMULATED_PLACED = "SIMULATED_PLACED"
+    SIMULATED_SETTLED = "SIMULATED_SETTLED"
+    SIMULATED_REJECTED = "SIMULATED_REJECTED"
     REJECTED = "REJECTED"
     UNKNOWN = "UNKNOWN"
     SETTLED = "SETTLED"
@@ -41,13 +44,28 @@ class LifecycleStatus(str, Enum):
 
 
 _ALLOWED_TRANSITIONS: Dict[LifecycleStatus, set[LifecycleStatus]] = {
-    LifecycleStatus.PROPOSED: {LifecycleStatus.AUTHORIZED, LifecycleStatus.REJECTED},
-    LifecycleStatus.AUTHORIZED: {LifecycleStatus.RESERVED, LifecycleStatus.REJECTED, LifecycleStatus.SIMULATED_PLACED},
-    LifecycleStatus.RESERVED: {LifecycleStatus.SUBMITTED, LifecycleStatus.REJECTED, LifecycleStatus.SIMULATED_PLACED},
+    LifecycleStatus.PROPOSED: {LifecycleStatus.AUTHORIZED, LifecycleStatus.REJECTED, LifecycleStatus.SIMULATED_REJECTED},
+    LifecycleStatus.AUTHORIZED: {
+        LifecycleStatus.RESERVED,
+        LifecycleStatus.REJECTED,
+        LifecycleStatus.SIMULATED_SUBMITTED,
+        LifecycleStatus.SIMULATED_PLACED,
+        LifecycleStatus.SIMULATED_REJECTED,
+    },
+    LifecycleStatus.RESERVED: {
+        LifecycleStatus.SUBMITTED,
+        LifecycleStatus.REJECTED,
+        LifecycleStatus.SIMULATED_SUBMITTED,
+        LifecycleStatus.SIMULATED_PLACED,
+        LifecycleStatus.SIMULATED_REJECTED,
+    },
     LifecycleStatus.SUBMITTED: {LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED, LifecycleStatus.UNKNOWN},
     LifecycleStatus.UNKNOWN: {LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED},
     LifecycleStatus.ACCEPTED: {LifecycleStatus.SETTLED},
-    LifecycleStatus.SIMULATED_PLACED: {LifecycleStatus.RECONCILED},
+    LifecycleStatus.SIMULATED_SUBMITTED: {LifecycleStatus.SIMULATED_PLACED, LifecycleStatus.SIMULATED_REJECTED},
+    LifecycleStatus.SIMULATED_PLACED: {LifecycleStatus.SIMULATED_SETTLED, LifecycleStatus.RECONCILED},
+    LifecycleStatus.SIMULATED_SETTLED: {LifecycleStatus.RECONCILED},
+    LifecycleStatus.SIMULATED_REJECTED: {LifecycleStatus.RECONCILED},
     LifecycleStatus.REJECTED: {LifecycleStatus.RECONCILED},
     LifecycleStatus.SETTLED: {LifecycleStatus.RECONCILED},
     LifecycleStatus.RECONCILED: set(),
@@ -96,8 +114,10 @@ class BetLifecycleLedger:
         self.starting_equity = Decimal(str(starting_equity))
         self.net_transfers = Decimal("0")
         self.realized_pnl = Decimal("0")
+        self.virtual_realized_pnl = Decimal("0")
         self._entries: Dict[str, BetLifecycleEntry] = {}
         self._settled_ids: set[str] = set()
+        self._virtual_settled_ids: set[str] = set()
         if self.state_path and os.path.exists(self.state_path):
             self._load()
 
@@ -192,6 +212,16 @@ class BetLifecycleLedger:
             self._save()
             return entry
 
+    def mark_simulated_submitted(self, event_id: str, simulated_stake_int: int, note: str = "dry_run_submitted") -> BetLifecycleEntry:
+        """Record simulated submission step inside isolated virtual-money lifecycle."""
+        with self._lock:
+            entry = self._entries[event_id]
+            entry.actual_submitted_int = int(simulated_stake_int)
+            entry.settlement_status = "SIMULATED_PENDING"
+            self._append_event(entry, LifecycleStatus.SIMULATED_SUBMITTED, note)
+            self._save()
+            return entry
+
     def mark_simulated(self, event_id: str, simulated_stake_int: int, note: str = "dry_run_simulated") -> BetLifecycleEntry:
         """Record a dry-run simulation without marking physical ACCEPTED placement."""
         with self._lock:
@@ -202,8 +232,67 @@ class BetLifecycleLedger:
             self._save()
             return entry
 
+    def mark_simulated_rejected(self, event_id: str, note: str = "dry_run_rejected") -> BetLifecycleEntry:
+        """Record a rejected simulated order without polluting physical rejection metrics."""
+        with self._lock:
+            entry = self._entries[event_id]
+            entry.actual_submitted_int = 0
+            entry.actual_injection_int = 0
+            entry.settlement_status = "SIMULATED_REJECTED"
+            self._append_event(entry, LifecycleStatus.SIMULATED_REJECTED, note)
+            self._save()
+            return entry
+
+    def settle_simulated(
+        self,
+        event_id: str,
+        *,
+        won: bool,
+        payout_multiplier: Optional[object] = None,
+        note: str = "",
+    ) -> Tuple[bool, Decimal]:
+        """
+        Idempotent settlement strictly for SIMULATED_PLACED orders.
+        Updates virtual_realized_pnl ONLY — never mutates physical realized_pnl or ending_equity!
+        """
+        with self._lock:
+            entry = self._entries.get(event_id)
+            if entry is None:
+                return False, Decimal("0")
+            if event_id in self._virtual_settled_ids or entry.placement_status != LifecycleStatus.SIMULATED_PLACED:
+                return False, Decimal("0")
+            stake = Decimal(str(entry.actual_submitted_int or entry.approved_combined_int))
+            mult = Decimal(str(payout_multiplier if payout_multiplier is not None else entry.target_multiplier))
+            pnl = (stake * (mult - Decimal("1"))).quantize(Decimal("0.01")) if won else (-stake).quantize(Decimal("0.01"))
+            entry.realized_pnl = str(pnl)
+            entry.settlement_status = "SIMULATED_WIN" if won else "SIMULATED_LOSS"
+            self._virtual_settled_ids.add(event_id)
+            self.virtual_realized_pnl += pnl
+            self._append_event(entry, LifecycleStatus.SIMULATED_SETTLED, note or entry.settlement_status)
+            self._save()
+            return True, pnl
+
+    def virtual_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            counts: Dict[str, int] = {}
+            for e in self._entries.values():
+                if e.placement_status.value.startswith("SIMULATED_"):
+                    counts[e.placement_status.value] = counts.get(e.placement_status.value, 0) + 1
+            return {
+                "virtual_realized_pnl": str(self.virtual_realized_pnl.quantize(Decimal("0.01"))),
+                "virtual_settled_count": len(self._virtual_settled_ids),
+                "simulated_status_counts": counts,
+                "isolated_from_real_equity": True,
+            }
+
     def mark_placement(self, event_id: str, status: LifecycleStatus, note: str = "") -> BetLifecycleEntry:
-        if status not in (LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED, LifecycleStatus.UNKNOWN, LifecycleStatus.SIMULATED_PLACED):
+        if status not in (
+            LifecycleStatus.ACCEPTED,
+            LifecycleStatus.REJECTED,
+            LifecycleStatus.UNKNOWN,
+            LifecycleStatus.SIMULATED_PLACED,
+            LifecycleStatus.SIMULATED_REJECTED,
+        ):
             raise ValueError(f"Invalid placement status: {status}")
         with self._lock:
             entry = self._entries[event_id]
@@ -288,6 +377,8 @@ class BetLifecycleLedger:
                 LifecycleStatus.SETTLED,
                 LifecycleStatus.REJECTED,
                 LifecycleStatus.SIMULATED_PLACED,
+                LifecycleStatus.SIMULATED_SETTLED,
+                LifecycleStatus.SIMULATED_REJECTED,
             ):
                 raise ValueError(
                     f"Cannot reconcile {event_id} from status {entry.placement_status.value}; "
@@ -345,7 +436,9 @@ class BetLifecycleLedger:
             "starting_equity": str(self.starting_equity),
             "net_transfers": str(self.net_transfers),
             "realized_pnl": str(self.realized_pnl),
+            "virtual_realized_pnl": str(self.virtual_realized_pnl),
             "settled_ids": sorted(self._settled_ids),
+            "virtual_settled_ids": sorted(self._virtual_settled_ids),
             "entries": [e.to_dict() for e in self._entries.values()],
         }
         tmp = f"{self.state_path}.tmp"
@@ -365,7 +458,9 @@ class BetLifecycleLedger:
         self.starting_equity = Decimal(str(data.get("starting_equity", "0")))
         self.net_transfers = Decimal(str(data.get("net_transfers", "0")))
         self.realized_pnl = Decimal(str(data.get("realized_pnl", "0")))
+        self.virtual_realized_pnl = Decimal(str(data.get("virtual_realized_pnl", "0")))
         self._settled_ids = set(data.get("settled_ids", []))
+        self._virtual_settled_ids = set(data.get("virtual_settled_ids", []))
         for item in data.get("entries", []):
             try:
                 entry = BetLifecycleEntry(

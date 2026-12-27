@@ -34,13 +34,258 @@ from __future__ import annotations
 import asyncio
 import enum
 import hashlib
+import json
 import logging
+import os
+import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("AviatorTelegramPipeline")
+
+
+def _bot_key_hash(token: str) -> str:
+    """Return a non-reversible fingerprint for a bot token (never persist raw tokens)."""
+    raw = (token or "").strip()
+    if not raw:
+        return "unknown"
+    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+class CommandJournalState(str, enum.Enum):
+    RECEIVED = "RECEIVED"
+    AUTHORIZED = "AUTHORIZED"
+    QUEUED = "QUEUED"
+    EXECUTING = "EXECUTING"
+    COMPLETED = "COMPLETED"
+    REJECTED = "REJECTED"
+    FAILED = "FAILED"
+    AMBIGUOUS_RESTART = "AMBIGUOUS_RESTART"
+
+
+class TelegramCommandJournal:
+    """
+    Lightweight durable JSON journal for Telegram update receipts, authorization decisions,
+    execution lifecycle, and per-bot polling offsets.
+
+    Guarantees:
+      - Never stores raw bot tokens (stores SHA-256[:12] fingerprint only).
+      - Atomic temp-file + os.replace() writes under RLock.
+      - Permanently deduplicates previously seen update_ids across restarts.
+      - On reload, any entry stuck in EXECUTING is promoted to AMBIGUOUS_RESTART
+        and MUST NOT be blindly replayed.
+      - Persistence failures raise RuntimeError instead of failing open.
+    """
+
+    def __init__(self, state_path: str, *, max_entries: int = 2000):
+        self.state_path = str(state_path)
+        self.max_entries = max(100, int(max_entries))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._offsets: Dict[str, int] = {}
+        self._load_error: Optional[str] = None
+        self._last_save_error: Optional[str] = None
+        self._load()
+
+    @staticmethod
+    def _entry_key(bot_key: str, update_id: int) -> str:
+        return f"{bot_key}:{int(update_id)}"
+
+    def _load(self) -> None:
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        with self._lock:
+            try:
+                with open(self.state_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if not isinstance(data, dict):
+                    raise ValueError("journal root must be a JSON object")
+                offsets = data.get("offsets")
+                if isinstance(offsets, dict):
+                    self._offsets = {str(k): int(v) for k, v in offsets.items()}
+                raw_entries = data.get("entries")
+                promoted = 0
+                if isinstance(raw_entries, list):
+                    for item in raw_entries:
+                        if not isinstance(item, dict) or "bot_key" not in item or "update_id" not in item:
+                            continue
+                        key = self._entry_key(str(item["bot_key"]), int(item["update_id"]))
+                        if item.get("state") == CommandJournalState.EXECUTING.value:
+                            item["state"] = CommandJournalState.AMBIGUOUS_RESTART.value
+                            item["error"] = item.get("error") or "process_restarted_during_execution"
+                            item["completed_at"] = item.get("completed_at") or time.time()
+                            promoted += 1
+                        self._entries[key] = item
+                if promoted > 0:
+                    logger.warning(f"🧊 [TG Journal] Promoted {promoted} in-flight EXECUTING command(s) to AMBIGUOUS_RESTART (will not replay).")
+                    self._save_locked()
+            except Exception as exc:
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                logger.error(f"❌ [TG Journal] Failed loading {self.state_path}: {self._load_error}")
+
+    def _save_locked(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            parent = os.path.dirname(os.path.abspath(self.state_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+            payload = {
+                "schema_version": 1,
+                "updated_at": time.time(),
+                "offsets": dict(self._offsets),
+                "entries": list(self._entries.values()),
+            }
+            tmp_path = f"{self.state_path}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, self.state_path)
+            self._last_save_error = None
+        except Exception as exc:
+            self._last_save_error = f"{type(exc).__name__}: {exc}"
+            logger.error(f"❌ [TG Journal] Atomic persist failed for {self.state_path}: {self._last_save_error}")
+            raise RuntimeError(f"telegram_command_journal_persist_failed: {self._last_save_error}") from exc
+
+    def has_seen(self, token: str, update_id: int) -> bool:
+        bkey = _bot_key_hash(token)
+        key = self._entry_key(bkey, update_id)
+        with self._lock:
+            return key in self._entries
+
+    def get_entry(self, token: str, update_id: int) -> Optional[Dict[str, Any]]:
+        bkey = _bot_key_hash(token)
+        key = self._entry_key(bkey, update_id)
+        with self._lock:
+            item = self._entries.get(key)
+            return dict(item) if item is not None else None
+
+    def get_offset(self, token: str) -> int:
+        bkey = _bot_key_hash(token)
+        with self._lock:
+            return int(self._offsets.get(bkey, 0))
+
+    def advance_offset(self, token: str, next_offset: int) -> None:
+        bkey = _bot_key_hash(token)
+        with self._lock:
+            curr = int(self._offsets.get(bkey, 0))
+            if int(next_offset) > curr:
+                self._offsets[bkey] = int(next_offset)
+                self._save_locked()
+
+    def record_receipt(
+        self,
+        *,
+        token: str,
+        update_id: int,
+        chat_id: str,
+        from_id: str,
+        command: str,
+        cmd_text: str,
+        authorized: bool,
+        is_secondary: bool,
+        message_date: Optional[float] = None,
+        state: Optional[CommandJournalState] = None,
+        result_summary: str = "",
+        error: str = "",
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """
+        Persist incoming Telegram update receipt.
+        Returns (is_new, record). Raises RuntimeError on persistence failure (fail-closed).
+        """
+        bkey = _bot_key_hash(token)
+        key = self._entry_key(bkey, update_id)
+        now = time.time()
+        init_state = state or (CommandJournalState.AUTHORIZED if authorized else CommandJournalState.REJECTED)
+        with self._lock:
+            if key in self._entries:
+                return False, dict(self._entries[key])
+            rec = {
+                "bot_key": bkey,
+                "update_id": int(update_id),
+                "chat_id": str(chat_id),
+                "from_id": str(from_id),
+                "command": str(command),
+                "cmd_text": str(cmd_text)[:256],
+                "authorized": bool(authorized),
+                "is_secondary": bool(is_secondary),
+                "receipt_ts": now,
+                "message_date": float(message_date) if message_date is not None else now,
+                "state": init_state.value,
+                "completed_at": now if init_state in (CommandJournalState.REJECTED, CommandJournalState.COMPLETED, CommandJournalState.FAILED) else None,
+                "result_summary": str(result_summary)[:256],
+                "error": str(error)[:256],
+            }
+            self._entries[key] = rec
+            if int(update_id) + 1 > int(self._offsets.get(bkey, 0)):
+                self._offsets[bkey] = int(update_id) + 1
+            self._save_locked()
+            return True, dict(rec)
+
+    def transition(
+        self,
+        *,
+        token: str,
+        update_id: int,
+        state: CommandJournalState,
+        result_summary: Optional[str] = None,
+        error: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        bkey = _bot_key_hash(token)
+        key = self._entry_key(bkey, update_id)
+        with self._lock:
+            rec = self._entries.get(key)
+            if rec is None:
+                return None
+            rec["state"] = state.value
+            if state in (
+                CommandJournalState.COMPLETED,
+                CommandJournalState.REJECTED,
+                CommandJournalState.FAILED,
+                CommandJournalState.AMBIGUOUS_RESTART,
+            ):
+                rec["completed_at"] = time.time()
+            if result_summary is not None:
+                rec["result_summary"] = str(result_summary)[:256]
+            if error is not None:
+                rec["error"] = str(error)[:256]
+            self._save_locked()
+            return dict(rec)
+
+    def get_unfinished(self) -> List[Dict[str, Any]]:
+        unfinished_states = {
+            CommandJournalState.RECEIVED.value,
+            CommandJournalState.AUTHORIZED.value,
+            CommandJournalState.QUEUED.value,
+        }
+        with self._lock:
+            return [dict(v) for v in self._entries.values() if v.get("state") in unfinished_states]
+
+    def get_ambiguous(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(v) for v in self._entries.values() if v.get("state") == CommandJournalState.AMBIGUOUS_RESTART.value]
+
+    def get_status(self) -> Dict[str, Any]:
+        counts: Dict[str, int] = {}
+        with self._lock:
+            for v in self._entries.values():
+                st = str(v.get("state") or "UNKNOWN")
+                counts[st] = counts.get(st, 0) + 1
+            return {
+                "path": self.state_path,
+                "total_entries": len(self._entries),
+                "offsets": dict(self._offsets),
+                "state_counts": counts,
+                "unfinished_count": len(self.get_unfinished()),
+                "ambiguous_count": len(self.get_ambiguous()),
+                "load_error": self._load_error,
+                "last_save_error": self._last_save_error,
+            }
 
 
 class CommandLane(enum.IntEnum):
@@ -612,9 +857,10 @@ def classify_command(cmd_text: str, ttls: Optional[Dict[str, float]] = None) -> 
 class BatchReconciler:
     """Deduplicates, expires, resolves conflicts, and coalesces a batch of incoming commands."""
 
-    def __init__(self, max_seen_ids: int = 2000, ttls: Optional[Dict[str, float]] = None):
+    def __init__(self, max_seen_ids: int = 2000, ttls: Optional[Dict[str, float]] = None, journal: Optional[TelegramCommandJournal] = None):
         self._max_seen = max(200, int(max_seen_ids))
         self._seen_update_ids: OrderedDict[Tuple[str, int], float] = OrderedDict()
+        self.journal = journal
         self.ttls = dict(DEFAULT_TTLS)
         if ttls:
             self.ttls.update(ttls)
@@ -622,6 +868,9 @@ class BatchReconciler:
     def _is_duplicate(self, token: str, update_id: int) -> bool:
         key = (token, int(update_id))
         if key in self._seen_update_ids:
+            return True
+        if self.journal is not None and self.journal.has_seen(token, int(update_id)):
+            self._seen_update_ids[key] = time.time()
             return True
         self._seen_update_ids[key] = time.time()
         while len(self._seen_update_ids) > self._max_seen:
@@ -821,6 +1070,9 @@ class TelegramOutboundDispatcher:
             "rate_limited_429": 0,
             "express_sent": 0,
         }
+        self.last_delivery_ts: Optional[float] = None
+        self.last_error: Optional[str] = None
+        self.last_error_ts: Optional[float] = None
 
     def is_running(self) -> bool:
         return self._worker_task is not None and not self._worker_task.done()
@@ -997,6 +1249,7 @@ class TelegramOutboundDispatcher:
                 now_mono = time.monotonic()
                 if isinstance(resp, dict) and resp.get("ok"):
                     self.stats["sent"] += 1
+                    self.last_delivery_ts = time.time()
                     if item.priority == int(OutboundPriority.EXPRESS):
                         self.stats["express_sent"] += 1
                     self._chat_last_sent[(item.token, item.chat_id)] = now_mono
@@ -1019,11 +1272,19 @@ class TelegramOutboundDispatcher:
                         continue
 
                 self.stats["errors"] += 1
+                self.last_error_ts = time.time()
+                raw_desc = str((resp or {}).get("description", "unknown_error")) if isinstance(resp, dict) else "empty_response"
+                if item.token:
+                    raw_desc = raw_desc.replace(item.token, "<REDACTED>")
+                self.last_error = f"code={err_code}: {raw_desc[:180]}"
                 if item.future and not item.future.done():
                     item.future.set_result(resp)
             except asyncio.CancelledError:
                 break
             except Exception as loop_err:
+                self.stats["errors"] += 1
+                self.last_error_ts = time.time()
+                self.last_error = f"{type(loop_err).__name__}"
                 logger.error(f"Error in TelegramOutboundDispatcher loop: {loop_err}")
                 await asyncio.sleep(0.25)
 
@@ -1036,6 +1297,9 @@ class TelegramOutboundDispatcher:
             "running": self.is_running(),
             "queue_depths": counts,
             "total_pending": len(self._items),
+            "last_delivery_ts": self.last_delivery_ts,
+            "last_error": self.last_error,
+            "last_error_ts": self.last_error_ts,
             "stats": dict(self.stats),
         }
 
@@ -1056,11 +1320,17 @@ class TelegramCommandPipeline:
         *,
         ttls: Optional[Dict[str, float]] = None,
         readonly_workers: int = 2,
+        journal_path: Optional[str] = None,
     ):
         self._execute_fn = execute_fn
         self._notify_fn = notify_fn
-        self.reconciler = BatchReconciler(ttls=ttls)
+        self.journal: Optional[TelegramCommandJournal] = (
+            TelegramCommandJournal(journal_path) if journal_path else None
+        )
+        self.reconciler = BatchReconciler(ttls=ttls, journal=self.journal)
         self._readonly_workers = max(1, int(readonly_workers))
+        self.last_processed_update_id: Optional[int] = None
+        self.last_error: Optional[str] = None
 
         self._safety_q: Optional[asyncio.Queue] = None
         self._turbo_q: Optional[asyncio.Queue] = None
@@ -1180,7 +1450,53 @@ class TelegramCommandPipeline:
                 self.turbo_abort_epoch += 1
                 self._last_turbo_abort_ts = time.time()
 
+        # Persist dropped/rejected dispositions and mark accepted commands QUEUED (fail-closed on persist error)
+        if self.journal is not None:
+            for d in result.dropped:
+                try:
+                    self.journal.record_receipt(
+                        token=d.token,
+                        update_id=d.update_id,
+                        chat_id=d.chat_id,
+                        from_id=d.chat_id,
+                        command=d.command,
+                        cmd_text=d.cmd_text,
+                        authorized=True,
+                        is_secondary=False,
+                        message_date=d.message_date,
+                        state=CommandJournalState.REJECTED,
+                        result_summary=d.reason,
+                        error=d.detail,
+                    )
+                except Exception as j_err:
+                    self.stats["errors"] += 1
+                    self.last_error = str(j_err)
+                    raise
+
         for ic in result.to_execute:
+            if self.journal is not None:
+                try:
+                    is_new, _ = self.journal.record_receipt(
+                        token=ic.token,
+                        update_id=ic.update_id,
+                        chat_id=ic.chat_id,
+                        from_id=ic.from_id,
+                        command=ic.command,
+                        cmd_text=ic.cmd_text,
+                        authorized=True,
+                        is_secondary=ic.is_secondary,
+                        message_date=ic.message_date,
+                        state=CommandJournalState.QUEUED,
+                    )
+                    if not is_new:
+                        self.stats["duplicates"] += 1
+                        continue
+                except Exception as j_err:
+                    self.stats["errors"] += 1
+                    self.last_error = str(j_err)
+                    logger.error(f"❌ [TG Pipeline] Refusing command '{ic.cmd_text}' due to journal persist error: {j_err}")
+                    continue
+
             ic.enqueued_safety_epoch = self.safety_halt_epoch
             ic.enqueued_turbo_abort_epoch = self.turbo_abort_epoch
             if self._safety_q is None:
@@ -1216,6 +1532,7 @@ class TelegramCommandPipeline:
                 break
             except Exception as exc:
                 self.stats["errors"] += 1
+                self.last_error = f"{lane_name}:{type(exc).__name__}"
                 logger.error(f"Telegram pipeline worker '{lane_name}' error: {exc}")
 
     async def _execute_one(self, lane_name: str, ic: IncomingCommand) -> None:
@@ -1223,6 +1540,16 @@ class TelegramCommandPipeline:
         age = max(0.0, time.time() - float(ic.message_date))
         if age > ic.policy.ttl_seconds:
             self.stats["expired"] += 1
+            if self.journal is not None:
+                try:
+                    self.journal.transition(
+                        token=ic.token, update_id=ic.update_id,
+                        state=CommandJournalState.REJECTED,
+                        result_summary="expired_pre_exec",
+                        error=f"age={age:.1f}s > ttl={ic.policy.ttl_seconds:.0f}s",
+                    )
+                except Exception:
+                    pass
             logger.warning(
                 f"⏱ [TG Pipeline:{lane_name}] Dropped stale command '{ic.cmd_text}' "
                 f"(age={age:.1f}s > ttl={ic.policy.ttl_seconds:.0f}s)."
@@ -1239,6 +1566,15 @@ class TelegramCommandPipeline:
         if ic.policy.risk_increasing:
             if self.safety_halt_epoch > ic.enqueued_safety_epoch:
                 self.stats["aborted_inflight"] += 1
+                if self.journal is not None:
+                    try:
+                        self.journal.transition(
+                            token=ic.token, update_id=ic.update_id,
+                            state=CommandJournalState.REJECTED,
+                            result_summary="aborted_by_safety_halt",
+                        )
+                    except Exception:
+                        pass
                 logger.warning(f"🛑 [TG Pipeline:{lane_name}] Aborted '{ic.cmd_text}' — safety halt arrived while queued.")
                 await self._notify_fn(
                     ic.token,
@@ -1249,6 +1585,15 @@ class TelegramCommandPipeline:
                 return
             if ic.policy.lane == CommandLane.TURBO_PRIORITY and self.turbo_abort_epoch > ic.enqueued_turbo_abort_epoch:
                 self.stats["aborted_inflight"] += 1
+                if self.journal is not None:
+                    try:
+                        self.journal.transition(
+                            token=ic.token, update_id=ic.update_id,
+                            state=CommandJournalState.REJECTED,
+                            result_summary="aborted_by_turbo_abort",
+                        )
+                    except Exception:
+                        pass
                 logger.warning(f"🛑 [TG Pipeline:{lane_name}] Aborted turbo command '{ic.cmd_text}' — turbo abort fired while queued.")
                 await self._notify_fn(
                     ic.token,
@@ -1258,13 +1603,35 @@ class TelegramCommandPipeline:
                 )
                 return
 
-        # 3. Execute handler
+        # 3. Persist EXECUTING before running handler (crash during execution -> AMBIGUOUS_RESTART on reload)
+        if self.journal is not None:
+            try:
+                self.journal.transition(
+                    token=ic.token, update_id=ic.update_id,
+                    state=CommandJournalState.EXECUTING,
+                )
+            except Exception as j_err:
+                self.stats["errors"] += 1
+                self.last_error = str(j_err)
+                logger.error(f"❌ [TG Pipeline:{lane_name}] Refusing execution of '{ic.cmd_text}' — journal transition failed: {j_err}")
+                return
+
         try:
             logger.info(
                 f"📨 [TG:{ic.policy.lane.name}] Executing '{ic.cmd_text}' "
                 f"(age={age:.1f}s, coalesced={ic.coalesced_count}, from={ic.chat_id})"
             )
             await self._execute_fn(ic)
+            self.last_processed_update_id = max(int(self.last_processed_update_id or 0), int(ic.update_id))
+            if self.journal is not None:
+                try:
+                    self.journal.transition(
+                        token=ic.token, update_id=ic.update_id,
+                        state=CommandJournalState.COMPLETED,
+                        result_summary="ok",
+                    )
+                except Exception as j_err:
+                    logger.error(f"❌ [TG Pipeline:{lane_name}] Failed marking COMPLETED in journal: {j_err}")
             if ic.policy.lane == CommandLane.CRITICAL_SAFETY:
                 self.stats["executed_safety"] += 1
             elif ic.policy.lane == CommandLane.TURBO_PRIORITY:
@@ -1275,6 +1642,16 @@ class TelegramCommandPipeline:
                 self.stats["executed_readonly"] += 1
         except Exception as cmd_err:
             self.stats["errors"] += 1
+            self.last_error = f"{ic.command}:{type(cmd_err).__name__}"
+            if self.journal is not None:
+                try:
+                    self.journal.transition(
+                        token=ic.token, update_id=ic.update_id,
+                        state=CommandJournalState.FAILED,
+                        error=f"{type(cmd_err).__name__}: {cmd_err}",
+                    )
+                except Exception:
+                    pass
             logger.error(f"❌ [TG Pipeline:{lane_name}] Error executing '{ic.cmd_text}': {cmd_err}")
             err_prio = OutboundPriority.EXPRESS if ic.policy.lane in (CommandLane.CRITICAL_SAFETY, CommandLane.TURBO_PRIORITY) else OutboundPriority.HIGH
             await self._notify_fn(
@@ -1285,15 +1662,21 @@ class TelegramCommandPipeline:
             )
 
     def get_status(self) -> Dict[str, Any]:
+        alive_workers = sum(1 for t in self._workers if not t.done())
         return {
             "running": self.is_running(),
+            "alive_workers": alive_workers,
+            "total_workers": len(self._workers),
             "queue_depths": {
                 "CRITICAL_SAFETY": self._safety_q.qsize() if self._safety_q else 0,
                 "TURBO_PRIORITY": self._turbo_q.qsize() if self._turbo_q else 0,
                 "CONTROL": self._control_q.qsize() if self._control_q else 0,
                 "READ_ONLY": self._readonly_q.qsize() if self._readonly_q else 0,
             },
+            "last_processed_update_id": self.last_processed_update_id,
+            "last_error": self.last_error,
             "safety_halt_epoch": self.safety_halt_epoch,
             "turbo_abort_epoch": self.turbo_abort_epoch,
+            "journal": self.journal.get_status() if self.journal is not None else None,
             "stats": dict(self.stats),
         }

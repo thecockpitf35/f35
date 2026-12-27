@@ -888,6 +888,9 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         "p2_stake": round(p2_stake, 2),
         "p2_step": p2_step,
         "p2_target": p2_target,
+        "mode": str(status.get("mode") or ("DRY_RUN_VIRTUAL" if dry_run else "LIVE_REAL")),
+        "virtual_ledger": status.get("virtual_ledger") if isinstance(status.get("virtual_ledger"), dict) else None,
+        "unified_runtime": status.get("unified_runtime") if isinstance(status.get("unified_runtime"), dict) else None,
     }
 
     game = {

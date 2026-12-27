@@ -2,15 +2,23 @@
 """Pure-stdlib unit tests for telegram_pipeline.py (command reconciliation, lanes, Turbo fast-lane, outbound dispatcher)."""
 
 import asyncio
+import json
+import os
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from telegram_pipeline import (
     BatchReconciler,
+    CommandJournalState,
     CommandLane,
     OutboundPriority,
+    TelegramCommandJournal,
     TelegramCommandPipeline,
     TelegramOutboundDispatcher,
+    _bot_key_hash,
     classify_command,
 )
 
@@ -298,5 +306,196 @@ class TestOutboundDispatcher(unittest.TestCase):
         asyncio.run(_run())
 
 
+class TestTelegramCommandJournal(unittest.TestCase):
+    def test_raw_token_never_persisted_only_hash(self):
+        with tempfile.TemporaryDirectory() as td:
+            jpath = os.path.join(td, "tg_journal.json")
+            j = TelegramCommandJournal(jpath)
+            is_new, rec = j.record_receipt(
+                token=TOK,
+                update_id=42,
+                chat_id=CHAT,
+                from_id=CHAT,
+                command="/status",
+                cmd_text="/status",
+                authorized=True,
+                is_secondary=False,
+                message_date=time.time(),
+                state=CommandJournalState.QUEUED,
+            )
+            self.assertTrue(is_new)
+            self.assertEqual(rec["bot_key"], _bot_key_hash(TOK))
+            raw_file = Path(jpath).read_text(encoding="utf-8")
+            self.assertNotIn(TOK, raw_file)
+            self.assertNotIn("ABCDEFGHIJKLMNOPQRSTUVWXYZ", raw_file)
+            self.assertIn(_bot_key_hash(TOK), raw_file)
+
+    def test_duplicate_update_id_rejected_across_restart_and_offset_recovered(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                jpath = os.path.join(td, "tg_journal.json")
+                executed = []
+
+                async def _exec(ic):
+                    executed.append(ic.update_id)
+
+                async def _notify(*a):
+                    pass
+
+                pl1 = TelegramCommandPipeline(execute_fn=_exec, notify_fn=_notify, journal_path=jpath)
+                pl1.ensure_started()
+                now = time.time()
+                await pl1.submit_batch([_mk_cmd(pl1, 501, "/status", now)])
+                await asyncio.sleep(0.05)
+                await pl1.stop()
+                self.assertEqual(executed, [501])
+                self.assertEqual(pl1.journal.get_offset(TOK), 502)
+
+                # Restart with fresh pipeline reading the same durable journal
+                pl2 = TelegramCommandPipeline(execute_fn=_exec, notify_fn=_notify, journal_path=jpath)
+                pl2.ensure_started()
+                self.assertEqual(pl2.journal.get_offset(TOK), 502)
+                res = await pl2.submit_batch([_mk_cmd(pl2, 501, "/status", now)])
+                await asyncio.sleep(0.05)
+                await pl2.stop()
+                self.assertEqual(executed, [501])
+                self.assertEqual(res.duplicate_count, 1)
+                self.assertEqual(pl2.journal.get_entry(TOK, 501)["state"], CommandJournalState.COMPLETED.value)
+
+        asyncio.run(_run())
+
+    def test_crash_during_executing_promotes_to_ambiguous_restart_without_replay(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                jpath = os.path.join(td, "tg_journal.json")
+                j1 = TelegramCommandJournal(jpath)
+                j1.record_receipt(
+                    token=TOK,
+                    update_id=700,
+                    chat_id=CHAT,
+                    from_id=CHAT,
+                    command="/run",
+                    cmd_text="/run",
+                    authorized=True,
+                    is_secondary=False,
+                    message_date=time.time(),
+                    state=CommandJournalState.QUEUED,
+                )
+                j1.transition(token=TOK, update_id=700, state=CommandJournalState.EXECUTING)
+
+                executed = []
+
+                async def _exec(ic):
+                    executed.append(ic.update_id)
+
+                pl2 = TelegramCommandPipeline(execute_fn=_exec, notify_fn=lambda *a: asyncio.sleep(0), journal_path=jpath)
+                pl2.ensure_started()
+                ambig = pl2.journal.get_ambiguous()
+                self.assertEqual(len(ambig), 1)
+                self.assertEqual(ambig[0]["update_id"], 700)
+                self.assertEqual(ambig[0]["state"], CommandJournalState.AMBIGUOUS_RESTART.value)
+                # Re-delivery of same update_id must NOT replay
+                await pl2.submit_batch([_mk_cmd(pl2, 700, "/run", time.time())])
+                await asyncio.sleep(0.05)
+                await pl2.stop()
+                self.assertEqual(executed, [])
+
+        asyncio.run(_run())
+
+    def test_unfinished_entries_surfaced_on_reload(self):
+        with tempfile.TemporaryDirectory() as td:
+            jpath = os.path.join(td, "tg_journal.json")
+            j1 = TelegramCommandJournal(jpath)
+            j1.record_receipt(
+                token=TOK, update_id=801, chat_id=CHAT, from_id=CHAT,
+                command="/status", cmd_text="/status", authorized=True, is_secondary=False,
+                state=CommandJournalState.QUEUED,
+            )
+            j1.record_receipt(
+                token=TOK, update_id=802, chat_id=CHAT, from_id=CHAT,
+                command="/stop", cmd_text="/stop", authorized=True, is_secondary=False,
+                state=CommandJournalState.AUTHORIZED,
+            )
+            j1.record_receipt(
+                token=TOK, update_id=803, chat_id=CHAT, from_id=CHAT,
+                command="/help", cmd_text="/help", authorized=True, is_secondary=False,
+                state=CommandJournalState.COMPLETED,
+            )
+            j2 = TelegramCommandJournal(jpath)
+            unfin_ids = sorted(x["update_id"] for x in j2.get_unfinished())
+            self.assertEqual(unfin_ids, [801, 802])
+
+    def test_persistence_failure_fails_closed(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                jpath = os.path.join(td, "tg_journal.json")
+                executed = []
+
+                async def _exec(ic):
+                    executed.append(ic.command)
+
+                pl = TelegramCommandPipeline(execute_fn=_exec, notify_fn=lambda *a: asyncio.sleep(0), journal_path=jpath)
+                pl.ensure_started()
+                with patch.object(pl.journal, "_save_locked", side_effect=RuntimeError("disk_full")):
+                    await pl.submit_batch([_mk_cmd(pl, 900, "/run", time.time())])
+                await asyncio.sleep(0.05)
+                await pl.stop()
+                self.assertEqual(executed, [])
+                self.assertGreaterEqual(pl.stats["errors"], 1)
+                self.assertIn("disk_full", pl.last_error or "")
+
+        asyncio.run(_run())
+
+    def test_safety_preemption_and_rich_status_with_journal(self):
+        async def _run():
+            with tempfile.TemporaryDirectory() as td:
+                jpath = os.path.join(td, "tg_journal.json")
+                gate = asyncio.Event()
+                executed = []
+
+                async def _exec(ic):
+                    if ic.command == "/reload_config":
+                        await gate.wait()
+                    executed.append(ic.command)
+
+                disp = TelegramOutboundDispatcher(
+                    send_fn=lambda t, m, p: asyncio.sleep(0, result={"ok": True, "result": {"message_id": 1}}),
+                    normal_chat_spacing=0.0,
+                )
+                disp.ensure_started()
+                await disp.enqueue(TOK, CHAT, "hello", priority=OutboundPriority.HIGH, wait=True)
+
+                pl = TelegramCommandPipeline(execute_fn=_exec, notify_fn=lambda *a: asyncio.sleep(0), journal_path=jpath)
+                pl.ensure_started()
+                now = time.time()
+                await pl.submit_batch([_mk_cmd(pl, 1001, "/reload_config", now)])
+                await asyncio.sleep(0.01)
+                await pl.submit_batch([_mk_cmd(pl, 1002, "/run", now)])
+                await pl.submit_batch([_mk_cmd(pl, 1003, "/stop", now)])
+                await asyncio.sleep(0.03)
+                self.assertIn("/stop", executed)
+                gate.set()
+                await asyncio.sleep(0.05)
+
+                p_status = pl.get_status()
+                self.assertIn("alive_workers", p_status)
+                self.assertEqual(p_status["alive_workers"], p_status["total_workers"])
+                self.assertEqual(p_status["last_processed_update_id"], 1003)
+                self.assertIsNotNone(p_status["journal"])
+                self.assertEqual(p_status["journal"]["offsets"][_bot_key_hash(TOK)], 1004)
+                self.assertNotIn("/run", executed)
+                self.assertEqual(pl.journal.get_entry(TOK, 1002)["state"], CommandJournalState.REJECTED.value)
+
+                o_status = disp.get_status()
+                self.assertIsNotNone(o_status["last_delivery_ts"])
+                self.assertIsNone(o_status["last_error"])
+
+                await pl.stop()
+                await disp.stop()
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
+

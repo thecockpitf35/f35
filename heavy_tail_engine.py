@@ -14,7 +14,9 @@ Execution permission: READ-ONLY ADVISORY (never overrides capital or execution g
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 import statistics
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
@@ -45,12 +47,14 @@ class HeavyTailEngine:
         lower_threshold: float = 1.25,
         upper_threshold: float = 10.0,
         extreme_threshold: float = 25.0,
+        state_path: Optional[str] = None,
     ) -> None:
         self.window_size = max(20, int(window_size))
         self.short_window = max(5, min(self.window_size, int(short_window)))
         self.lower_threshold = float(lower_threshold)
         self.upper_threshold = float(upper_threshold)
         self.extreme_threshold = float(extreme_threshold)
+        self.state_path = state_path
         self._buf: Deque[float] = deque(maxlen=self.window_size)
         self._last_round_no: Optional[int] = None
         self._extreme_interarrivals: Deque[int] = deque(maxlen=50)
@@ -58,6 +62,8 @@ class HeavyTailEngine:
         self._rounds_since_lower: int = 0
         self._current_low_cluster: int = 0
         self._max_low_cluster: int = 0
+        if self.state_path and os.path.exists(self.state_path):
+            self._load()
 
     def update(self, round_no: int, crash_val: float) -> Dict[str, Any]:
         try:
@@ -88,7 +94,47 @@ class HeavyTailEngine:
             self._rounds_since_lower += 1
             self._current_low_cluster = 0
 
+        self._save()
         return self.get_status()
+
+    def _save(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            payload = {
+                "last_round_no": self._last_round_no,
+                "buf": list(self._buf),
+                "extreme_interarrivals": list(self._extreme_interarrivals),
+                "rounds_since_extreme": self._rounds_since_extreme,
+                "rounds_since_lower": self._rounds_since_lower,
+                "current_low_cluster": self._current_low_cluster,
+                "max_low_cluster": self._max_low_cluster,
+            }
+            parent = os.path.dirname(os.path.abspath(self.state_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.state_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self.state_path)
+        except Exception:
+            pass
+
+    def _load(self) -> None:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self._last_round_no = data.get("last_round_no")
+            for v in data.get("buf", []):
+                self._buf.append(float(v))
+            for g in data.get("extreme_interarrivals", []):
+                self._extreme_interarrivals.append(int(g))
+            self._rounds_since_extreme = int(data.get("rounds_since_extreme", 0) or 0)
+            self._rounds_since_lower = int(data.get("rounds_since_lower", 0) or 0)
+            self._current_low_cluster = int(data.get("current_low_cluster", 0) or 0)
+            self._max_low_cluster = int(data.get("max_low_cluster", 0) or 0)
+        except Exception:
+            pass
 
     def get_status(self) -> Dict[str, Any]:
         n = len(self._buf)

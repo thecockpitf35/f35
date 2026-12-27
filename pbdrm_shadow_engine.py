@@ -14,7 +14,9 @@ Implements:
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections import deque
 from dataclasses import asdict, dataclass
 from typing import Any, Deque, Dict, List, Optional
@@ -41,8 +43,13 @@ class PBDRMSchema:
     causal_only: bool = True
     player_context_fields: tuple[str, ...] = (
         "player_count",
+        "player_count_peak",
+        "player_count_at_crash",
+        "player_count_final",
+        "total_bets_placed",
         "total_stake",
         "total_win",
+        "total_win_peak_kes",
         "cashout_ratio",
     )
     target_definition: str = "I(crash_val >= 2.00)"
@@ -55,9 +62,10 @@ class PBDRMShadowEngine:
     BETTING_PERMISSION = False
     SCHEMA = PBDRMSchema()
 
-    def __init__(self, *, window_size: int = 120, target_multiplier: float = 2.0) -> None:
+    def __init__(self, *, window_size: int = 120, target_multiplier: float = 2.0, state_path: Optional[str] = None) -> None:
         self.window_size = max(20, int(window_size))
         self.target_multiplier = float(target_multiplier)
+        self.state_path = state_path
         self._outcomes: Deque[int] = deque(maxlen=self.window_size)
         self._crashes: Deque[float] = deque(maxlen=self.window_size)
         self._context_buf: Dict[str, Deque[float]] = {
@@ -70,6 +78,8 @@ class PBDRMShadowEngine:
         self._brier_n: int = 0
         self._last_pred_prob: Optional[float] = None
         self._last_round_no: Optional[int] = None
+        if self.state_path and os.path.exists(self.state_path):
+            self._load()
 
     def _causal_forecast(self) -> tuple[float, float]:
         """Return (p_hit_2x, uncertainty_se) using ONLY prior finalized observations."""
@@ -125,7 +135,55 @@ class PBDRMShadowEngine:
 
         p_next, se_next = self._causal_forecast()
         self._last_pred_prob = p_next
+        self._save()
         return self.get_status(uncertainty_se=se_next)
+
+    def _save(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            payload = {
+                "last_round_no": self._last_round_no,
+                "outcomes": list(self._outcomes),
+                "crashes": list(self._crashes),
+                "brier_sum": self._brier_sum,
+                "brier_n": self._brier_n,
+                "last_pred_prob": self._last_pred_prob,
+                "context_buf": {k: list(v) for k, v in self._context_buf.items()},
+                "context_outcomes": {k: list(v) for k, v in self._context_outcomes.items()},
+            }
+            parent = os.path.dirname(os.path.abspath(self.state_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.state_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self.state_path)
+        except Exception:
+            pass
+
+    def _load(self) -> None:
+        try:
+            with open(self.state_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            self._last_round_no = data.get("last_round_no")
+            for o in data.get("outcomes", []):
+                self._outcomes.append(int(o))
+            for c in data.get("crashes", []):
+                self._crashes.append(float(c))
+            self._brier_sum = float(data.get("brier_sum", 0.0) or 0.0)
+            self._brier_n = int(data.get("brier_n", 0) or 0)
+            self._last_pred_prob = data.get("last_pred_prob")
+            cb = data.get("context_buf", {})
+            co = data.get("context_outcomes", {})
+            if isinstance(cb, dict) and isinstance(co, dict):
+                for field in self.SCHEMA.player_context_fields:
+                    for v in cb.get(field, []):
+                        self._context_buf[field].append(float(v))
+                    for y in co.get(field, []):
+                        self._context_outcomes[field].append(float(y))
+        except Exception:
+            pass
 
     def get_status(self, *, uncertainty_se: Optional[float] = None) -> Dict[str, Any]:
         p_next, se_calc = self._causal_forecast()
