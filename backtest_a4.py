@@ -82,7 +82,69 @@ except Exception:
     _dps_unit_schedule = None
     _HAS_DUAL_PANEL = False
 
+try:
+    from stake_policy import finalise_stake_int as _finalise_stake_int
+    from capital_risk_authority import CapitalRiskAuthority as _CapitalRiskAuthority
+    from capital_authorization import (
+        CapitalAuthorizationService as _CapitalAuthorizationService,
+        CRADowngradePolicy as _CRADowngradePolicy,
+    )
+    from bet_lifecycle_ledger import BetLifecycleLedger as _BetLifecycleLedger
+    from intelligence_policy import (
+        AuthoritativeTMPolicy as _AuthoritativeTMPolicy,
+        IntelligencePolicy as _IntelligencePolicy,
+        TMProposal as _TMProposal,
+    )
+
+    _HAS_PROD_ENGINES = True
+except Exception:
+    _finalise_stake_int = None  # type: ignore[assignment]
+    _CapitalRiskAuthority = None  # type: ignore[assignment]
+    _CRADowngradePolicy = None  # type: ignore[assignment]
+    _CapitalAuthorizationService = None  # type: ignore[assignment]
+    _BetLifecycleLedger = None  # type: ignore[assignment]
+    _AuthoritativeTMPolicy = None  # type: ignore[assignment]
+    _IntelligencePolicy = None  # type: ignore[assignment]
+    _TMProposal = None  # type: ignore[assignment]
+    _HAS_PROD_ENGINES = False
+
 HERE = Path(__file__).resolve().parent
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _resolve_git_commit_sha(repo_root: Path | None = None) -> str:
+    root = repo_root or HERE
+    git_dir = root / ".git"
+    head_file = git_dir / "HEAD"
+    if not head_file.is_file():
+        return "UNKNOWN_NO_GIT"
+    try:
+        head = head_file.read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            ref_path = git_dir / head[5:].strip()
+            if ref_path.is_file():
+                return ref_path.read_text(encoding="utf-8").strip()
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                ref_name = head[5:].strip()
+                for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("#") or " " not in line:
+                        continue
+                    sha, ref = line.split(" ", 1)
+                    if ref.strip() == ref_name:
+                        return sha.strip()
+        elif len(head) >= 7:
+            return head
+    except Exception:
+        pass
+    return "UNKNOWN_GIT_READ_ERROR"
 
 DEFAULT_TS_KEYS: tuple[str, ...] = (
     "round_end_time",
@@ -473,6 +535,8 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
     suffix = path.suffix.lower()
     rows: list[dict[str, Any]] = []
     malformed_lines = 0
+    dataset_sha256 = _file_sha256(path)
+    dataset_size_bytes = path.stat().st_size
 
     if suffix in (".db", ".sqlite", ".sqlite3"):
         conn = sqlite3.connect(f"file:{path.resolve().as_posix()}?mode=ro", uri=True)
@@ -491,7 +555,14 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                 rows.append(obj)
         finally:
             conn.close()
-        return rows, {"source_format": "sqlite", "malformed_json_lines": 0, **_summarize_round_origins(rows)}
+        return rows, {
+            "source_format": "sqlite",
+            "source_path": str(path),
+            "dataset_sha256": dataset_sha256,
+            "dataset_size_bytes": dataset_size_bytes,
+            "malformed_json_lines": 0,
+            **_summarize_round_origins(rows),
+        }
 
     if suffix == ".json":
         data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
@@ -511,7 +582,14 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                         rows.append({"crash_multiplier": float(item), "_line_no": idx})
                     except (TypeError, ValueError):
                         malformed_lines += 1
-        return rows, {"source_format": "json", "malformed_json_lines": malformed_lines, **_summarize_round_origins(rows)}
+        return rows, {
+            "source_format": "json",
+            "source_path": str(path),
+            "dataset_sha256": dataset_sha256,
+            "dataset_size_bytes": dataset_size_bytes,
+            "malformed_json_lines": malformed_lines,
+            **_summarize_round_origins(rows),
+        }
 
     with path.open("r", encoding="utf-8-sig", errors="replace") as f:
         for line_no, raw_line in enumerate(f, start=1):
@@ -528,7 +606,14 @@ def load_rounds_with_stats(path: Path) -> tuple[list[dict[str, Any]], dict[str, 
                 continue
             obj["_line_no"] = line_no
             rows.append(obj)
-    return rows, {"source_format": "jsonl", "malformed_json_lines": malformed_lines, **_summarize_round_origins(rows)}
+    return rows, {
+        "source_format": "jsonl",
+        "source_path": str(path),
+        "dataset_sha256": dataset_sha256,
+        "dataset_size_bytes": dataset_size_bytes,
+        "malformed_json_lines": malformed_lines,
+        **_summarize_round_origins(rows),
+    }
 
 
 def load_rounds(path: Path) -> list[dict[str, Any]]:
@@ -772,6 +857,7 @@ def _segment_runtime(
             "median_round_interval_sec": 0.0,
             "forward_round_number_gaps": 0,
             "total_missing_round_numbers": 0,
+            "round_number_resets": 0,
         }
 
     session_id = 1
@@ -780,6 +866,7 @@ def _segment_runtime(
     active_intervals: list[float] = []
     forward_rnum_gaps = 0
     total_missing_rnums = 0
+    round_number_resets = 0
     total_downtime_sec = 0.0
     longest_gap_sec = 0.0
 
@@ -818,10 +905,13 @@ def _segment_runtime(
         prev_rn = _parse_int_round_id(prev.get("_round_id"))
         cur_rn = _parse_int_round_id(row.get("_round_id"))
         rnum_gap = 0
-        if prev_rn is not None and cur_rn is not None and cur_rn > prev_rn + 1:
-            rnum_gap = cur_rn - prev_rn - 1
-            forward_rnum_gaps += 1
-            total_missing_rnums += rnum_gap
+        if prev_rn is not None and cur_rn is not None:
+            if cur_rn > prev_rn + 1:
+                rnum_gap = cur_rn - prev_rn - 1
+                forward_rnum_gaps += 1
+                total_missing_rnums += rnum_gap
+            elif cur_rn < prev_rn:
+                round_number_resets += 1
 
         row["_gap_break"] = is_gap
         row["_gap_sec"] = dt_sec if is_gap else 0.0
@@ -903,6 +993,7 @@ def _segment_runtime(
         "median_round_interval_sec": round(median_interval, 2),
         "forward_round_number_gaps": forward_rnum_gaps,
         "total_missing_round_numbers": total_missing_rnums,
+        "round_number_resets": round_number_resets,
     }
     return sessions, time_gaps, continuity
 
@@ -1145,57 +1236,136 @@ def run_pre_audit(
         )
         enriched = {
             "_line_no": int(row.get("_line_no", 0)),
-            "_ts": ts if has_real_ts else float(row.get("_line_no", 0)),
+            "_ts": ts if has_real_ts else None,
             "_has_real_ts": has_real_ts,
             "_mult": mult,
             "_round_id": round_id,
             "_total_bets": _parse_optional_number(row, ("total_bets_placed", "total_bets", "bets")),
             "_player_peak": _parse_optional_number(row, ("player_count_peak", "player_count")),
+            "_is_recovered": bool(row.get("is_recovered") or row.get("is_catchup")),
+            "_round_origin": str(row.get("round_origin") or "UNKNOWN"),
+            "_telemetry_mode": str(row.get("telemetry_mode") or "unknown"),
+            "_raw_digest": h,
         }
         # Preserve original bets_key presence for dedup ranking
         if cfg.bets_key in row:
             enriched[cfg.bets_key] = row[cfg.bets_key]
         enriched_list.append(enriched)
 
+    # Reset-safe round deduplication:
+    # Never collapse two rows that share a round_number purely by ID if they belong
+    # to different timestamps/outage windows or disagree on crash multiplier.
     round_dups_collapsed = 0
+    ambiguous_round_id_collisions = 0
+    dedup_window_sec = min(120.0, max(30.0, float(cfg.gap_threshold_seconds)))
     if cfg.dedup_by_round:
-        by_round: dict[Any, dict[str, Any]] = {}
-        unkeyed: list[dict[str, Any]] = []
+        by_round: dict[Any, list[dict[str, Any]]] = {}
+        cleaned: list[dict[str, Any]] = []
         for item in enriched_list:
             rk = _parse_int_round_id(item["_round_id"])
             dedup_key = rk if rk is not None else item["_round_id"]
             if dedup_key is None:
-                unkeyed.append(item)
+                cleaned.append(item)
                 continue
-            if dedup_key not in by_round:
-                by_round[dedup_key] = item
-            else:
-                round_dups_collapsed += 1
-                if round_dedup_rank(item, cfg.bets_key) > round_dedup_rank(by_round[dedup_key], cfg.bets_key):
-                    by_round[dedup_key] = item
-        cleaned = list(by_round.values()) + unkeyed
-    else:
-        cleaned = enriched_list
+            existing_list = by_round.get(dedup_key)
+            if not existing_list:
+                by_round[dedup_key] = [item]
+                cleaned.append(item)
+                continue
 
-    # Chronological UTC sort protects against out-of-order / negative-dt raw rows
-    if all(r["_has_real_ts"] for r in cleaned):
-        cleaned.sort(key=lambda r: (r["_ts"], _parse_int_round_id(r["_round_id"]) or 0, r["_line_no"]))
+            matched_idx: int | None = None
+            for idx_e, prev_item in enumerate(existing_list):
+                same_mult = abs(float(item["_mult"]) - float(prev_item["_mult"])) <= 1e-6
+                if item["_has_real_ts"] and prev_item["_has_real_ts"]:
+                    ts_diff = abs(float(item["_ts"]) - float(prev_item["_ts"]))
+                    if ts_diff <= dedup_window_sec and same_mult:
+                        matched_idx = idx_e
+                        break
+                elif (not item["_has_real_ts"]) and (not prev_item["_has_real_ts"]):
+                    if same_mult and abs(int(item["_line_no"]) - int(prev_item["_line_no"])) <= 200:
+                        matched_idx = idx_e
+                        break
+
+            if matched_idx is not None:
+                round_dups_collapsed += 1
+                prev_item = existing_list[matched_idx]
+                if round_dedup_rank(item, cfg.bets_key) > round_dedup_rank(prev_item, cfg.bets_key):
+                    existing_list[matched_idx] = item
+                    for pos in range(len(cleaned) - 1, -1, -1):
+                        if cleaned[pos] is prev_item:
+                            cleaned[pos] = item
+                            break
+            else:
+                ambiguous_round_id_collisions += 1
+                existing_list.append(item)
+                cleaned.append(item)
     else:
-        cleaned.sort(key=lambda r: (0 if r["_has_real_ts"] else 1, r["_ts"], r["_line_no"]))
+        cleaned = list(enriched_list)
+
+    # Chronological ordering fix:
+    # - All rows have real UTC timestamps: global UTC chronological sort.
+    # - Mixed real + missing timestamps: NEVER shove all timestamped rows before
+    #   all missing-timestamp rows. Preserve raw file order across mixed boundaries,
+    #   sorting chronologically ONLY within contiguous timestamped blocks so
+    #   missing-timestamp rows stay anchored between their actual neighbors.
+    # - No rows have real timestamps: preserve raw file line order.
+    real_ts_rows = sum(1 for r in cleaned if r["_has_real_ts"])
+    mixed_ts_blocks = 0
+    if cleaned and real_ts_rows == len(cleaned):
+        ordering_method = "utc_timestamp"
+        cleaned.sort(key=lambda r: (float(r["_ts"]), _parse_int_round_id(r["_round_id"]) or 0, int(r["_line_no"])))
+    elif real_ts_rows == 0:
+        ordering_method = "file_line_order"
+        cleaned.sort(key=lambda r: int(r["_line_no"]))
+    else:
+        ordering_method = "anchored_file_order"
+        cleaned.sort(key=lambda r: int(r["_line_no"]))
+        reordered: list[dict[str, Any]] = []
+        ts_block: list[dict[str, Any]] = []
+        for r in cleaned:
+            if r["_has_real_ts"]:
+                ts_block.append(r)
+            else:
+                if ts_block:
+                    ts_block.sort(
+                        key=lambda x: (float(x["_ts"]), _parse_int_round_id(x["_round_id"]) or 0, int(x["_line_no"]))
+                    )
+                    reordered.extend(ts_block)
+                    mixed_ts_blocks += 1
+                    ts_block = []
+                reordered.append(r)
+        if ts_block:
+            ts_block.sort(
+                key=lambda x: (float(x["_ts"]), _parse_int_round_id(x["_round_id"]) or 0, int(x["_line_no"]))
+            )
+            reordered.extend(ts_block)
+            mixed_ts_blocks += 1
+        cleaned = reordered
+
+    # Ensure downstream callers expecting numeric _ts never crash on None
+    for r in cleaned:
+        if not r["_has_real_ts"]:
+            r["_ts"] = None
 
     sessions, time_gaps, continuity = _segment_runtime(cleaned, cfg.gap_threshold_seconds)
 
-    # Post-sort negative dt verification (must be 0 when all timestamps are valid)
+    # Post-sort negative dt verification (measured across adjacent timestamped rows)
     post_sort_neg_dt = 0
     prev_t: float | None = None
     for r in cleaned:
-        if r["_has_real_ts"]:
-            if prev_t is not None and r["_ts"] < prev_t:
+        if r["_has_real_ts"] and r["_ts"] is not None:
+            if prev_t is not None and float(r["_ts"]) < prev_t:
                 post_sort_neg_dt += 1
-            prev_t = r["_ts"]
+            prev_t = float(r["_ts"])
+
+    recovered_in_replayed = sum(1 for r in cleaned if r.get("_is_recovered"))
+    mult_only_in_replayed = sum(1 for r in cleaned if r.get("_telemetry_mode") == "multiplier_only")
 
     pre_audit = {
         "source_format": (load_stats or {}).get("source_format", "jsonl"),
+        "source_path": (load_stats or {}).get("source_path"),
+        "dataset_sha256": (load_stats or {}).get("dataset_sha256", ""),
+        "dataset_size_bytes": (load_stats or {}).get("dataset_size_bytes", 0),
         "raw_rows": raw_count,
         "malformed_json_lines": (load_stats or {}).get("malformed_json_lines", 0),
         "exact_duplicates_removed": exact_dups,
@@ -1203,16 +1373,37 @@ def run_pre_audit(
         "invalid_multiplier_skipped": invalid_mult_count,
         "missing_timestamp_count": missing_ts_count,
         "timestamp_outliers_flagged": outlier_ts_count,
+        "ordering_method": ordering_method,
+        "mixed_timestamp_blocks_sorted": mixed_ts_blocks,
         "negative_dt_in_raw_order": neg_dt_count,
         "negative_dt_after_sort": post_sort_neg_dt,
         "zero_dt_in_raw_order": zero_dt_count,
         "dedup_by_round": cfg.dedup_by_round,
         "round_number_duplicates_collapsed": round_dups_collapsed,
+        "ambiguous_round_id_collisions": ambiguous_round_id_collisions,
+        "round_number_resets": continuity.get("round_number_resets", 0),
+        "recovered_rounds": (load_stats or {}).get("recovered_rounds", recovered_in_replayed),
+        "recovered_rounds_replayed": recovered_in_replayed,
+        "multiplier_only_rounds": (load_stats or {}).get("multiplier_only_rounds", mult_only_in_replayed),
         "replayed_rounds": len(cleaned),
         "time_gap_count": continuity["time_gap_count"],
         "session_count": continuity["session_count"],
         "forward_round_number_gaps": continuity["forward_round_number_gaps"],
         "total_missing_round_numbers": continuity["total_missing_round_numbers"],
+        "data_quality_report": {
+            "chronology_verified": post_sort_neg_dt == 0,
+            "ordering_method": ordering_method,
+            "mixed_timestamps_present": 0 < real_ts_rows < len(cleaned),
+            "round_number_resets_detected": continuity.get("round_number_resets", 0),
+            "ambiguous_round_id_collisions_preserved": ambiguous_round_id_collisions,
+            "verified_round_duplicates_collapsed": round_dups_collapsed,
+            "recovered_rounds_replayed": recovered_in_replayed,
+            "multiplier_only_rounds_replayed": mult_only_in_replayed,
+            "invalid_or_missing_multipliers_dropped": missing_mult_count + invalid_mult_count,
+            "timestamp_outliers_flagged": outlier_ts_count,
+            "outage_breaks": continuity["time_gap_count"],
+            "sessions": continuity["session_count"],
+        },
     }
     return cleaned, pre_audit, sessions, time_gaps, continuity
 
@@ -1432,7 +1623,18 @@ def simulate_segment(
 
         if in_cycle:
             raw_stake = cycle_unit * unit_sched[depth]
-            desired_stake = float(math.ceil(raw_stake)) if (cfg.integer_stakes and is_non_2x) else raw_stake
+            if cfg.integer_stakes:
+                if _finalise_stake_int is not None:
+                    _ap = _finalise_stake_int(
+                        raw_stake,
+                        limits=(liquid,),
+                        minimum_kes=max(1, int(math.floor(cfg.solvency_min_liquid))),
+                    )
+                    desired_stake = float(_ap.approved_int)
+                else:
+                    desired_stake = float(math.floor(raw_stake))
+            else:
+                desired_stake = raw_stake
 
             # Rescue from vault BEFORE betting if liquid cannot cover the next ladder step
             if liquid < max(desired_stake, cfg.vault_rescue_floor) and vault > cfg.vault_reserve_floor:
@@ -1819,6 +2021,8 @@ def _run_dual_panel_matrix(
 class A4BacktestResult:
     config: dict[str, Any] = field(default_factory=dict)
     mode_requested: str = "both"
+    execution_mode: str = "DRY_RUN_VIRTUAL"
+    git_commit_sha: str = "UNKNOWN_NO_GIT"
     pre_audit: dict[str, Any] = field(default_factory=dict)
     runtime_continuity: dict[str, Any] = field(default_factory=dict)
     physics_gap_aware: dict[str, Any] = field(default_factory=dict)
@@ -1827,6 +2031,8 @@ class A4BacktestResult:
     continuous_overall: dict[str, Any] = field(default_factory=dict)
     folds: list[dict[str, Any]] = field(default_factory=list)
     continuous_folds: list[dict[str, Any]] = field(default_factory=list)
+    sequential_walk_forward: dict[str, Any] = field(default_factory=dict)
+    production_replay: dict[str, Any] = field(default_factory=dict)
     sessions: list[dict[str, Any]] = field(default_factory=list)
     time_gaps: list[dict[str, Any]] = field(default_factory=list)
     gap_events: list[dict[str, Any]] = field(default_factory=list)
@@ -1844,6 +2050,7 @@ def _run_walk_forward(
     cfg: A4Config,
     continuous_mode: bool,
 ) -> list[dict[str, Any]]:
+    """Independent segment stress tests (resets capital and streak state at every segment)."""
     folds: list[dict[str, Any]] = []
     n = len(rounds)
     if n == 0:
@@ -1865,13 +2072,694 @@ def _run_walk_forward(
             max_curve_points=200,
         )
         f_stats["fold"] = f_idx + 1
+        f_stats["evaluation_type"] = "independent_segment_stress_reset_per_fold"
         f_stats["rounds_range"] = f"{lo + 1}..{hi}"
         f_stats["session_count"] = 1 if continuous_mode else len({int(r.get("_session_id", 1)) for r in chunk})
-        f_ts = [r["_ts"] for r in chunk if r.get("_has_real_ts")]
+        f_ts = [float(r["_ts"]) for r in chunk if r.get("_has_real_ts") and r["_ts"] is not None]
         f_stats["start_utc"] = _epoch_to_utc_iso(min(f_ts)) if f_ts else None
         f_stats["end_utc"] = _epoch_to_utc_iso(max(f_ts)) if f_ts else None
         folds.append(f_stats)
     return folds
+
+
+def _run_sequential_walk_forward(
+    rounds: list[dict[str, Any]],
+    cfg: A4Config,
+    continuous_mode: bool = False,
+    warmup_frac: float = 0.20,
+    n_oos_folds: int | None = None,
+) -> dict[str, Any]:
+    """
+    True sequential chronological out-of-sample (OOS) walk-forward evaluation.
+
+    1. Warm-up window `[0, warmup_end)` ONLY populates past-only cold streak / gap state
+       with zero betting.
+    2. OOS folds run strictly sequentially while preserving liquid capital, vault,
+       cold streak, active ladder depth, cycle spent, rescue counts, and cooldown
+       across every fold boundary (NO artificial per-fold resets).
+    """
+    n = len(rounds)
+    k_folds = max(1, int(n_oos_folds or cfg.walk_forward_folds))
+    if n == 0:
+        return {"evaluation_type": "sequential_stateful_oos", "warmup_rounds": 0, "folds": []}
+
+    warmup_frac = max(0.0, min(0.5, float(warmup_frac)))
+    warmup_end = int(round(n * warmup_frac))
+    if warmup_end >= n:
+        warmup_end = max(0, n - 1)
+
+    cold_streak = 0
+    for i in range(warmup_end):
+        row = rounds[i]
+        is_gap = (not continuous_mode) and bool(row.get("_gap_break", False)) and i > 0
+        if is_gap:
+            cold_streak = 0
+        if float(row["_mult"]) < cfg.target_mult:
+            cold_streak += 1
+        else:
+            cold_streak = 0
+
+    oos_len = n - warmup_end
+    fold_size = max(1, oos_len // k_folds)
+    unit_sched = compute_unit_schedule(cfg.target_mult, cfg.max_depth)
+
+    liquid = float(cfg.initial_liquid)
+    vault = float(cfg.initial_vault)
+    in_cycle = False
+    depth = 0
+    cycle_spent = 0.0
+    cycle_unit = float(cfg.base_unit)
+    cooldown_left = 0
+    rescues_in_streak = 0
+    aborted = False
+    abort_reason: str | None = None
+
+    peak_total = liquid + vault
+    folds_out: list[dict[str, Any]] = []
+
+    for f_idx in range(k_folds):
+        lo = warmup_end + f_idx * fold_size
+        hi = n if f_idx == k_folds - 1 else min(n, warmup_end + (f_idx + 1) * fold_size)
+        if lo >= n:
+            break
+
+        f_start_total = liquid + vault
+        f_start_liquid = liquid
+        f_start_vault = vault
+        f_carried_cold = cold_streak
+        f_carried_depth = depth
+        f_carried_in_cycle = in_cycle
+        f_peak = f_start_total
+        f_max_dd = 0.0
+        f_bets = 0
+        f_wins = 0
+        f_losses = 0
+        f_stops = 0
+        f_max_cold = cold_streak
+        f_turnover = 0.0
+        f_realized_pnl = 0.0
+        f_gap_breaks = 0
+
+        if not aborted:
+            for idx in range(lo, hi):
+                row = rounds[idx]
+                mult = float(row["_mult"])
+                is_gap = (not continuous_mode) and bool(row.get("_gap_break", False)) and idx > 0
+                if is_gap:
+                    f_gap_breaks += 1
+                    in_cycle = False
+                    depth = 0
+                    cycle_spent = 0.0
+                    cold_streak = 0
+                    rescues_in_streak = 0
+
+                cur_total = liquid + vault
+                can_check_dd = cfg.abort_active_on_high or (not in_cycle)
+                if can_check_dd and peak_total > 0 and cfg.max_total_drawdown_pct > 0:
+                    if (peak_total - cur_total) / peak_total >= cfg.max_total_drawdown_pct:
+                        aborted = True
+                        abort_reason = f"STOP_LOSS_DRAWDOWN at fold {f_idx + 1} round {idx + 1}"
+                        break
+
+                stopped_this_round = False
+                if not in_cycle and cooldown_left == 0 and cold_streak >= cfg.entry_cold_trigger:
+                    in_cycle = True
+                    depth = 0
+                    cycle_spent = 0.0
+                    cycle_unit = float(cfg.base_unit)
+
+                if in_cycle:
+                    raw_stake = cycle_unit * unit_sched[depth]
+                    if cfg.integer_stakes and _finalise_stake_int is not None:
+                        desired = float(
+                            _finalise_stake_int(
+                                raw_stake,
+                                limits=(liquid,),
+                                minimum_kes=max(1, int(math.floor(cfg.solvency_min_liquid))),
+                            ).approved_int
+                        )
+                    elif cfg.integer_stakes:
+                        desired = float(math.floor(raw_stake))
+                    else:
+                        desired = raw_stake
+
+                    if liquid < max(desired, cfg.vault_rescue_floor) and vault > cfg.vault_reserve_floor:
+                        avail = max(0.0, vault - cfg.vault_reserve_floor)
+                        rescue = min(avail, max(0.0, max(desired, cfg.vault_rescue_floor) - liquid))
+                        if rescue > 0 and (cfg.max_rescues_per_streak == 0 or rescues_in_streak < cfg.max_rescues_per_streak):
+                            vault -= rescue
+                            liquid += rescue
+                            rescues_in_streak += 1
+
+                    stake = min(liquid, desired)
+                    if stake >= cfg.solvency_min_liquid and stake > 0.0:
+                        f_bets += 1
+                        f_turnover += stake
+                        liquid -= stake
+                        cycle_spent += stake
+                        if mult >= cfg.target_mult:
+                            payout = stake * cfg.target_mult
+                            rnet = payout - stake
+                            cnet = payout - cycle_spent
+                            liquid += payout
+                            f_realized_pnl += rnet
+                            f_wins += 1
+                            if cnet > 0.0 and cfg.vault_lock_ratio > 0.0:
+                                locked = min(liquid, cnet * cfg.vault_lock_ratio)
+                                liquid -= locked
+                                vault += locked
+                            in_cycle = False
+                            depth = 0
+                            cycle_spent = 0.0
+                            rescues_in_streak = 0
+                        else:
+                            f_realized_pnl -= stake
+                            f_losses += 1
+                            depth += 1
+                            if depth >= cfg.max_depth:
+                                f_stops += 1
+                                in_cycle = False
+                                depth = 0
+                                cycle_spent = 0.0
+                                rescues_in_streak = 0
+                                if cfg.post_stop_cooldown > 0:
+                                    cooldown_left = cfg.post_stop_cooldown
+                                    stopped_this_round = True
+                    else:
+                        in_cycle = False
+                        depth = 0
+                        cycle_spent = 0.0
+                        rescues_in_streak = 0
+                        aborted = True
+                        abort_reason = f"SOLVENCY_LIQUID_DEPLETED at fold {f_idx + 1} round {idx + 1}"
+                        break
+
+                if (not stopped_this_round) and (not in_cycle) and cooldown_left > 0:
+                    cooldown_left -= 1
+
+                if mult < cfg.target_mult:
+                    cold_streak += 1
+                    f_max_cold = max(f_max_cold, cold_streak)
+                else:
+                    cold_streak = 0
+
+                tot = liquid + vault
+                peak_total = max(peak_total, tot)
+                f_peak = max(f_peak, tot)
+                f_max_dd = max(f_max_dd, f_peak - tot)
+
+        f_end_total = liquid + vault
+        f_pnl = f_end_total - f_start_total
+        f_err = abs((f_start_total + f_realized_pnl) - f_end_total)
+        chunk = rounds[lo:hi]
+        f_ts = [float(r["_ts"]) for r in chunk if r.get("_has_real_ts") and r["_ts"] is not None]
+        folds_out.append({
+            "fold": f_idx + 1,
+            "evaluation_type": "sequential_stateful_oos",
+            "rounds_range": f"{lo + 1}..{hi}",
+            "start_utc": _epoch_to_utc_iso(min(f_ts)) if f_ts else None,
+            "end_utc": _epoch_to_utc_iso(max(f_ts)) if f_ts else None,
+            "carried_cold_streak_in": f_carried_cold,
+            "carried_depth_in": f_carried_depth,
+            "carried_in_cycle": f_carried_in_cycle,
+            "start_liquid": round(f_start_liquid, 2),
+            "start_vault": round(f_start_vault, 2),
+            "start_total": round(f_start_total, 2),
+            "end_liquid": round(liquid, 2),
+            "end_vault": round(vault, 2),
+            "end_total": round(f_end_total, 2),
+            "net_pnl": round(f_pnl, 2),
+            "turnover": round(f_turnover, 2),
+            "max_total_drawdown": round(f_max_dd, 2),
+            "bets": f_bets,
+            "wins": f_wins,
+            "losses": f_losses,
+            "win_rate": round(f_wins / f_bets, 4) if f_bets else 0.0,
+            "ceiling_stops": f_stops,
+            "gap_breaks": f_gap_breaks,
+            "max_cold_streak_observed": f_max_cold,
+            "double_entry_conserved": f_err <= 1e-4,
+            "conservation_error": round(f_err, 6),
+            "aborted_state": aborted,
+        })
+
+    return {
+        "evaluation_type": "sequential_stateful_oos",
+        "mode": "continuous" if continuous_mode else "gap_aware",
+        "warmup_rounds": warmup_end,
+        "oos_rounds": n - warmup_end,
+        "start_total": round(cfg.initial_liquid + cfg.initial_vault, 2),
+        "end_total": round(liquid + vault, 2),
+        "total_oos_pnl": round((liquid + vault) - (cfg.initial_liquid + cfg.initial_vault), 2),
+        "aborted": aborted,
+        "abort_reason": abort_reason,
+        "folds": folds_out,
+    }
+
+
+def run_production_replay(
+    rounds: list[dict[str, Any]],
+    raw_cfg: dict[str, Any],
+    *,
+    continuous_mode: bool = False,
+    max_rounds: int | None = None,
+) -> dict[str, Any]:
+    """
+    Production-engine faithful dry-run replay reusing:
+      - IntelligencePolicy.from_config(raw_cfg)
+      - AuthoritativeTMPolicy (single T/M reconciliation authority)
+      - CapitalRiskAuthority(raw_cfg)
+      - CapitalAuthorizationService (reserve floor, single balance reservation, P2 downgrade)
+      - BetLifecycleLedger (propose -> authorize -> reserve -> mark_simulated_submitted
+        -> mark_simulated / mark_simulated_rejected -> settle_simulated + verify_conservation)
+      - stake_policy.finalise_stake_int (canonical whole-KES ROUND_DOWN)
+
+    Strict causality: decision at round `t` sees ONLY outcomes from `0 .. t-1`.
+    Panel 1 and Panel 2 accounting are strictly separated. Rejected and capital-blocked
+    decisions NEVER contribute hypothetical winnings to realized P&L. Shadow-only
+    signals are recorded separately and never touch virtual cash or orders.
+    """
+    if not _HAS_PROD_ENGINES:
+        return {
+            "available": False,
+            "reason": "One or more production P0 modules could not be imported.",
+        }
+
+    bot_cfg = raw_cfg.get("bot") if isinstance(raw_cfg.get("bot"), dict) else {}
+    strat_cfg = raw_cfg.get("strategy") if isinstance(raw_cfg.get("strategy"), dict) else {}
+    ctrl_cfg = raw_cfg.get("control") if isinstance(raw_cfg.get("control"), dict) else {}
+    cra_cfg = raw_cfg.get("capital_risk_authority") if isinstance(raw_cfg.get("capital_risk_authority"), dict) else {}
+    p2h_cfg = raw_cfg.get("p2_hunter") if isinstance(raw_cfg.get("p2_hunter"), dict) else {}
+
+    ipolicy = _IntelligencePolicy.from_config(raw_cfg)
+    t_range = strat_cfg.get("T_range", [2, 7])
+    m_range = strat_cfg.get("M_range", [6, 12])
+    base_T = int(strat_cfg.get("T", strat_cfg.get("base_T", 5)))
+    base_M = int(strat_cfg.get("M", strat_cfg.get("base_M", 10)))
+    hist_max_cold = int(strat_cfg.get("hist_max_cold", 15))
+    require_full_cover = bool(strat_cfg.get("require_full_cover", True))
+    lock_during_seq = bool(strat_cfg.get("lock_during_sequence", True))
+    tm_policy = _AuthoritativeTMPolicy(
+        base_T=base_T,
+        base_M=base_M,
+        t_range=(int(t_range[0]), int(t_range[1])),
+        m_range=(int(m_range[0]), int(m_range[1])),
+        hist_max_cold=hist_max_cold,
+        require_full_cover=require_full_cover,
+        lock_during_sequence=lock_during_seq,
+    )
+    cra = _CapitalRiskAuthority(raw_cfg)
+    reserve_floor = float(cra_cfg.get("reserve_floor_kes", 5.0))
+    min_stake_int = max(1, int(math.floor(float(bot_cfg.get("min_stake", 1.0)))))
+    max_bet_amount = float(bot_cfg.get("max_bet_amount", 11253.0))
+    base_unit = float(strat_cfg.get("base_stake", bot_cfg.get("start_bet_amount", 11.0)))
+    target_mult = max(1.01, float(strat_cfg.get("min_multiplier_target", 2.0)))
+    vault_lock_ratio = max(0.0, min(1.0, float(ctrl_cfg.get("p1_to_vault_fraction", 0.50))))
+    panel2_enabled = bool(ctrl_cfg.get("panel2_enabled", True))
+    p2_live_hunter = ipolicy.hunter_a_live_enabled or ipolicy.hunter_b_live_enabled
+    p2_shadow_mode = bool(p2h_cfg.get("shadow_mode", True)) or (not p2_live_hunter)
+    p2_target_mult = max(1.10, float(ctrl_cfg.get("sec_target_min", 2.0)))
+
+    initial_liquid = max(0.0, float(bot_cfg.get("dry_run_balance", 20100.0)))
+    initial_vault = max(0.0, float(ctrl_cfg.get("initial_reserved_profit", 0.0)))
+    liquid = initial_liquid
+    vault = initial_vault
+    start_total = initial_liquid + initial_vault
+
+    cas = _CapitalAuthorizationService(
+        reserve_floor_kes=reserve_floor,
+        minimum_stake_kes=min_stake_int,
+        p2_downgrade_policy=_CRADowngradePolicy.HALT,
+    )
+    ledger = _BetLifecycleLedger(starting_equity=start_total)
+
+    # Reconcile authoritative T/M once at boot
+    boot_tm = tm_policy.reconcile(
+        current_T=base_T,
+        current_M=base_M,
+        proposals=[],
+        active_sequence=False,
+    )
+    eff_T = int(boot_tm.final_T)
+    eff_M = int(boot_tm.final_M)
+    unit_sched = compute_unit_schedule(target_mult, eff_M)
+
+    def _new_panel_bucket(panel_id: str) -> dict[str, Any]:
+        return {
+            "panel_id": panel_id,
+            "bets_placed": 0,
+            "bets_rejected": 0,
+            "capital_blocked": 0,
+            "wins": 0,
+            "losses": 0,
+            "turnover": 0.0,
+            "gross_payout": 0.0,
+            "net_pnl": 0.0,
+            "current_losing_streak": 0,
+            "max_losing_streak": 0,
+            "max_step_reached": 0,
+        }
+
+    p1_stats = _new_panel_bucket("P1")
+    p2_stats = _new_panel_bucket("P2")
+    shadow_stats = {
+        "p2_shadow_signals": 0,
+        "p2_shadow_would_win": 0,
+        "p2_shadow_would_lose": 0,
+        "p2_shadow_flat_pnl_kes": 0.0,
+        "spell_shadow_signals": 0,
+        "fusion_shadow_signals": 0,
+    }
+
+    replay_slice = rounds[:max_rounds] if max_rounds is not None else rounds
+    cold_streak = 0
+    in_cycle = False
+    depth = 0
+    cycle_spent = 0.0
+    ceiling_stops = 0
+    solvency_failures = 0
+    vault_locked_total = 0.0
+    vault_rescued_total = 0.0
+    peak_total = start_total
+    max_dd_kes = 0.0
+    max_dd_pct = 0.0
+    peak_utilization_pct = 0.0
+    max_cold_observed = 0
+    recent_mults: deque[float] = deque(maxlen=60)
+
+    for idx, row in enumerate(replay_slice, start=1):
+        mult = float(row["_mult"])
+        r_id = _parse_int_round_id(row.get("_round_id")) or idx
+        is_gap = (not continuous_mode) and bool(row.get("_gap_break", False)) and idx > 1
+        if is_gap:
+            in_cycle = False
+            depth = 0
+            cycle_spent = 0.0
+            cold_streak = 0
+            recent_mults.clear()
+
+        # STRICT CAUSALITY: everything before settlement uses ONLY `cold_streak`, `recent_mults`, `liquid`, `vault`.
+        cur_total = liquid + vault
+        dd_pct = ((peak_total - cur_total) / peak_total) if peak_total > 0 else 0.0
+
+        # Shadow recommendation telemetry (never touches virtual cash or orders)
+        if len(recent_mults) >= 20:
+            low_frac = sum(1 for m in recent_mults if m < 2.0) / float(len(recent_mults))
+            if low_frac >= 0.65:
+                shadow_stats["spell_shadow_signals"] += 1
+            if ipolicy.soft_knobs_use_shadow_fusion and cold_streak >= max(2, eff_T - 1):
+                shadow_stats["fusion_shadow_signals"] += 1
+
+        p2_signal = panel2_enabled and cold_streak >= max(2, eff_T - 1) and len(recent_mults) >= 10
+        if p2_signal and p2_shadow_mode:
+            shadow_stats["p2_shadow_signals"] += 1
+            if mult >= p2_target_mult:
+                shadow_stats["p2_shadow_would_win"] += 1
+                shadow_stats["p2_shadow_flat_pnl_kes"] += round(base_unit * (p2_target_mult - 1.0), 2)
+            else:
+                shadow_stats["p2_shadow_would_lose"] += 1
+                shadow_stats["p2_shadow_flat_pnl_kes"] -= round(base_unit, 2)
+
+        # Panel 1 entry decision
+        if not in_cycle and cold_streak >= eff_T:
+            in_cycle = True
+            depth = 0
+            cycle_spent = 0.0
+
+        p1_active_round_stake = 0.0
+        p2_active_round_stake = 0.0
+        round_ledger_events: list[tuple[str, str, int, float, dict[str, Any]]] = []
+
+        if in_cycle and depth < eff_M:
+            raw_p1_stake = base_unit * unit_sched[depth]
+            # Vault rescue strictly before checking CAS balance if liquid < desired
+            if liquid < raw_p1_stake and vault > 0.0:
+                rescue = min(vault, raw_p1_stake - liquid)
+                if rescue > 0.0:
+                    vault -= rescue
+                    liquid += rescue
+                    vault_rescued_total += rescue
+
+            cra_dec = cra.evaluate({
+                "balance": liquid,
+                "peak_balance": peak_total,
+                "drawdown_pct": dd_pct,
+                "current_step": depth + 1,
+                "active_sequence": depth > 0,
+                "proposed_stake": raw_p1_stake,
+                "secondary_proposed_stake": 0.0,
+                "injector_proposed_stake": 0.0,
+            })
+
+            entry = ledger.propose(
+                round_id=r_id,
+                panel_id="P1",
+                strategy_id="A4_PROD_REPLAY",
+                proposed_base=raw_p1_stake,
+                proposed_injection=0,
+                target_multiplier=f"{target_mult:.2f}",
+                event_id=f"prod_r{idx}_p1",
+            )
+            cra_cap = min(max_bet_amount, float(cra_dec.max_stake)) if cra_dec.max_stake is not None else max_bet_amount
+            cra_act_name = str(cra_dec.action.name).upper()
+            cra_is_blocked = cra_act_name in ("BLOCK", "FREEZE", "HALT", "PAUSE") or (not cra_dec.allow_new_sequence and depth == 0)
+            cra_is_downgraded = cra_act_name in ("DOWNGRADE", "REDUCE")
+            auth = cas.authorize_panel(
+                reservation_id=entry.event_id,
+                panel_id="P1",
+                proposed_base=raw_p1_stake,
+                authoritative_balance=liquid,
+                cra_max_stake=cra_cap,
+                cra_blocked=cra_is_blocked,
+                cra_downgraded=cra_is_downgraded,
+                commit_reservation=True,
+            )
+            if not auth.approved or auth.approved_int < min_stake_int:
+                ledger.mark_simulated_rejected(entry.event_id, note=str(auth.reason))
+                p1_stats["bets_rejected"] += 1
+                if "INSUFFICIENT" in str(auth.reason).upper() or "RESERVE" in str(auth.reason).upper():
+                    p1_stats["capital_blocked"] += 1
+                    solvency_failures += 1
+                elif cra_is_blocked:
+                    p1_stats["capital_blocked"] += 1
+                in_cycle = False
+                depth = 0
+                cycle_spent = 0.0
+            else:
+                # Canonical integer rounding via stake_policy (already applied in CAS)
+                p1_stake_int = int(auth.approved_int)
+                ledger.authorize(entry.event_id, approved_combined_int=p1_stake_int, reason=str(auth.reason))
+                ledger.reserve(entry.event_id, note="virtual_reserved")
+                ledger.mark_simulated_submitted(entry.event_id, p1_stake_int, note="dry_run_submit")
+                ledger.mark_simulated(entry.event_id, p1_stake_int, note="dry_run_virtual_placed")
+                p1_active_round_stake = float(p1_stake_int)
+                p1_stats["bets_placed"] += 1
+                p1_stats["turnover"] += p1_active_round_stake
+                p1_stats["max_step_reached"] = max(p1_stats["max_step_reached"], depth + 1)
+                round_ledger_events.append((entry.event_id, "P1", p1_stake_int, target_mult, p1_stats))
+
+        # Optional live P2 execution (ONLY if shadow_mode is False and hunter live is enabled)
+        if p2_signal and (not p2_shadow_mode):
+            raw_p2 = base_unit
+            cra_dec2 = cra.evaluate({
+                "balance": liquid,
+                "peak_balance": peak_total,
+                "drawdown_pct": dd_pct,
+                "current_step": 1,
+                "active_sequence": False,
+                "proposed_stake": p1_active_round_stake,
+                "secondary_proposed_stake": raw_p2,
+                "injector_proposed_stake": 0.0,
+            })
+            e2 = ledger.propose(
+                round_id=r_id,
+                panel_id="P2",
+                strategy_id="P2_HUNTER_LIVE",
+                proposed_base=raw_p2,
+                proposed_injection=0,
+                target_multiplier=f"{p2_target_mult:.2f}",
+                event_id=f"prod_r{idx}_p2",
+            )
+            cra_cap2 = min(max_bet_amount, float(cra_dec2.max_stake)) if cra_dec2.max_stake is not None else max_bet_amount
+            cra2_act_name = str(cra_dec2.action.name).upper()
+            cra2_blocked = cra2_act_name in ("BLOCK", "FREEZE", "HALT", "PAUSE") or (not cra_dec2.allow_secondary)
+            cra2_downgraded = cra2_act_name in ("DOWNGRADE", "REDUCE")
+            auth2 = cas.authorize_panel(
+                reservation_id=e2.event_id,
+                panel_id="P2",
+                proposed_base=raw_p2,
+                authoritative_balance=liquid,
+                cra_max_stake=cra_cap2,
+                cra_blocked=cra2_blocked,
+                cra_downgraded=cra2_downgraded,
+                commit_reservation=True,
+            )
+            if not auth2.approved or auth2.approved_int < min_stake_int:
+                ledger.mark_simulated_rejected(e2.event_id, note=str(auth2.reason))
+                p2_stats["bets_rejected"] += 1
+                if "INSUFFICIENT" in str(auth2.reason).upper() or "RESERVE" in str(auth2.reason).upper() or cra2_blocked:
+                    p2_stats["capital_blocked"] += 1
+            else:
+                p2_stake_int = int(auth2.approved_int)
+                ledger.authorize(e2.event_id, approved_combined_int=p2_stake_int, reason=str(auth2.reason))
+                ledger.reserve(e2.event_id, note="virtual_reserved")
+                ledger.mark_simulated_submitted(e2.event_id, p2_stake_int, note="dry_run_submit")
+                ledger.mark_simulated(e2.event_id, p2_stake_int, note="dry_run_virtual_placed")
+                p2_active_round_stake = float(p2_stake_int)
+                p2_stats["bets_placed"] += 1
+                p2_stats["turnover"] += p2_active_round_stake
+                p2_stats["max_step_reached"] = max(p2_stats["max_step_reached"], 1)
+                round_ledger_events.append((e2.event_id, "P2", p2_stake_int, p2_target_mult, p2_stats))
+
+        total_stake_round = p1_active_round_stake + p2_active_round_stake
+        if liquid > 0 and total_stake_round > 0:
+            peak_utilization_pct = max(peak_utilization_pct, 100.0 * total_stake_round / liquid)
+
+        # Settlement (strictly post-decision using actual round `t` crash multiplier)
+        for ev_id, pid, stake_int, tgt, bucket in round_ledger_events:
+            won = mult >= tgt
+            ok_settle, delta = ledger.settle_simulated(
+                ev_id,
+                won=won,
+                payout_multiplier=f"{tgt:.4f}",
+            )
+            cas.release(ev_id)
+            delta_f = float(delta)
+            liquid += delta_f
+            bucket["net_pnl"] += delta_f
+            if won:
+                payout = float(stake_int) * tgt
+                bucket["gross_payout"] += payout
+                bucket["wins"] += 1
+                bucket["current_losing_streak"] = 0
+                if pid == "P1":
+                    cycle_spent += float(stake_int)
+                    cnet = payout - cycle_spent
+                    if cnet > 0.0 and vault_lock_ratio > 0.0:
+                        locked = min(liquid, cnet * vault_lock_ratio)
+                        liquid -= locked
+                        vault += locked
+                        vault_locked_total += locked
+                    in_cycle = False
+                    depth = 0
+                    cycle_spent = 0.0
+            else:
+                bucket["losses"] += 1
+                bucket["current_losing_streak"] += 1
+                bucket["max_losing_streak"] = max(bucket["max_losing_streak"], bucket["current_losing_streak"])
+                if pid == "P1":
+                    cycle_spent += float(stake_int)
+                    depth += 1
+                    if depth >= eff_M:
+                        ceiling_stops += 1
+                        in_cycle = False
+                        depth = 0
+                        cycle_spent = 0.0
+
+        # Update post-round causal history
+        recent_mults.append(mult)
+        if mult < target_mult:
+            cold_streak += 1
+            max_cold_observed = max(max_cold_observed, cold_streak)
+        else:
+            cold_streak = 0
+
+        tot = liquid + vault
+        peak_total = max(peak_total, tot)
+        dd_kes = peak_total - tot
+        max_dd_kes = max(max_dd_kes, dd_kes)
+        if peak_total > 0:
+            max_dd_pct = max(max_dd_pct, 100.0 * dd_kes / peak_total)
+
+    def _finalize_bucket(b: dict[str, Any]) -> dict[str, Any]:
+        placed = b["bets_placed"]
+        turnover = b["turnover"]
+        return {
+            "panel_id": b["panel_id"],
+            "bets_placed": placed,
+            "bets_rejected": b["bets_rejected"],
+            "capital_blocked": b["capital_blocked"],
+            "wins": b["wins"],
+            "losses": b["losses"],
+            "win_rate": round(b["wins"] / placed, 4) if placed else 0.0,
+            "turnover": round(turnover, 2),
+            "gross_payout": round(b["gross_payout"], 2),
+            "net_pnl": round(b["net_pnl"], 2),
+            "roi_on_turnover_pct": round(100.0 * b["net_pnl"] / turnover, 4) if turnover > 0 else 0.0,
+            "max_losing_streak": b["max_losing_streak"],
+            "max_step_reached": b["max_step_reached"],
+        }
+
+    p1_out = _finalize_bucket(p1_stats)
+    p2_out = _finalize_bucket(p2_stats)
+    combined_total = liquid + vault
+    phys_conserved, phys_delta, ledger_meta = ledger.verify_conservation()
+    v_sum = ledger.virtual_summary()
+    v_pnl = float(v_sum["virtual_realized_pnl"])
+    expected_virtual_total = start_total + v_pnl
+    virtual_delta = abs(expected_virtual_total - combined_total)
+    virtual_conserved = (virtual_delta <= 0.02) and bool(phys_conserved)
+    sh_sig = shadow_stats["p2_shadow_signals"]
+    shadow_out = {
+        **shadow_stats,
+        "p2_shadow_mode": p2_shadow_mode,
+        "p2_shadow_flat_pnl_kes": round(shadow_stats["p2_shadow_flat_pnl_kes"], 2),
+        "p2_shadow_win_rate": round(shadow_stats["p2_shadow_would_win"] / sh_sig, 4) if sh_sig else 0.0,
+        "isolated_from_virtual_cash": True,
+    }
+
+    return {
+        "available": True,
+        "execution_mode": "DRY_RUN_VIRTUAL",
+        "mode": "continuous" if continuous_mode else "gap_aware",
+        "rounds_replayed": len(replay_slice),
+        "engines_reused": [
+            "IntelligencePolicy",
+            "AuthoritativeTMPolicy",
+            "CapitalRiskAuthority",
+            "CapitalAuthorizationService",
+            "BetLifecycleLedger",
+            "stake_policy.finalise_stake_int",
+        ],
+        "effective_tm": {
+            "base_T": base_T,
+            "base_M": base_M,
+            "reconciled_T": eff_T,
+            "reconciled_M": eff_M,
+            "require_full_cover": require_full_cover,
+            "lock_during_sequence": lock_during_seq,
+        },
+        "intelligence_modes": {
+            "fusion_live": ipolicy.fusion_live_enabled,
+            "hunter_a_live": ipolicy.hunter_a_live_enabled,
+            "hunter_b_live": ipolicy.hunter_b_live_enabled,
+            "spell_live": ipolicy.spell_live_enabled,
+            "online_learning_live": ipolicy.online_learning_live_enabled,
+            "p2_shadow_mode": p2_shadow_mode,
+        },
+        "start_total": round(start_total, 2),
+        "final_liquid": round(liquid, 2),
+        "final_vault": round(vault, 2),
+        "final_total": round(combined_total, 2),
+        "net_pnl": round(combined_total - start_total, 2),
+        "roi_pct": round(100.0 * (combined_total - start_total) / max(1e-9, start_total), 2),
+        "max_drawdown_kes": round(max_dd_kes, 2),
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "peak_capital_utilization_pct": round(peak_utilization_pct, 2),
+        "vault_locked_net_profit": round(vault_locked_total, 2),
+        "vault_rescued_kes": round(vault_rescued_total, 2),
+        "ceiling_stops": ceiling_stops,
+        "solvency_failures": solvency_failures,
+        "max_cold_streak_observed": max_cold_observed,
+        "panel_1": p1_out,
+        "panel_2": p2_out,
+        "shadow_recommendations": shadow_out,
+        "virtual_capital_conserved": bool(virtual_conserved),
+        "conservation_delta": round(virtual_delta, 6),
+        "physical_ledger_untouched": bool(phys_conserved) and float(phys_delta) == 0.0,
+        "ledger_virtual_summary": v_sum,
+        "ledger_check_detail": ledger_meta,
+    }
 
 
 def run_backtest_a4(
@@ -1884,6 +2772,9 @@ def run_backtest_a4(
     mode: str = "both",
     include_dual_panel: bool = True,
     max_curve_points: int = 2000,
+    raw_cfg: dict[str, Any] | None = None,
+    include_production_replay: bool = False,
+    warmup_frac: float = 0.20,
 ) -> A4BacktestResult:
     run_gap = mode in ("both", "gap-aware")
     run_cont = mode in ("both", "continuous")
@@ -1896,6 +2787,8 @@ def run_backtest_a4(
     folds: list[dict[str, Any]] = []
     phys_gap: dict[str, Any] = {}
     dp_gap: dict[str, Any] = {}
+    seq_wf: dict[str, Any] = {}
+    prod_rep: dict[str, Any] = {}
 
     if run_gap:
         overall, curve, solv_events, gap_events, sess_metrics = simulate_segment(
@@ -1993,9 +2886,24 @@ def run_backtest_a4(
         ),
     }
 
+    seq_wf = _run_sequential_walk_forward(
+        rounds,
+        cfg,
+        continuous_mode=not run_gap,
+        warmup_frac=warmup_frac,
+    )
+    if include_production_replay and raw_cfg is not None:
+        prod_rep = run_production_replay(
+            rounds,
+            raw_cfg,
+            continuous_mode=not run_gap,
+        )
+
     return A4BacktestResult(
         config=cfg.to_dict(),
         mode_requested=mode,
+        execution_mode="DRY_RUN_VIRTUAL",
+        git_commit_sha=_resolve_git_commit_sha(),
         pre_audit=pre_audit,
         runtime_continuity=continuity or {},
         physics_gap_aware=phys_gap,
@@ -2004,6 +2912,8 @@ def run_backtest_a4(
         continuous_overall=cont_overall,
         folds=folds,
         continuous_folds=cont_folds,
+        sequential_walk_forward=seq_wf,
+        production_replay=prod_rep,
         sessions=enriched_sessions,
         time_gaps=time_gaps or [],
         gap_events=gap_events,
@@ -2170,10 +3080,14 @@ def write_outputs(result: A4BacktestResult, out_dir: Path, assets_dir: Path | No
 
     payload = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "execution_mode": result.execution_mode,
+        "git_commit_sha": result.git_commit_sha,
+        "dataset_sha256": result.pre_audit.get("dataset_sha256", ""),
         "mode_requested": result.mode_requested,
         "config": result.config,
         "time_break_policy": result.time_break_policy,
         "pre_audit": result.pre_audit,
+        "data_quality_report": result.pre_audit.get("data_quality_report", {}),
         "runtime_continuity": result.runtime_continuity,
         "physics_gap_aware": result.physics_gap_aware,
         "physics_continuous": result.physics_continuous,
@@ -2181,6 +3095,9 @@ def write_outputs(result: A4BacktestResult, out_dir: Path, assets_dir: Path | No
         "continuous_overall": result.continuous_overall,
         "folds": result.folds,
         "continuous_folds": result.continuous_folds,
+        "segment_stress_folds": result.folds,
+        "sequential_walk_forward": result.sequential_walk_forward,
+        "production_replay": result.production_replay,
         "sessions": result.sessions,
         "time_gaps": result.time_gaps,
         "gap_events": result.gap_events,
@@ -2204,6 +3121,7 @@ def write_outputs(result: A4BacktestResult, out_dir: Path, assets_dir: Path | No
         "# THE COCKPIT — Strategy A4 Backtest, Continuous Stress & Continuity Report",
         "",
         f"- **Config source:** `{cfg.get('config_source')}` (hash: `{cfg.get('config_hash')}`)",
+        f"- **Execution Mode:** `{result.execution_mode}` | **Dataset SHA-256:** `{pa.get('dataset_sha256') or 'N/A'}` | **Git Commit:** `{result.git_commit_sha}`",
         f"- **Mode:** `{result.mode_requested}` | **Target:** `{cfg.get('target_mult')}` | **Entry Trigger T:** `{cfg.get('entry_cold_trigger')}` | **Max Depth M:** `{cfg.get('max_depth')}` | **Survival T+M:** `{cfg.get('total_cold_rounds_survived')}` rounds",
         f"- **Base Unit:** `{cfg.get('base_unit')}` | **Vault Lock (Net Cycle Profit):** `{cfg.get('vault_lock_ratio')}` | **Abort Active on DD:** `{cfg.get('abort_active_on_high')}` | **Gap Threshold:** `{rc.get('gap_threshold_seconds', 180.0)}s`",
         "",
@@ -2275,10 +3193,44 @@ def write_outputs(result: A4BacktestResult, out_dir: Path, assets_dir: Path | No
         md_lines += _md_dp_table("Gap-Aware Mode", result.dual_panel_gap_aware)
         md_lines += _md_dp_table("Continuous Single-Session Mode", result.dual_panel_continuous)
 
+    if result.sequential_walk_forward and result.sequential_walk_forward.get("folds"):
+        swf = result.sequential_walk_forward
+        md_lines += [
+            "",
+            f"## 7. Sequential Stateful Walk-Forward OOS ({swf.get('mode')}, warmup={swf.get('warmup_rounds')} rounds)",
+            f"- Start Total: `{swf.get('start_total', 0):,.2f}` | End Total: `{swf.get('end_total', 0):,.2f}` | OOS Net PnL: `{swf.get('total_oos_pnl', 0):+,.2f}` | Aborted: `{swf.get('aborted', False)}`",
+            "| Fold | Rounds | Carried Cold/Depth | Start Equity | End Equity | Fold PnL | Max DD | Bets (WR) | Stops | Conserved |",
+            "|---:|---|---|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        for f in swf["folds"]:
+            md_lines.append(
+                f"| {f['fold']} | {f['rounds_range']} | {f['carried_cold_streak_in']}/{f['carried_depth_in']} "
+                f"| {f['start_total']:,.2f} | {f['end_total']:,.2f} | {f['net_pnl']:+,.2f} "
+                f"| {f['max_total_drawdown']:,.2f} | {f['bets']} ({f['win_rate']:.2%}) | {f['ceiling_stops']} "
+                f"| `{f.get('double_entry_conserved', True)}` |"
+            )
+
+    if result.production_replay and result.production_replay.get("available"):
+        pr = result.production_replay
+        p1, p2, sh = pr["panel_1"], pr["panel_2"], pr["shadow_recommendations"]
+        md_lines += [
+            "",
+            "## 7b. Production-Engine Faithful Replay (DRY_RUN_VIRTUAL)",
+            f"- Reused engines: `{', '.join(pr.get('engines_reused', []))}`",
+            f"- Effective T/M: `{pr.get('effective_tm', {})}` | Virtual Capital Conserved: `{pr.get('virtual_capital_conserved')}` (delta=`{pr.get('conservation_delta')}`)",
+            f"- Combined Net PnL: `{pr.get('net_pnl', 0):+,.2f}` ({pr.get('roi_pct', 0):+.2f}%) | Max DD: `{pr.get('max_drawdown_kes', 0):,.2f}` (`{pr.get('max_drawdown_pct', 0):.2f}%`) | Peak Utilization: `{pr.get('peak_capital_utilization_pct', 0):.2f}%`",
+            "",
+            "| Bucket | Placed | Rejected | Blocked | Wins/Losses | WR | Turnover | Net PnL | ROI/Turnover % | Max Lose Run |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            f"| Panel 1 (Executed) | {p1['bets_placed']} | {p1['bets_rejected']} | {p1['capital_blocked']} | {p1['wins']}/{p1['losses']} | {p1['win_rate']:.2%} | {p1['turnover']:,.2f} | {p1['net_pnl']:+,.2f} | {p1['roi_on_turnover_pct']:+.4f}% | {p1['max_losing_streak']} |",
+            f"| Panel 2 (Executed) | {p2['bets_placed']} | {p2['bets_rejected']} | {p2['capital_blocked']} | {p2['wins']}/{p2['losses']} | {p2['win_rate']:.2%} | {p2['turnover']:,.2f} | {p2['net_pnl']:+,.2f} | {p2['roi_on_turnover_pct']:+.4f}% | {p2['max_losing_streak']} |",
+            f"| Shadow P2 (Isolated) | {sh['p2_shadow_signals']} | 0 | 0 | {sh['p2_shadow_would_win']}/{sh['p2_shadow_would_lose']} | {sh['p2_shadow_win_rate']:.2%} | N/A | {sh['p2_shadow_flat_pnl_kes']:+,.2f} (hypo) | N/A | N/A |",
+        ]
+
     if result.folds:
         md_lines += [
             "",
-            "## 7. Walk-Forward Folds (Gap-Aware)",
+            "## 7c. Independent Segment Stress Tests (Reset-Per-Segment, Gap-Aware)",
             "| Fold | Rounds | Sessions | Breaks | Resets | Net PnL | Max DD | Stops | Max Streak | Conserved |",
             "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
@@ -2487,6 +3439,8 @@ def main() -> None:
     parser.add_argument("--p2-live", action="store_true", help="Force Panel 2 active in Dual-Panel matrix")
     parser.add_argument("--p2-shadow", action="store_true", help="Force Panel 2 shadowed in Dual-Panel matrix")
     parser.add_argument("--skip-dual-panel", action="store_true", help="Skip Dual-Panel comparison matrix")
+    parser.add_argument("--production-replay", action="store_true", help="Run production-engine faithful replay (CRA, CAS, Ledger, TM, stake_policy)")
+    parser.add_argument("--warmup-frac", type=float, default=0.20, help="Warm-up fraction for sequential stateful walk-forward OOS")
     parser.add_argument("--max-curve-points", type=int, default=2000, help="Downsampled equity points saved in JSON")
     args = parser.parse_args()
 
@@ -2533,9 +3487,14 @@ def main() -> None:
         mode=mode,
         include_dual_panel=not args.skip_dual_panel,
         max_curve_points=max(100, int(args.max_curve_points)),
+        raw_cfg=raw_cfg,
+        include_production_replay=bool(args.production_replay),
+        warmup_frac=float(args.warmup_frac),
     )
     write_outputs(result, args.out_dir, assets_dir=args.assets_dir)
     print(json.dumps({
+        "execution_mode": result.execution_mode,
+        "git_commit_sha": result.git_commit_sha,
         "mode_requested": mode,
         "config_source": cfg.config_source,
         "config_hash": cfg.config_hash,
@@ -2543,6 +3502,22 @@ def main() -> None:
         "runtime_continuity": result.runtime_continuity,
         "overall": result.overall,
         "continuous_overall": result.continuous_overall,
+        "sequential_walk_forward_summary": {
+            "warmup_rounds": result.sequential_walk_forward.get("warmup_rounds", 0),
+            "total_oos_pnl": result.sequential_walk_forward.get("total_oos_pnl", 0.0),
+            "aborted": result.sequential_walk_forward.get("aborted", False),
+        },
+        "production_replay_summary": (
+            {
+                "net_pnl": result.production_replay.get("net_pnl"),
+                "virtual_capital_conserved": result.production_replay.get("virtual_capital_conserved"),
+                "panel_1": result.production_replay.get("panel_1"),
+                "panel_2": result.production_replay.get("panel_2"),
+                "shadow_recommendations": result.production_replay.get("shadow_recommendations"),
+            }
+            if result.production_replay
+            else None
+        ),
         "anomalies": (result.physics_continuous or result.physics_gap_aware).get("anomalies", {}),
     }, indent=2))
 

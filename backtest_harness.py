@@ -20,9 +20,10 @@ logger = logging.getLogger("BacktestHarness")
 class Decision:
     """What the strategy decides to execute for this round."""
     panel: int           # 1 or 2
-    action: str          # "BET" or "SKIP"
+    action: str          # "BET", "SKIP", "REJECTED", or "BLOCKED"
     stake: float
     target: float        # cashout multiplier
+    reason: str = ""
 
 
 @dataclass
@@ -72,6 +73,11 @@ class BacktestReport:
     ledger_reconciled: bool = True
     settlement_ledger: List[SettlementEntry] = field(default_factory=list)
     data_provenance: str = "caller_supplied"
+    panel_metrics: Dict[int, Dict[str, float]] = field(default_factory=dict)
+    rejected_decisions: int = 0
+    capital_blocked_decisions: int = 0
+    config_hash: str = ""
+    dataset_sha256: str = ""
 
     def summary(self) -> str:
         return (
@@ -111,11 +117,15 @@ class BacktestHarness:
         starting_bankroll: float = 5000.0,
         stop_on_bust: bool = True,
         data_provenance: str = "unspecified",
+        config_hash: str = "",
+        dataset_sha256: str = "",
     ):
         self.crashes = crashes
         self.starting_bankroll = starting_bankroll
         self.stop_on_bust = stop_on_bust
         self.data_provenance = str(data_provenance)
+        self.config_hash = str(config_hash)
+        self.dataset_sha256 = str(dataset_sha256)
 
     def run(self, strategy: Strategy) -> BacktestReport:
         strategy.reset(self.starting_bankroll)
@@ -133,6 +143,12 @@ class BacktestHarness:
         settlement_ledger: List[SettlementEntry] = []
         max_discrepancy = 0.0
         prev_bankroll = float(strategy.bankroll())
+        panel_metrics: Dict[int, Dict[str, float]] = {
+            1: {"bets_placed": 0.0, "turnover": 0.0, "rejected": 0.0, "capital_blocked": 0.0, "wins_single_panel": 0.0, "losses_single_panel": 0.0, "net_pnl_single_panel": 0.0},
+            2: {"bets_placed": 0.0, "turnover": 0.0, "rejected": 0.0, "capital_blocked": 0.0, "wins_single_panel": 0.0, "losses_single_panel": 0.0, "net_pnl_single_panel": 0.0},
+        }
+        rejected_decisions = 0
+        capital_blocked_decisions = 0
 
         for i, crash in enumerate(self.crashes):
             round_no = i + 1
@@ -140,10 +156,33 @@ class BacktestHarness:
 
             # Causal separation: decide strictly from prior history self.crashes[:i]
             decisions = strategy.decide(round_no, history) or []
-            bet_placed = any(d.action == "BET" and d.stake > 0 for d in decisions)
+            active_bets = [d for d in decisions if d.action == "BET" and d.stake > 0]
+            bet_placed = bool(active_bets)
+            for d in decisions:
+                pm = panel_metrics.setdefault(
+                    int(d.panel),
+                    {"bets_placed": 0.0, "turnover": 0.0, "rejected": 0.0, "capital_blocked": 0.0, "wins_single_panel": 0.0, "losses_single_panel": 0.0, "net_pnl_single_panel": 0.0},
+                )
+                act = str(d.action).upper()
+                if act == "BET" and d.stake > 0:
+                    pm["bets_placed"] += 1.0
+                    pm["turnover"] += float(d.stake)
+                elif act == "REJECTED":
+                    pm["rejected"] += 1.0
+                    rejected_decisions += 1
+                elif act == "BLOCKED":
+                    pm["capital_blocked"] += 1.0
+                    capital_blocked_decisions += 1
 
             # Settle outcome and record authoritative ledger entry
             round_pnl = float(strategy.settle(crash, round_no))
+            if len(active_bets) == 1:
+                pm_solo = panel_metrics[int(active_bets[0].panel)]
+                pm_solo["net_pnl_single_panel"] += round_pnl
+                if round_pnl > 1e-12:
+                    pm_solo["wins_single_panel"] += 1.0
+                elif round_pnl < -1e-12:
+                    pm_solo["losses_single_panel"] += 1.0
             bal = float(strategy.bankroll())
             discrepancy = abs((prev_bankroll + round_pnl) - bal)
             max_discrepancy = max(max_discrepancy, discrepancy)
@@ -245,4 +284,9 @@ class BacktestHarness:
             ledger_reconciled=ledger_reconciled,
             settlement_ledger=settlement_ledger,
             data_provenance=self.data_provenance,
+            panel_metrics=panel_metrics,
+            rejected_decisions=rejected_decisions,
+            capital_blocked_decisions=capital_blocked_decisions,
+            config_hash=self.config_hash,
+            dataset_sha256=self.dataset_sha256,
         )

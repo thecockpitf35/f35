@@ -203,7 +203,27 @@ def percentile(data: List[float], p: float) -> float:
 # ============================================================================
 # CONFIG LOADER (CALIBRATED TIMESCALES)
 # ============================================================================
-def load_config():
+def load_config(config_path: str | None = None):
+    if config_path:
+        import json as _json
+        from pathlib import Path as _Path
+        p = _Path(config_path)
+        if p.exists():
+            try:
+                if p.suffix.lower() == ".json":
+                    loaded = _json.loads(p.read_text(encoding="utf-8-sig"))
+                else:
+                    import yaml as _yaml
+                    loaded = _yaml.safe_load(p.read_text(encoding="utf-8-sig"))
+            except ImportError:
+                from backtest_a4 import load_config_file as _load_cfg_file
+                loaded = _load_cfg_file(p)
+            if isinstance(loaded, dict):
+                gov = dict(loaded.get("governor") or {})
+                gov.setdefault("state_path", TEST_STATE_PATH)
+                gov.setdefault("model_path", TEST_MODEL_PATH)
+                loaded["governor"] = gov
+                return loaded
     return {
         "strategy": {
             "T": 7, "M": 10, "base_stake": 1.0,

@@ -811,7 +811,7 @@ class BettingManager:
             strat_cfg = {}
             
         self.auto_bet_enabled = bot_cfg.get("auto_bet", False)
-        self.dry_run = bot_cfg.get("dry_run", False)
+        self.dry_run = bool(bot_cfg.get("dry_run", True))
         # Stake auto-scale switch (ON = proportional growth; OFF = locked config base_stake)
         self.auto_scale_stake = bool(bot_cfg.get("auto_scale_stake", True))
         self.auto_scale_max_units = int(bot_cfg.get("auto_scale_max_units", 32) or 32)
@@ -1144,10 +1144,13 @@ class BettingManager:
         # Canonical Opportunity & Metrics Architecture (v1.0)
         self.rolling_metrics = RollingMetricsEngine()
         self.oscillation_engine = OscillationEngine()
+        alerts_cfg = self.config.get("alerts") if isinstance(self.config.get("alerts"), dict) else {}
         self.opportunity_engine = OpportunityEngine(
             min_opportunity_score=0.52,
             min_confidence_cutoff=0.50,
-            circuit_breaker_misses=int(strat_cfg.get("tail_risk_breaker_misses", 6))
+            circuit_breaker_misses=int(
+                alerts_cfg.get("tail_risk_breaker_misses", strat_cfg.get("tail_risk_breaker_misses", 6))
+            )
         )
         self.last_opportunity_decision = None
 
@@ -5212,19 +5215,28 @@ class BettingManager:
         score = float(fusion.get("action_score", 0.0) or 0.0)
         veto = bool(fusion.get("veto", False))
 
-        # size mult ∈ [size_lo, 1.00] — defensive only; Markov soft 0.85 vs 1.0
+        # Enforce dampen-only lock unless precision_intelligence.allow_upsize is explicitly True
+        cfg_root = self.config if isinstance(self.config, dict) else {}
+        pi_cfg = cfg_root.get("precision_intelligence") if isinstance(cfg_root.get("precision_intelligence"), dict) else {}
+        conf_cfg = cfg_root.get("confidence") if isinstance(cfg_root.get("confidence"), dict) else {}
+        allow_upsize = bool(pi_cfg.get("allow_upsize", conf_cfg.get("allow_upsize", False)))
+        policy_max_m = float(pi_cfg.get("max_multiplier", conf_cfg.get("max_multiplier", 1.0)) or 1.0)
+        hard_size_cap = min(1.08, max(1.0, policy_max_m)) if allow_upsize else 1.0
+
+        # size mult ∈ [size_lo, hard_size_cap] — strictly <= 1.0 under dampen-only lock
         size_lo = float(prec.get("size_mult_min", 0.85) or 0.85)
-        size_hi = float(prec.get("size_mult_max", 1.00) or 1.00)
-        # Fusion default caps at 1.0; whale soft confirm may use up to 1.08
-        size_hi = min(1.08, max(1.0, size_hi)) if bool(prec.get("whale_soft_enabled", True)) else min(1.0, size_hi)
+        raw_size_hi = float(prec.get("size_mult_max", 1.00) or 1.00)
+        size_hi = min(hard_size_cap, max(size_lo, raw_size_hi))
+        if not allow_upsize:
+            size_hi = min(1.0, size_hi)
         if score <= -0.35 or p_hat < 0.42:
-            knobs["size_mult"] = max(size_lo, 0.85)
+            knobs["size_mult"] = max(size_lo, min(size_hi, 0.85))
             knobs["reasons"].append(f"size↓ p_hat={p_hat:.2f}")
         elif score >= 0.25 and p_hat >= 0.55:
             knobs["size_mult"] = min(size_hi, 1.0)
             knobs["reasons"].append(f"size=1.0 p_hat={p_hat:.2f}")
         else:
-            knobs["size_mult"] = 1.0
+            knobs["size_mult"] = min(size_hi, 1.0)
         # Phase 4: Markov soft size hint (never skips M cover)
         try:
             if getattr(self, "gap_markov", None) is not None:
@@ -5235,21 +5247,21 @@ class BettingManager:
         except Exception:
             pass
 
-        # Audit: multi-whale soft confirm — size bump only (never T override / never skip M)
+        # Multi-whale soft confirm — strictly capped at 1.0 under dampen-only lock
         try:
             if bool(prec.get("whale_soft_enabled", True)):
                 wc = int(getattr(self, "_whale_count", 0) or getattr(self, "last_whale_count", 0) or 0)
                 wmin = int(prec.get("whale_min_count", 2) or 2)
                 if wc >= wmin:
-                    wmult = float(prec.get("whale_size_mult", 1.04) or 1.04)
-                    wmult = max(1.0, min(1.08, wmult))
-                    knobs["size_mult"] = min(size_hi, max(knobs["size_mult"], wmult))
-                    # allow slight exceed of 1.0 up to size_hi if configured
-                    if wmult > 1.0 and size_hi < wmult:
-                        knobs["size_mult"] = min(1.08, max(knobs["size_mult"], wmult))
+                    raw_wmult = float(prec.get("whale_size_mult", 1.04) or 1.04)
+                    wmult = max(1.0, min(hard_size_cap, raw_wmult)) if allow_upsize else 1.0
+                    knobs["size_mult"] = min(hard_size_cap, max(knobs["size_mult"], wmult))
                     knobs["reasons"].append(f"whale×{wc} size={knobs['size_mult']:.2f}")
         except Exception:
             pass
+
+        if not allow_upsize:
+            knobs["size_mult"] = min(1.0, float(knobs["size_mult"]))
 
         # T soft delay +0/+1 only when not in active sequence (caller enforces)
         if (score <= -0.40 or p_hat < 0.40) and bool(prec.get("t_soft_delay_enabled", True)):
@@ -7151,8 +7163,11 @@ class BettingManager:
 
         base_T = max(min_t, min(max_t, 5))
         base_M = max(6, hist - base_T)
+        _bot_cfg = self.config.get("bot") if isinstance(self.config.get("bot"), dict) else {}
+        _strat_cfg = self.config.get("strategy") if isinstance(self.config.get("strategy"), dict) else {}
         base_unit = float(
-            (self.config.get("strategy") or {}).get("base_stake")
+            _strat_cfg.get("base_stake")
+            or _bot_cfg.get("start_bet_amount")
             or getattr(self, "min_stake", 1.0)
             or 1.0
         )
