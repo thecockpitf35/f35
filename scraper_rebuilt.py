@@ -723,7 +723,8 @@ class AviatorScraper:
         self._reloading = False
         self._recently_reloaded = False
         self._reload_time = None
-        self._reload_grace_period = 240.0 # High grace period for cloud environments
+        self._last_reload_completed_time = None
+        self._reload_grace_period = float(CFG.get("reload_grace_period", 55.0))
 
         # Standalone Betting Manager
         self.betting_manager = BettingManager(None, CFG)
@@ -1351,7 +1352,6 @@ class AviatorScraper:
                     continue
                 else:
                     self._recently_reloaded = False
-                    self._reload_time = None
             if self._reloading:
                 continue
                 
@@ -1373,18 +1373,21 @@ class AviatorScraper:
             no_crash_limit = float(CFG.get("no_crash_reload", 90.0))
             time_since_crash = (now - self._last_crash_time).total_seconds() if self._last_crash_time else 0.0
 
+            effective_last_activity = self._last_ws_activity
+            if self._last_crash_time and (effective_last_activity is None or self._last_crash_time > effective_last_activity):
+                effective_last_activity = self._last_crash_time
+            effective_idle = (now - effective_last_activity).total_seconds() if effective_last_activity else time_since_crash
+
             if not self.round_active:
                 # WebSocket dropped and stayed disconnected while no round is running
-                if not self.ws_connected and time_since_crash > 30.0:
-                    reasons.append(f"ws disconnected for {time_since_crash:.0f}s with no active round")
+                if not self.ws_connected and effective_idle > 30.0:
+                    reasons.append(f"ws disconnected for {effective_idle:.0f}s with no active round")
                 # No crash received for longer than configured reload threshold (e.g. 90s)
                 elif time_since_crash > no_crash_limit:
                     reasons.append(f"no crash received for {time_since_crash:.0f}s (threshold={no_crash_limit:.0f}s)")
-                # WebSocket idle for longer than threshold
-                elif self._last_ws_activity:
-                    ws_idle = (now - self._last_ws_activity).total_seconds()
-                    if ws_idle > no_crash_limit:
-                        reasons.append(f"ws stream quiet for {ws_idle:.0f}s")
+                # Neither WebSocket frames nor StripTracker crashes observed within threshold
+                elif self._last_ws_activity and effective_idle > no_crash_limit:
+                    reasons.append(f"stream quiet for {effective_idle:.0f}s (no ws frames or crashes)")
             else:
                 # Round active: watchdog check for hung browser or infinite round flight
                 stale_limit = float(CFG.get("round_stale_after", 45.0))
@@ -1440,6 +1443,7 @@ class AviatorScraper:
         self._reloading = True
         self._recently_reloaded = True
         self._reload_time = now
+        self._last_reload_completed_time = now
         logger.info("🔄 Re-initializing target environment layout...")
         try:
             if self.context is None:
@@ -1537,32 +1541,49 @@ class AviatorScraper:
                 ws_idle = (now - self._last_ws_activity).total_seconds()
             else:
                 ws_idle = SILENCE_THRESHOLD + 1.0
-                
+
+            effective_last_activity = self._last_ws_activity
+            if self._last_crash_time and (effective_last_activity is None or self._last_crash_time > effective_last_activity):
+                effective_last_activity = self._last_crash_time
+            effective_idle = (now - effective_last_activity).total_seconds() if effective_last_activity else ws_idle
+
+            last_reload_ts = self._last_reload_completed_time or self._reload_time
             self_healing_failed = False
             if self._recently_reloaded and self._reload_time:
                 time_since_reload = (now - self._reload_time).total_seconds()
                 if time_since_reload > self._reload_grace_period:
-                    if not self.ws_connected or ws_idle > 120.0:
+                    if not self.ws_connected or effective_idle > 120.0:
                         self_healing_failed = True
-                        
-            is_silent = (ws_idle > SILENCE_THRESHOLD) or (not self.ws_connected and self._reload_time and (now - self._reload_time).total_seconds() > SILENCE_THRESHOLD)
-            
+
+            is_silent = (effective_idle > SILENCE_THRESHOLD) or (
+                not self.ws_connected and last_reload_ts and (now - last_reload_ts).total_seconds() > SILENCE_THRESHOLD
+            )
+
             if is_silent or self_healing_failed:
                 if not self._last_heartbeat_alert_time or (now - self._last_heartbeat_alert_time).total_seconds() > 600.0:
                     self._last_heartbeat_alert_time = now
-                    
+
                     status_reason = "SELF-HEALING FAILED" if self_healing_failed else "CRITICAL SILENCE DETECTED"
+                    reload_str = last_reload_ts.strftime("%H:%M:%S") if last_reload_ts else "Never"
+                    footer_str = (
+                        "🔴 *Auto self-healing has failed to restore the stream!*\n"
+                        if (self_healing_failed or last_reload_ts)
+                        else "🟠 *No live rounds or WebSocket frames received recently (auto-reload has not triggered yet).*\n"
+                    )
                     alert_msg = (
                         f"🚨 *[SYSTEM HEARTBEAT ALERT]* 🚨\n\n"
                         f"⚠️ Status: *{status_reason}*\n"
                         f"• System Mode: `{self.system_mode}`\n"
                         f"• Stream Connected: *{'YES' if self.ws_connected else 'NO'}*\n"
                         f"• WebSocket Idle: *{ws_idle:.0f} seconds*\n"
-                        f"• Last Reload: *{self._reload_time.strftime('%H:%M:%S') if self._reload_time else 'Never'}*\n\n"
-                        f"🔴 *Auto self-healing has failed to restore the stream!*\n"
+                        f"• Effective Stream Idle: *{effective_idle:.0f} seconds*\n"
+                        f"• Last Reload: *{reload_str}*\n\n"
+                        f"{footer_str}"
                         f"Please trigger a manual recovery reload using the `/reload` Telegram command."
                     )
-                    logger.error(f"❌ Heartbeat alert: {status_reason}. WS idle for {ws_idle:.1f}s.")
+                    logger.error(
+                        f"❌ Heartbeat alert: {status_reason}. WS idle={ws_idle:.1f}s, effective idle={effective_idle:.1f}s."
+                    )
                     if self.betting_manager:
                         asyncio.create_task(self.betting_manager.send_telegram_alert(alert_msg))
 

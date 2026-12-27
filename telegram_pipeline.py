@@ -1259,6 +1259,13 @@ class TelegramOutboundDispatcher:
 
                 # Handle HTTP 429 non-blockingly per token
                 err_code = resp.get("error_code") if isinstance(resp, dict) else None
+                is_transport_err = bool(
+                    isinstance(resp, dict) and (err_code == 0 or resp.get("transport_error"))
+                )
+                raw_desc = str((resp or {}).get("description", "unknown_error")) if isinstance(resp, dict) else "empty_response"
+                if item.token:
+                    raw_desc = raw_desc.replace(item.token, "<REDACTED>")
+
                 if err_code == 429:
                     self.stats["rate_limited_429"] += 1
                     retry_after = float(((resp or {}).get("parameters") or {}).get("retry_after", 3.0) or 3.0)
@@ -1271,12 +1278,24 @@ class TelegramOutboundDispatcher:
                         logger.warning(f"⚠️ [TG Outbound] HTTP 429 — requeued {item.alert_type} (prio={item.priority}) for {retry_after:.1f}s cooldown.")
                         continue
 
+                if is_transport_err and item.priority <= int(OutboundPriority.HIGH) and item.attempts < 2:
+                    self._token_cooldown_until[item.token] = now_mono + 0.5
+                    self._items.append(item)
+                    self._items.sort()
+                    logger.warning(
+                        f"⚠️ [TG Outbound] Transient transport error on {item.alert_type} "
+                        f"(prio={item.priority}, attempt={item.attempts}/2): {raw_desc[:140]} — retrying."
+                    )
+                    await asyncio.sleep(0.5)
+                    continue
+
                 self.stats["errors"] += 1
                 self.last_error_ts = time.time()
-                raw_desc = str((resp or {}).get("description", "unknown_error")) if isinstance(resp, dict) else "empty_response"
-                if item.token:
-                    raw_desc = raw_desc.replace(item.token, "<REDACTED>")
                 self.last_error = f"code={err_code}: {raw_desc[:180]}"
+                logger.warning(
+                    f"❌ [TG Outbound] Delivery failed for {item.alert_type} "
+                    f"(chat={item.chat_id}, prio={item.priority}, code={err_code}, attempts={item.attempts}): {raw_desc[:180]}"
+                )
                 if item.future and not item.future.done():
                     item.future.set_result(resp)
             except asyncio.CancelledError:

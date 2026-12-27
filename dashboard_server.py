@@ -69,16 +69,23 @@ _SCRIPT_DIR = str(PROJECT_ROOT)
 
 _INTEGRITY_CACHE_LOCK = threading.Lock()
 _INTEGRITY_CACHE_TTL_SEC = float(os.getenv("F35_INTEGRITY_CACHE_TTL_SEC", "30.0"))
+_INTEGRITY_MIN_REFRESH_SEC = float(os.getenv("F35_INTEGRITY_MIN_REFRESH_SEC", "60.0"))
+_INTEGRITY_LARGE_FILE_BYTES = int(os.getenv("F35_INTEGRITY_LARGE_FILE_BYTES", str(2 * 1024 * 1024)))
+_INTEGRITY_SLOW_SCAN_SEC = float(os.getenv("F35_INTEGRITY_SLOW_SCAN_SEC", "0.5"))
 _INTEGRITY_COLD_WAIT_SEC = float(os.getenv("F35_INTEGRITY_COLD_WAIT_SEC", "0.15"))
 _INTEGRITY_CACHE_VALUE: Optional[Dict[str, Any]] = None
 _INTEGRITY_CACHE_KEY: Optional[Tuple[Any, ...]] = None
+_INTEGRITY_CACHE_SOURCE_ID: Optional[Tuple[Any, ...]] = None
 _INTEGRITY_CACHE_AT = 0.0
+_INTEGRITY_LAST_DURATION_SEC = 0.0
 _INTEGRITY_REFRESHING = False
+_INTEGRITY_REFRESH_GEN = 0
 
 
 def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None, *, wait_cold: bool = True) -> Dict[str, Any]:
     """Return authoritative SQLite <-> JSONL integrity telemetry without blocking /healthz or live SSE."""
-    global _INTEGRITY_CACHE_VALUE, _INTEGRITY_CACHE_KEY, _INTEGRITY_CACHE_AT, _INTEGRITY_REFRESHING
+    global _INTEGRITY_CACHE_VALUE, _INTEGRITY_CACHE_KEY, _INTEGRITY_CACHE_SOURCE_ID
+    global _INTEGRITY_CACHE_AT, _INTEGRITY_LAST_DURATION_SEC, _INTEGRITY_REFRESHING, _INTEGRITY_REFRESH_GEN
     if _db_manager is None:
         return {
             "status": "unavailable",
@@ -104,37 +111,73 @@ def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None, *, wait_cold:
     db_file = getattr(_db_manager, "_DB_PATH", None)
     db_wal = f"{db_file}-wal" if db_file else None
     fn_id = (id(_db_manager), id(getattr(fn, "__func__", fn)))
+    source_id: Tuple[Any, ...] = (target_path, fn_id)
+    target_sig = _file_sig(target_path)
     cache_key: Tuple[Any, ...] = (
         target_path,
         fn_id,
-        _file_sig(target_path),
+        target_sig,
         _file_sig(db_file) if db_file else None,
         _file_sig(db_wal) if db_wal else None,
     )
+    is_large_file = bool(target_sig and len(target_sig) >= 3 and int(target_sig[2] or 0) > _INTEGRITY_LARGE_FILE_BYTES)
     now_mono = time.monotonic()
     done_event: Optional[threading.Event] = None
     start_bg = False
+    refresh_gen = 0
+    serve_stale_on_change = False
 
     with _INTEGRITY_CACHE_LOCK:
+        source_changed = _INTEGRITY_CACHE_SOURCE_ID != source_id
         key_changed = _INTEGRITY_CACHE_KEY != cache_key
-        if key_changed:
+        same_source_cached = (not source_changed) and (_INTEGRITY_CACHE_VALUE is not None)
+        is_slow_or_large = is_large_file or (_INTEGRITY_LAST_DURATION_SEC > _INTEGRITY_SLOW_SCAN_SEC)
+
+        if source_changed:
             _INTEGRITY_CACHE_VALUE = None
             _INTEGRITY_CACHE_KEY = cache_key
+            _INTEGRITY_CACHE_SOURCE_ID = source_id
             _INTEGRITY_CACHE_AT = 0.0
+            _INTEGRITY_LAST_DURATION_SEC = 0.0
+        elif key_changed:
+            if same_source_cached and is_slow_or_large:
+                # Keep serving the last authoritative snapshot on large/slow datasets
+                # instead of wiping cache on every live round and triggering 100s+ scans.
+                serve_stale_on_change = True
+            else:
+                _INTEGRITY_CACHE_VALUE = None
+                _INTEGRITY_CACHE_KEY = cache_key
+                _INTEGRITY_CACHE_AT = 0.0
 
         cached = _INTEGRITY_CACHE_VALUE
-        fresh = (cached is not None) and ((now_mono - _INTEGRITY_CACHE_AT) < _INTEGRITY_CACHE_TTL_SEC)
-        if fresh:
-            return dict(cached)  # type: ignore[arg-type]
+        age_sec = now_mono - _INTEGRITY_CACHE_AT
+        if cached is not None:
+            if not key_changed and age_sec < _INTEGRITY_CACHE_TTL_SEC:
+                return dict(cached)
+            if serve_stale_on_change and age_sec < _INTEGRITY_MIN_REFRESH_SEC:
+                return dict(cached)
 
         if not _INTEGRITY_REFRESHING:
             _INTEGRITY_REFRESHING = True
+            _INTEGRITY_REFRESH_GEN += 1
+            refresh_gen = _INTEGRITY_REFRESH_GEN
             done_event = threading.Event()
             start_bg = True
+        elif cached is not None and serve_stale_on_change:
+            return dict(cached)
 
     if start_bg and done_event is not None:
-        def _bg_refresh(ev: threading.Event, path_arg: str, key_arg: Tuple[Any, ...], fn_arg: Any) -> None:
-            global _INTEGRITY_CACHE_VALUE, _INTEGRITY_CACHE_KEY, _INTEGRITY_CACHE_AT, _INTEGRITY_REFRESHING
+        def _bg_refresh(
+            ev: threading.Event,
+            path_arg: str,
+            key_arg: Tuple[Any, ...],
+            src_arg: Tuple[Any, ...],
+            gen_arg: int,
+            fn_arg: Any,
+        ) -> None:
+            global _INTEGRITY_CACHE_VALUE, _INTEGRITY_CACHE_KEY, _INTEGRITY_CACHE_SOURCE_ID
+            global _INTEGRITY_CACHE_AT, _INTEGRITY_LAST_DURATION_SEC, _INTEGRITY_REFRESHING
+            t0 = time.monotonic()
             try:
                 res = fn_arg(jsonl_path=path_arg)
                 if not isinstance(res, dict):
@@ -156,16 +199,19 @@ def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None, *, wait_cold:
                     "parity_status": "error",
                 }
             finally:
+                elapsed = max(0.0, time.monotonic() - t0)
                 with _INTEGRITY_CACHE_LOCK:
-                    if _INTEGRITY_CACHE_KEY == key_arg:
+                    if _INTEGRITY_CACHE_SOURCE_ID == src_arg and gen_arg == _INTEGRITY_REFRESH_GEN:
                         _INTEGRITY_CACHE_VALUE = dict(res)
+                        _INTEGRITY_CACHE_KEY = key_arg
                         _INTEGRITY_CACHE_AT = time.monotonic()
+                        _INTEGRITY_LAST_DURATION_SEC = elapsed
                     _INTEGRITY_REFRESHING = False
                 ev.set()
 
         t = threading.Thread(
             target=_bg_refresh,
-            args=(done_event, target_path, cache_key, fn),
+            args=(done_event, target_path, cache_key, source_id, refresh_gen, fn),
             name="f35-integrity-refresh",
             daemon=True,
         )
@@ -174,8 +220,9 @@ def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None, *, wait_cold:
             done_event.wait(timeout=_INTEGRITY_COLD_WAIT_SEC)
 
     with _INTEGRITY_CACHE_LOCK:
-        if _INTEGRITY_CACHE_KEY == cache_key and _INTEGRITY_CACHE_VALUE is not None:
-            return dict(_INTEGRITY_CACHE_VALUE)
+        if _INTEGRITY_CACHE_VALUE is not None and _INTEGRITY_CACHE_SOURCE_ID == source_id:
+            if _INTEGRITY_CACHE_KEY == cache_key or is_large_file or (_INTEGRITY_LAST_DURATION_SEC > _INTEGRITY_SLOW_SCAN_SEC):
+                return dict(_INTEGRITY_CACHE_VALUE)
         return {
             "status": "indexing",
             "source_of_truth": "sqlite_db_manager",

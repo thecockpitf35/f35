@@ -5248,18 +5248,82 @@ server = app.server
 install_auth(server, service_name="analytics", dashboard_port=int(os.environ.get("F35_DASH_PORT", "5000")))
 
 
+_DB_INTEGRITY_LOCK = threading.Lock()
+_DB_INTEGRITY_TTL_SEC = float(os.environ.get("F35_CHART_INTEGRITY_TTL_SEC", "60.0"))
+_DB_INTEGRITY_COLD_WAIT_SEC = float(os.environ.get("F35_CHART_INTEGRITY_COLD_WAIT_SEC", "0.15"))
+_DB_INTEGRITY_CACHE: Optional[Dict[str, Any]] = None
+_DB_INTEGRITY_CACHE_AT = 0.0
+_DB_INTEGRITY_REFRESHING = False
+
+
 def _get_db_integrity_snapshot() -> Dict[str, Any]:
-    try:
-        import db_manager as _dbm
-        return _dbm.get_integrity_status(jsonl_path=str(rounds_path()))
-    except Exception as exc:
+    global _DB_INTEGRITY_CACHE, _DB_INTEGRITY_CACHE_AT, _DB_INTEGRITY_REFRESHING
+    now_mono = time.monotonic()
+    done_event: Optional[threading.Event] = None
+    start_bg = False
+
+    with _DB_INTEGRITY_LOCK:
+        cached = _DB_INTEGRITY_CACHE
+        if cached is not None and (now_mono - _DB_INTEGRITY_CACHE_AT) < _DB_INTEGRITY_TTL_SEC:
+            return dict(cached)
+        if not _DB_INTEGRITY_REFRESHING:
+            _DB_INTEGRITY_REFRESHING = True
+            done_event = threading.Event()
+            start_bg = True
+
+    if start_bg and done_event is not None:
+        target_path = str(rounds_path())
+
+        def _bg_integrity(ev: threading.Event, path_arg: str) -> None:
+            global _DB_INTEGRITY_CACHE, _DB_INTEGRITY_CACHE_AT, _DB_INTEGRITY_REFRESHING
+            try:
+                import db_manager as _dbm
+                res = _dbm.get_integrity_status(jsonl_path=path_arg)
+                if not isinstance(res, dict):
+                    res = {
+                        "status": "unavailable",
+                        "source_of_truth": "sqlite_db_manager",
+                        "error": "invalid_integrity_response",
+                        "canonical_rounds": 0,
+                        "db_jsonl_in_sync": False,
+                        "parity_status": "unavailable",
+                    }
+            except Exception as exc:
+                res = {
+                    "status": "unavailable",
+                    "source_of_truth": "sqlite_db_manager",
+                    "error": str(exc),
+                    "canonical_rounds": 0,
+                    "db_jsonl_in_sync": False,
+                    "parity_status": "unavailable",
+                }
+            finally:
+                with _DB_INTEGRITY_LOCK:
+                    _DB_INTEGRITY_CACHE = dict(res)
+                    _DB_INTEGRITY_CACHE_AT = time.monotonic()
+                    _DB_INTEGRITY_REFRESHING = False
+                ev.set()
+
+        t = threading.Thread(
+            target=_bg_integrity,
+            args=(done_event, target_path),
+            name="chartpro995-integrity-refresh",
+            daemon=True,
+        )
+        t.start()
+        if cached is None and _DB_INTEGRITY_COLD_WAIT_SEC > 0:
+            done_event.wait(timeout=_DB_INTEGRITY_COLD_WAIT_SEC)
+
+    with _DB_INTEGRITY_LOCK:
+        if _DB_INTEGRITY_CACHE is not None:
+            return dict(_DB_INTEGRITY_CACHE)
         return {
-            "status": "unavailable",
+            "status": "indexing",
             "source_of_truth": "sqlite_db_manager",
-            "error": str(exc),
             "canonical_rounds": 0,
             "db_jsonl_in_sync": False,
-            "parity_status": "unavailable",
+            "parity_status": "indexing",
+            "indexing": True,
         }
 
 

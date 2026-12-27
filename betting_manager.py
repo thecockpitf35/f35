@@ -3527,6 +3527,16 @@ class BettingManager:
         except Exception as e:
             logger.debug(f"Background balance reconciliation note: {e}")
 
+    async def _update_balance_bounded(self, timeout: float = 2.5):
+        """Best-effort balance refresh for Telegram commands so browser stalls never hang replies."""
+        try:
+            return await asyncio.wait_for(self.update_balance(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.debug(f"Telegram command balance refresh timed out after {timeout:.1f}s; using cached balance.")
+        except Exception as exc:
+            logger.debug(f"Telegram command balance refresh skipped: {exc}")
+        return self.dry_run_balance if self.dry_run else (self.current_balance or self.settled_balance)
+
     async def update_balance(self, new_bal_override: Optional[float] = None):
         """
         Retrieves the latest balance and updates tracking.
@@ -14373,6 +14383,8 @@ class BettingManager:
                             pipeline.journal.advance_offset(token, offset)
                         except Exception:
                             pass
+                    await asyncio.sleep(0.25)
+                    continue
 
                 elif not updates or not updates.get("ok"):
                     desc = _redact_telegram_secret((updates or {}).get("description", "empty response"), token)
@@ -15622,7 +15634,7 @@ class BettingManager:
                 f"  • `/backtest` - Manually trigger backtest sweep over recent SQLite crash history"
             )
         elif command == "/health":
-            await self.update_balance()
+            await self._update_balance_bounded()
             h_data = self.get_health_status_data()
             mem_mb = h_data.get("memory_usage_mb", 0.0)
             mem_lim = h_data.get("memory_limit_mb", 1200.0)
@@ -15645,10 +15657,9 @@ class BettingManager:
                 f"• *Session Profit:* `{self.engine.profit:+.2f} KES`"
             )
         elif command == "/status":
-            await self.update_balance()
+            await self._update_balance_bounded()
             response_text = self.get_telemetry_status_markdown("Remote Status Check")
         elif command == "/stats":
-            await self.update_balance()
             response_text = self.get_stats_report_markdown()
         elif command in ("/summary", "/daily_summary"):
             summary = db_manager.get_performance_summary(days=1)
@@ -17827,7 +17838,7 @@ class BettingManager:
             )
 
         elif command in ("/forecast", "/profit_roadmap", "/time_to_profit", "/scaling_guide", "/roadmap"):
-            await self.update_balance()
+            await self._update_balance_bounded()
             target_p = None
             if args:
                 try:
@@ -17837,7 +17848,7 @@ class BettingManager:
             response_text = self.get_profit_time_forecast_report(target_profit=target_p)
 
         elif command in ("/balance_audit", "/balance_health", "/delta_audit", "/flows"):
-            await self.update_balance()
+            await self._update_balance_bounded()
             cur_bal = self.dry_run_balance if self.dry_run else (self.current_balance or 0.0)
             last_chk = getattr(self, "_last_checked_balance", cur_bal)
             exp_delta = getattr(self, "_expected_betting_delta_since_check", 0.0)
