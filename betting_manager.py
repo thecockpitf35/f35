@@ -38,7 +38,14 @@ from profit_cushion import ProfitCushion
 from capital_reservation import CapitalReservation
 from regime_t_targets import RegimeTTargets
 from stake_policy import finalise_stake_int, floor_kes_int
-from execution_adapter import verify_exact_dom_stake
+from execution_adapter import ExecutionAdapter, OrderState, verify_exact_dom_stake
+from capital_authorization import CRADowngradePolicy, CapitalAuthorizationService
+from bet_lifecycle_ledger import BetLifecycleLedger, LifecycleStatus
+from round_event_processor import RoundEventProcessor, build_event_id as _build_round_event_id
+from boxcar_recovery_engine import BoxcarRecoveryEngine
+from heavy_tail_engine import HeavyTailEngine
+from pbdrm_shadow_engine import PBDRMShadowEngine
+from system_health_monitor import DiagnosticSeverity, SystemHealthMonitor
 try:
     import yaml
 except ImportError:
@@ -1216,6 +1223,10 @@ class BettingManager:
             logger.error(f"💉 [Injector] Failed to initialize FinalStakeInjector: {e}")
             self.injector = None
 
+        # P0 unified authorities + strictly shadow-gated research/health stack
+        self._p0_initialized = False
+        self._ensure_p0_authorities()
+
         # ── Phase 0–3 intelligence stack (spell + fusion + online learning) ──
         # Additive only: AGM owns sequences; CRA owns capital veto.
         self.spell_engine = None
@@ -1737,8 +1748,8 @@ class BettingManager:
         base = max(1.0, float(doubling_stake or start_stake or 1.0))
         bal = max(0.0, float(balance or 0.0))
 
-        # 2.00x net ≈ stake; base recovers sequence DD; +R recovers P2 losses
-        full_clear = float(math.ceil(base + R))
+        # 2.00x net ≈ stake; base recovers sequence DD; +R recovers P2 losses (canonical ROUND_DOWN floor)
+        full_clear = float(max(1, floor_kes_int(base + R)))
 
         remaining_after_loss = max(0, M - step - 1)
         depth_factor = (2 ** (remaining_after_loss + 1)) - 1
@@ -3989,18 +4000,135 @@ class BettingManager:
         """Deprecated: Replaced by centralized round-end settlement and implied ledger."""
         pass
 
-    async def execute_bet(self, panel_index: int, stake: float) -> bool:
-        """
-        Executes a bet on the given panel with the specified stake.
-        Steps:
-        1. Find bet amount input spinner.
-        2. Enter the stake amount.
-        3. Click the "BET" button.
+    def _ensure_p0_authorities(self) -> None:
+        """Lazily initialize durable P0 authorities & strictly shadow-gated engines."""
+        if getattr(self, "_p0_initialized", False) and getattr(self, "exec_adapter", None) is not None:
+            return
+        try:
+            _cfg = getattr(self, "config", None) or {}
+            _ddir = str(data_dir(_cfg))
+        except Exception:
+            _ddir = "."
+        _p0_dir = os.path.join(_ddir, "p0_state")
 
-        FIXED: No redundant ensure_fresh_panels; retry once on detachment.
+        if getattr(self, "capital_auth", None) is None:
+            self.capital_auth = CapitalAuthorizationService(
+                reserve_floor_kes=5.0,
+                minimum_stake_kes=max(1, int(getattr(self, "min_stake", 1) or 1)),
+                p2_downgrade_policy=CRADowngradePolicy.HALT,
+                state_path=os.path.join(_p0_dir, "capital_auth.json"),
+            )
+        if getattr(self, "bet_ledger", None) is None:
+            _opening = getattr(self, "opening_balance", None) or getattr(self, "dry_run_balance", 0.0) or 0.0
+            self.bet_ledger = BetLifecycleLedger(
+                starting_equity=_opening,
+                state_path=os.path.join(_p0_dir, "bet_lifecycle_ledger.json"),
+            )
+        if getattr(self, "exec_adapter", None) is None:
+            self.exec_adapter = ExecutionAdapter(
+                state_path=os.path.join(_p0_dir, "execution_adapter.json"),
+            )
+        if getattr(self, "round_processor", None) is None:
+            self.round_processor = RoundEventProcessor(
+                state_path=os.path.join(_p0_dir, "round_event_processor.json"),
+            )
+        if getattr(self, "health_monitor", None) is None:
+            self.health_monitor = SystemHealthMonitor(
+                log_path=os.path.join(_p0_dir, "diagnostic_events.jsonl"),
+            )
+        if getattr(self, "boxcar_engine", None) is None:
+            self.boxcar_engine = BoxcarRecoveryEngine()
+        if getattr(self, "heavy_tail_engine", None) is None:
+            self.heavy_tail_engine = HeavyTailEngine()
+        if getattr(self, "pbdrm_shadow", None) is None:
+            self.pbdrm_shadow = PBDRMShadowEngine()
+
+        # Sync restored UNKNOWN panel locks immediately (fail-closed across restarts)
+        self._p1_unknown_order = bool(self.exec_adapter.has_unknown_order("P1")) or bool(getattr(self, "_p1_unknown_order", False))
+        self._p2_unknown_order = bool(self.exec_adapter.has_unknown_order("P2")) or bool(getattr(self, "_p2_unknown_order", False))
+        if not hasattr(self, "_active_p1_event_id"):
+            self._active_p1_event_id = None
+        if not hasattr(self, "_active_p2_event_id"):
+            self._active_p2_event_id = None
+        if not hasattr(self, "_active_p1_order_id"):
+            self._active_p1_order_id = None
+        if not hasattr(self, "_active_p2_order_id"):
+            self._active_p2_order_id = None
+        if not hasattr(self, "_last_exec_outcome"):
+            self._last_exec_outcome = "IDLE"
+        if not hasattr(self, "_last_exec_order_id"):
+            self._last_exec_order_id = ""
+        self._p0_initialized = True
+
+    def get_unified_runtime_status(self) -> dict:
+        """Read-only status snapshot of P0 authorities, shadow engines, and health."""
+        self._ensure_p0_authorities()
+        try:
+            cons_ok, cons_diff, cons_detail = self.bet_ledger.verify_conservation()
+        except Exception as e:
+            cons_ok, cons_diff, cons_detail = False, None, {"error": str(e)}
+        rp_status = self.round_processor.get_status()
+        exec_status = self.exec_adapter.get_status()
+        unknown_n = len(exec_status.get("unknown_orders", []))
+        health = self.health_monitor.evaluate(
+            unknown_orders=unknown_n,
+            conservation_ok=cons_ok,
+            retryable_rounds=int(rp_status.get("status_counts", {}).get("FAILED_RETRYABLE", 0) or 0),
+            quarantined_rounds=int(rp_status.get("total_quarantined", 0) or 0),
+        )
+        return {
+            "health": health,
+            "capital_auth": self.capital_auth.snapshot(),
+            "execution_adapter": exec_status,
+            "round_processor": rp_status,
+            "ledger_conservation": {
+                "ok": cons_ok,
+                "discrepancy": str(cons_diff) if cons_diff is not None else None,
+                "detail": cons_detail,
+            },
+            "shadow_engines": {
+                "boxcar_recovery": self.boxcar_engine.get_status(),
+                "heavy_tail": self.heavy_tail_engine.get_status(),
+                "pbdrm_shadow": self.pbdrm_shadow.get_status(),
+            },
+        }
+
+    def _emit_diag(self, severity: DiagnosticSeverity, component: str, code: str, message: str, *, round_no=None, panel_id=None) -> None:
+        try:
+            self._ensure_p0_authorities()
+            self.health_monitor.record(severity, component, code, message, round_no=round_no, panel_id=panel_id)
+        except Exception:
+            logger.debug(f"[{component}:{code}] {message}")
+
+    async def execute_bet(self, panel_index: int, stake: float, *, order_id: str = "") -> bool:
         """
+        Reconciliation-first bet execution wrapper (P0).
+        NEVER retries after an execution exception or ambiguous click — transitions
+        to durable UNKNOWN and blocks subsequent orders on that panel until reconciled.
+        """
+        self._ensure_p0_authorities()
+        panel_id = "P1" if panel_index == 0 else "P2"
+        self._last_exec_outcome = "REJECTED"
+
         if self.is_profit_target_locked or self.is_stop_loss_locked or not getattr(self.engine, "session_active", True):
             logger.info(f"🛡️ [Session Locked] Refusing to place bet on panel #{panel_index + 1}: {self.session_lock_reason or 'Session is locked'}")
+            return False
+
+        # P0 F05: Durable UNKNOWN-order lock check BEFORE touching DOM
+        if (panel_index == 0 and getattr(self, "_p1_unknown_order", False)) or (
+            panel_index != 0 and getattr(self, "_p2_unknown_order", False)
+        ):
+            msg = f"Panel {panel_id} blocked by unresolved UNKNOWN order — reconcile before next entry."
+            logger.error(f"🛑 [UNKNOWN LOCK] {msg}")
+            self._last_exec_outcome = "UNKNOWN"
+            self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "PANEL_UNKNOWN_LOCK", msg, panel_id=panel_id)
+            return False
+
+        can_prep, prep_why = self.exec_adapter.can_prepare(panel_id)
+        if not can_prep:
+            logger.error(f"🛑 [EXECUTION ADAPTER LOCK] Panel {panel_id} cannot prepare new order: {prep_why}")
+            self._last_exec_outcome = "UNKNOWN" if "UNKNOWN" in prep_why else "REJECTED"
+            self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "ADAPTER_PREPARE_BLOCKED", prep_why, panel_id=panel_id)
             return False
 
         if len(self.panels) <= panel_index:
@@ -4008,31 +4136,48 @@ class BettingManager:
             return False
 
         try:
-            return await self._execute_bet_internal(panel_index, stake)
+            return await self._execute_bet_internal(panel_index, stake, order_id=order_id)
         except Exception as e:
-            err_str = str(e).lower()
-            if "detached" in err_str or "context" in err_str or "target closed" in err_str:
-                logger.warning(f"⚠️ Detached frame/element during execute_bet: {e}. Retrying with fresh panels...")
-                await self.ensure_fresh_panels(force_verify=True)
-                if len(self.panels) > panel_index:
-                    try:
-                        return await self._execute_bet_internal(panel_index, stake)
-                    except Exception as retry_err:
-                        logger.error(f"❌ Retry execute_bet failed: {retry_err}")
+            # P0 F04: NEVER retry _execute_bet_internal after an exception — a click may have landed!
+            active_oid = getattr(self, "_last_exec_order_id", "") or order_id
+            rec = self.exec_adapter.get_order(active_oid) if active_oid else None
+            if rec is not None and rec.state == OrderState.SUBMITTING:
+                self.exec_adapter.mark_outcome(active_oid, OrderState.UNKNOWN, f"EXCEPTION_POST_CLICK: {e}")
+                if panel_index == 0:
+                    self._p1_unknown_order = True
+                else:
+                    self._p2_unknown_order = True
+                self._last_exec_outcome = "UNKNOWN"
+                self._emit_diag(
+                    DiagnosticSeverity.LEVEL_3_CRITICAL,
+                    "execution",
+                    "EXCEPTION_POST_CLICK_UNKNOWN",
+                    f"Order {active_oid} marked UNKNOWN after post-click exception (NO RETRY): {e}",
+                    panel_id=panel_id,
+                )
+            elif rec is not None and rec.state == OrderState.PREPARED:
+                self.exec_adapter.mark_outcome(active_oid, OrderState.REJECTED, f"EXCEPTION_PRE_CLICK: {e}")
+                self._last_exec_outcome = "REJECTED"
+                self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "execution", "EXCEPTION_PRE_CLICK", str(e), panel_id=panel_id)
             else:
                 self.log_error("execute_bet", "EXCEPTION", str(e), panel_index, stake)
+                self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "execution", "EXCEPTION", str(e), panel_id=panel_id)
             return False
 
-    async def _execute_bet_internal(self, panel_index: int, stake: float) -> bool:
+    async def _execute_bet_internal(self, panel_index: int, stake: float, *, order_id: str = "") -> bool:
+        self._ensure_p0_authorities()
+        panel_id = "P1" if panel_index == 0 else "P2"
         if self.is_profit_target_locked or self.is_stop_loss_locked or not getattr(self.engine, "session_active", True):
             logger.info(f"🛡️ [Session Locked] Refusing to place bet on panel #{panel_index + 1}: {self.session_lock_reason or 'Session is locked'}")
+            self._last_exec_outcome = "REJECTED"
             return False
 
         if len(self.panels) <= panel_index:
             logger.warning(f"⚠️ Panel index {panel_index} out of bounds during bet execution. Available panels: {len(self.panels)}")
+            self._last_exec_outcome = "REJECTED"
             return False
-            
-        # Canonical P0 stake policy: WHOLE KES floored DOWN (never math.ceil / never inflate)
+
+        # Canonical P0 stake policy: WHOLE KES floored DOWN (never inflate)
         _exec_approval = finalise_stake_int(
             stake,
             (),
@@ -4041,12 +4186,18 @@ class BettingManager:
         if not _exec_approval.approved:
             logger.warning(f"🛡️ [Stake Policy] Refusing bet on panel #{panel_index + 1}: {_exec_approval.reason} (proposed={stake})")
             self.log_error("execute_bet", "STAKE_POLICY_REJECTED", _exec_approval.reason, panel_index, stake)
+            self._last_exec_outcome = "REJECTED"
             return False
         stake_int = _exec_approval.approved_int
         actual_stake = float(stake_int)
         stake = actual_stake
         stake_str = str(stake_int)
-            
+
+        rno_cur = int(getattr(self, "current_round_no", 0) or 0) + 1
+        oid = str(order_id or f"ord_{panel_id}_{rno_cur}_{int(time.time() * 1000)}")
+        self.exec_adapter.prepare(oid, panel_id, rno_cur, stake_int)
+        self._last_exec_order_id = oid
+
         panel = self.panels[panel_index]
         # 1. Input stake amount
         spinners = await panel.query_selector_all("app-spinner, .spinner")
@@ -4056,6 +4207,7 @@ class BettingManager:
         else:
             stake_input = await panel.query_selector("input")
 
+        verified_dom_val = ""
         if stake_input:
             current_val = ""
             try:
@@ -4065,17 +4217,19 @@ class BettingManager:
 
             _cur_ok, _, _ = verify_exact_dom_stake(current_val, stake_int)
             is_already_set = _cur_ok
-            
+
             if not is_already_set:
                 logger.info(f"💵 Inputting stake amount: {stake_str} KES (was '{current_val}') on panel #{panel_index + 1}...")
                 await self._set_input_field_value(stake_input, stake_str, target_val=float(stake_int))
-                
+
                 # Exact numeric DOM stake verification (P0): rejects underfill, overfill, missing & unparseable readbacks.
                 try:
                     final_val = await stake_input.input_value()
                 except Exception as read_err:
                     logger.error(f"🚨 [DOM VERIFICATION ABORT] Failed to read stake input on panel #{panel_index + 1}: {read_err}")
                     self.log_error("execute_bet", "STAKE_READBACK_ERROR", str(read_err), panel_index, stake)
+                    self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"STAKE_READBACK_ERROR: {read_err}")
+                    self._last_exec_outcome = "REJECTED"
                     return False
                 _dom_ok, _dom_num, _dom_reason = verify_exact_dom_stake(final_val, stake_int)
                 if not _dom_ok:
@@ -4084,20 +4238,28 @@ class BettingManager:
                         f"({_dom_reason}). Aborting bet placement."
                     )
                     self.log_error("execute_bet", "STAKE_CORRUPTION_ABORT", f"{_dom_reason} (dom={final_val!r})", panel_index, stake)
+                    self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"{_dom_reason} (dom={final_val!r})")
+                    self._last_exec_outcome = "REJECTED"
                     return False
+                verified_dom_val = final_val
                 logger.info(f"⚡ Verified EXACT stake input on panel #{panel_index + 1}: '{final_val.strip()}' == {stake_str} KES")
             else:
+                verified_dom_val = current_val
                 logger.info(f"💵 Stake on panel #{panel_index + 1} is already set to '{current_val.strip()}' (exact match {stake_str} KES). Skipping input.")
         else:
             self.log_error("execute_bet", "INPUT_MISSING", "Could not find stake input field", panel_index, stake)
+            self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, "INPUT_MISSING")
+            self._last_exec_outcome = "REJECTED"
             return False
 
-        # 2. Click the "BET" button
+        # 2. Click the "BET" button (single click ONLY — no fallback second click)
         state, btn = await self.get_button_state_and_el(panel_index)
         if state == "BET" and btn:
             stake_str = f"{stake:.2f}"
             if self.dry_run:
                 logger.info(f"🛡️ [DRY RUN] Simulation mode: Would click 'BET' button on panel #{panel_index + 1} with {stake_str} KES.")
+                self.exec_adapter.mark_outcome(oid, OrderState.RECONCILED, "DRY_RUN_SIMULATED_ONLY")
+                self._last_exec_outcome = "SIMULATED_PLACED"
                 sim_bal_str = f"{self.dry_run_balance:.2f} KES"
                 alert_msg = (
                     f"🧪 *[DRY RUN] Bet Simulated* on Panel #{panel_index + 1}\n"
@@ -4111,14 +4273,42 @@ class BettingManager:
                 _live_ok, _live_reason = self.can_execute_live_order(panel_index=panel_index, stake=stake)
                 if not _live_ok:
                     self.log_error("execute_bet", "LIVE_GATE_BLOCKED", _live_reason, panel_index, stake)
+                    self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"LIVE_GATE_BLOCKED: {_live_reason}")
+                    self._last_exec_outcome = "REJECTED"
                     return False
-                logger.info(f"🚀 CLICKING 'BET' BUTTON on panel #{panel_index + 1} with {stake_str} KES!")
+
+                # Persist SUBMITTING with click_count=1 BEFORE physical click (fail-closed crash safety, F04/F09)
+                sub_ok, sub_why = self.exec_adapter.verify_and_begin_submit(oid, verified_dom_val)
+                if not sub_ok:
+                    self.log_error("execute_bet", "PRE_SUBMIT_VERIFY_FAILED", sub_why, panel_index, stake)
+                    self._last_exec_outcome = "REJECTED"
+                    return False
+
+                logger.info(f"🚀 CLICKING 'BET' BUTTON on panel #{panel_index + 1} with {stake_str} KES! (order={oid})")
                 try:
                     await btn.click(timeout=1500, force=True, no_wait_after=True)
                 except Exception as click_err:
-                    logger.warning(f"⚠️ Direct click on BET button failed: {click_err}. Trying standard click fallback...")
-                    await btn.click(timeout=2000, no_wait_after=True)
-                
+                    # P0 F04: Single click attempt ONLY — exception after submit enters durable UNKNOWN!
+                    logger.error(
+                        f"🚨 [NO FALLBACK CLICK] Direct click raised on {panel_id} order {oid}: {click_err}. "
+                        f"Marking UNKNOWN for reconciliation (suppressing duplicate click)."
+                    )
+                    self.exec_adapter.mark_outcome(oid, OrderState.UNKNOWN, f"CLICK_EXCEPTION: {click_err}")
+                    if panel_index == 0:
+                        self._p1_unknown_order = True
+                    else:
+                        self._p2_unknown_order = True
+                    self._last_exec_outcome = "UNKNOWN"
+                    self.log_error("execute_bet", "CLICK_EXCEPTION_UNKNOWN", str(click_err), panel_index, stake)
+                    self._emit_diag(
+                        DiagnosticSeverity.LEVEL_3_CRITICAL,
+                        "execution",
+                        "CLICK_EXCEPTION_UNKNOWN",
+                        f"Order {oid} UNKNOWN after click exception: {click_err}",
+                        panel_id=panel_id,
+                    )
+                    return False
+
                 # 1st Polling Phase: Wait up to 0.6s (4 x 0.15s) for state to change to CANCEL or CASHOUT
                 success = False
                 new_state = "BET"
@@ -4128,31 +4318,46 @@ class BettingManager:
                     if new_state in ("CANCEL", "CASHOUT"):
                         success = True
                         break
-                
+
                 # Reconciliation-first rule (P0): NEVER blindly click BET a second time after an ambiguous click.
                 if not success:
                     logger.warning(
                         f"⚠️ [NO BLIND RETRY] Button state did not transition to CANCEL/CASHOUT after click "
-                        f"(got {new_state}). Marking order UNKNOWN for reconciliation — suppressing duplicate click."
+                        f"(got {new_state}). Marking order {oid} UNKNOWN for reconciliation — suppressing duplicate click."
                     )
+                    self.exec_adapter.mark_outcome(oid, OrderState.UNKNOWN, f"AMBIGUOUS_POST_CLICK_STATE({new_state})")
                     if panel_index == 0:
                         self._p1_unknown_order = True
                     else:
                         self._p2_unknown_order = True
+                    self._last_exec_outcome = "UNKNOWN"
                     self.log_error("execute_bet", "STATE_UNKNOWN_RECONCILE", f"Post-click state ambiguous: {new_state} (no blind retry)", panel_index, stake)
+                    self._emit_diag(
+                        DiagnosticSeverity.LEVEL_3_CRITICAL,
+                        "execution",
+                        "POST_CLICK_UNKNOWN",
+                        f"Order {oid} ambiguous state={new_state}",
+                        panel_id=panel_id,
+                    )
                     alert_msg = f"⚠️ *Bet Placement UNKNOWN (No Blind Retry)* on Panel #{panel_index + 1} (got {new_state}) — reconcile before next entry!"
                     asyncio.create_task(self.send_telegram_alert(alert_msg))
                 else:
+                    self.exec_adapter.mark_outcome(oid, OrderState.ACCEPTED, f"DOM_STATE_{new_state}")
                     if panel_index == 0:
                         self._p1_unknown_order = False
                     else:
                         self._p2_unknown_order = False
-                    logger.info(f"✅ Bet placed successfully on panel #{panel_index + 1} for stake {stake:.2f} KES.")
+                    self._last_exec_outcome = "ACCEPTED"
+                    logger.info(f"✅ Bet placed successfully on panel #{panel_index + 1} for stake {stake:.2f} KES (order={oid}).")
                 return success
         elif state == "CANCEL":
+            self.exec_adapter.mark_outcome(oid, OrderState.ACCEPTED, "ALREADY_CANCEL_STATE")
+            self._last_exec_outcome = "ACCEPTED"
             logger.info(f"ℹ️ Bet already placed on panel #{panel_index + 1} (button is in CANCEL state).")
             return True
         else:
+            self.exec_adapter.mark_outcome(oid, OrderState.REJECTED, f"INVALID_BUTTON_STATE({state})")
+            self._last_exec_outcome = "REJECTED"
             self.log_error("execute_bet", "INVALID_BUTTON_STATE", f"Bet button is in invalid state to place bet: {state}", panel_index, stake)
             alert_msg = f"⚠️ *Bet Placement Blocked* on Panel #{panel_index + 1} (button is in invalid state: {state})!"
             asyncio.create_task(self.send_telegram_alert(alert_msg))
@@ -7358,19 +7563,25 @@ class BettingManager:
         stake: float,
         *,
         other_panel_reserved: float = 0.0,
+        panel_id: str = "P1",
+        reservation_id: str = "",
+        commit_reservation: bool = False,
     ) -> Tuple[str, float, str]:
         """
         Absolute last gate before physical execution (shared identically by P1 & P2).
-        Enforces canonical Decimal ROUND_DOWN whole-KES floor rounding via stake_policy.
+        Enforces canonical Decimal ROUND_DOWN whole-KES floor rounding via
+        CapitalAuthorizationService (including active + UNKNOWN reservations).
         No downstream module is allowed to bypass this.
         """
         if signal != "BET":
             return signal, 0.0, self._tag_reason("FINAL_NON_BET", "non-BET signal")
 
+        self._ensure_p0_authorities()
         balance = self._get_authoritative_balance()
         reserved = max(0.0, float(other_panel_reserved or 0.0))
-        absolute_max = max(0.0, balance - 5.0 - reserved)
-        named_limits = {"balance_reserve_ceiling": absolute_max}
+        cra_blocked = False
+        cra_downgraded = False
+        cra_max = None
 
         cra = getattr(self, "last_capital_risk_decision", None)
         if cra is not None:
@@ -7391,28 +7602,37 @@ class BettingManager:
                     return "WAIT", 0.0, self._tag_reason(
                         code, f"CRA permitted max stake is 0.00 ({cra.reason})"
                     )
-                named_limits["cra_max_stake"] = max(0.0, float(cra.max_stake) - reserved)
+                cra_max = max(0.0, float(cra.max_stake) - reserved)
+                cra_downgraded = bool(cra_max < float(stake or 0.0))
 
-        min_req = max(1, int(getattr(self, "min_stake", 1) or 1))
-        approval = finalise_stake_int(
-            stake,
-            (),
-            named_limits=named_limits,
-            minimum_kes=min_req,
+        # Subtract explicit other_panel_reserved only when not already held in capital_auth
+        held_total = float(self.capital_auth.total_reserved)
+        effective_bal = max(0.0, balance - max(0.0, reserved - held_total))
+        rid = str(reservation_id or f"gate_{panel_id}_{int(time.time() * 1000)}")
+        self.capital_auth.minimum_stake_kes = max(1, int(getattr(self, "min_stake", 1) or 1))
+        auth = self.capital_auth.authorize_panel(
+            reservation_id=rid,
+            panel_id=panel_id,
+            proposed_base=stake,
+            authoritative_balance=effective_bal,
+            cra_max_stake=cra_max,
+            cra_blocked=cra_blocked,
+            cra_downgraded=cra_downgraded if str(panel_id).upper() == "P2" else False,
+            commit_reservation=commit_reservation,
         )
-        if not approval.approved:
-            code = "FINAL_BELOW_MIN_STAKE" if "BELOW_MIN" in approval.reason else "FINAL_INVALID_STAKE"
+        if not auth.approved:
+            code = "FINAL_BELOW_MIN_STAKE" if "BELOW_MIN" in auth.reason else "FINAL_INVALID_STAKE"
             return "WAIT", 0.0, self._tag_reason(
-                code, f"Stake rejected ({approval.reason}; binding={approval.binding_limit_name}:{approval.binding_ceiling})"
+                code, f"Stake rejected ({auth.reason}; binding={auth.binding_limit_name}:{auth.binding_ceiling})"
             )
 
-        if float(approval.approved_int) < float(stake or 0.0):
+        if float(auth.approved_int) < float(stake or 0.0):
             logger.info(
                 f"🛡️ [Final Execution Gate] Stake floored/capped: "
-                f"{stake:.2f} -> {approval.approved_int} KES (binding={approval.binding_limit_name})"
+                f"{stake:.2f} -> {auth.approved_int} KES (binding={auth.binding_limit_name})"
             )
 
-        return "BET", float(approval.approved_int), self._tag_reason("FINAL_AUTHORIZED", "authorized")
+        return "BET", float(auth.approved_int), self._tag_reason("FINAL_AUTHORIZED", "authorized")
 
     def _persist_decision_snapshot(self, snapshot: Optional[DecisionSnapshot] = None):
         """Persists the complete immutable decision state for forensic audit and replay."""
@@ -7601,6 +7821,20 @@ class BettingManager:
                         _ev_key = ""
                 if _ev_key and getattr(self, "_in_flight_round_event_ids", None) is not None:
                     self._in_flight_round_event_ids.discard(_ev_key)
+                try:
+                    self._ensure_p0_authorities()
+                    _rp_eid = getattr(self, "_current_rp_event_id", None)
+                    if _rp_eid:
+                        self.round_processor.fail(_rp_eid, repr(proc_err))
+                    self._emit_diag(
+                        DiagnosticSeverity.LEVEL_2_DEGRADED,
+                        "round_end",
+                        "ROUND_END_EXCEPTION",
+                        f"round={round_no} crash={crash_val} err={proc_err}",
+                        round_no=round_no,
+                    )
+                except Exception:
+                    pass
                 logger.error(
                     f"⚠️ [RoundEnd] _process_round_end failed for #{round_no} "
                     f"(crash={crash_val}): {proc_err}",
@@ -7613,6 +7847,7 @@ class BettingManager:
         self, crash_val: float, round_no: int, player_count=None, total_win=None,
         round_event_id: Optional[str] = None, round_timestamp: Optional[str] = None,
     ):
+        self._ensure_p0_authorities()
         # Prefer a stable event identity because provider round numbers can repeat.
         event_key = str(round_event_id or "").strip()
         if not event_key and round_timestamp:
@@ -7637,7 +7872,6 @@ class BettingManager:
                 round_no, previous_round_no,
             )
             return
-        # Do NOT mark processed or advance durable watermark until round processing completes (P0).
         in_flight_event_ids = getattr(self, "_in_flight_round_event_ids", None)
         if in_flight_event_ids is None:
             in_flight_event_ids = set()
@@ -7645,6 +7879,17 @@ class BettingManager:
         if event_key and event_key in in_flight_event_ids:
             logger.warning("[Deduplication] Round event %s is currently in-flight; skipping concurrent duplicate.", event_key)
             return
+        # P0 F03: Persist durable PROCESSING record BEFORE running handler side effects!
+        _rp_admit, _rp_rec, _rp_why = self.round_processor.begin(
+            round_no,
+            crash_val,
+            round_event_id=round_event_id,
+            round_timestamp=round_timestamp,
+        )
+        if not _rp_admit:
+            logger.warning("[RoundEventProcessor] Skipping round #%s: %s", round_no, _rp_why)
+            return
+        self._current_rp_event_id = _rp_rec.event_id
         if event_key:
             in_flight_event_ids.add(event_key)
         # Detect forward round-number gaps without disturbing active bet sequences.
@@ -8029,12 +8274,30 @@ class BettingManager:
             except Exception:
                 pass
 
+            # P0 F02/F06/F07: Settle active P1 ledger entry ONLY if ACCEPTED (never UNKNOWN/SIMULATED_PLACED)
+            try:
+                _p1_eid = getattr(self, "_active_p1_event_id", None)
+                _p1_oid = getattr(self, "_active_p1_order_id", None)
+                if _p1_eid and not getattr(self, "_p1_unknown_order", False):
+                    _applied, _pnl_d = self.bet_ledger.settle(
+                        _p1_eid, won=bool(won), payout_multiplier=2.0, note=f"round_{round_no}"
+                    )
+                    if _applied:
+                        self.capital_auth.release(_p1_eid)
+                        if _p1_oid:
+                            self.exec_adapter.mark_outcome(_p1_oid, OrderState.SETTLED, f"round_{round_no}_{'WIN' if won else 'LOSS'}")
+                        self._active_p1_event_id = None
+                        self._active_p1_order_id = None
+            except Exception as _p1_settle_err:
+                self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "P1_ledger", "SETTLE_ERROR", str(_p1_settle_err), round_no=round_no, panel_id="P1")
+
             self.last_signal = "WAIT"
             self.last_stake = 0.0
             self.last_base_stake = 0.0
             self.last_injection_stake = 0.0
             self.real_bet_placed_in_current_round = False
-            self._p1_bet_active = False
+            if not getattr(self, "_p1_unknown_order", False):
+                self._p1_bet_active = False
         else:
             # No committed place this process — do not invent outcomes or settle logs
             self.real_bet_placed_in_current_round = False
@@ -8172,11 +8435,30 @@ class BettingManager:
             except Exception as traj_err:
                 logger.debug(f"Capital trajectory update note: {traj_err}")
 
-        # Clear in-flight flags
-        self._pending_p1_stake = 0.0
-        self._pending_p2_stake = 0.0
-        self._p1_bet_active = False
-        self._p2_bet_active = False
+        # Clear in-flight flags ONLY for panels without unresolved UNKNOWN orders (P0 F05)
+        if not getattr(self, "_p1_unknown_order", False):
+            self._pending_p1_stake = 0.0
+            self._p1_bet_active = False
+        if not getattr(self, "_p2_unknown_order", False):
+            _p2_eid = getattr(self, "_active_p2_event_id", None)
+            _p2_oid = getattr(self, "_active_p2_order_id", None)
+            if _p2_eid:
+                try:
+                    _p2_entry = self.bet_ledger.get_entry(_p2_eid)
+                    if _p2_entry and _p2_entry.placement_status == LifecycleStatus.ACCEPTED:
+                        _p2_t = float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
+                        _p2_won = float(crash_val) >= _p2_t
+                        _ap2, _ = self.bet_ledger.settle(_p2_eid, won=_p2_won, payout_multiplier=_p2_t, note=f"round_{round_no}")
+                        if _ap2:
+                            self.capital_auth.release(_p2_eid)
+                            if _p2_oid:
+                                self.exec_adapter.mark_outcome(_p2_oid, OrderState.SETTLED, f"round_{round_no}_{'WIN' if _p2_won else 'LOSS'}")
+                            self._active_p2_event_id = None
+                            self._active_p2_order_id = None
+                except Exception as _p2_settle_err:
+                    self._emit_diag(DiagnosticSeverity.LEVEL_2_DEGRADED, "P2_ledger", "SETTLE_ERROR", str(_p2_settle_err), round_no=round_no, panel_id="P2")
+            self._pending_p2_stake = 0.0
+            self._p2_bet_active = False
         self._round_in_progress = False
 
         # --- Send Primary Bet Outcome Telegram Alert ---
@@ -9282,9 +9564,9 @@ class BettingManager:
             doubling_stake = round(actual_start * (2 ** self.engine.martingale_step), 2)
             seq_drawdown = getattr(self.engine, "active_seq_drawdown", 0.0)
             target_p = getattr(self.engine, "active_seq_target_profit", max(1.0, float(self.engine.base_unit)))
-            # Recovery floor: guarantee bet at least covers accumulated sequence drawdown plus target profit
-            min_recovery_floor = float(math.ceil(seq_drawdown + max(1.0, target_p / 2.0)))
-            full_recovery_stake = float(math.ceil(seq_drawdown + max(1.0, target_p)))
+            # Recovery floor: canonical ROUND_DOWN whole-KES floor (never math.ceil)
+            min_recovery_floor = float(max(1, floor_kes_int(seq_drawdown + max(1.0, target_p / 2.0))))
+            full_recovery_stake = float(max(1, floor_kes_int(seq_drawdown + max(1.0, target_p))))
             nominal_step_stake = max(doubling_stake, full_recovery_stake)
             expected_step_stake = nominal_step_stake
 
@@ -9313,7 +9595,7 @@ class BettingManager:
                     seq_drawdown = self.engine.active_seq_drawdown
                     expected_step_stake = float(_rec["new_stake"])
                     nominal_step_stake = expected_step_stake
-                    min_recovery_floor = float(math.ceil(seq_drawdown + max(1.0, target_p / 2.0)))
+                    min_recovery_floor = float(max(1, floor_kes_int(seq_drawdown + max(1.0, target_p / 2.0))))
                     full_recovery_stake = float(_rec.get("full_clear_stake", expected_step_stake))
                     reason += f" | P2Rec +{absorbed_rec:.0f} KES [{_rec.get('reason','')}]"
                     logger.info(
@@ -9387,7 +9669,7 @@ class BettingManager:
                         old_stk = expected_step_stake
                         soft_stake = max(min_recovery_floor, round(expected_step_stake * soft_mult, 2))
                         if float(self.engine.base_unit).is_integer():
-                            soft_stake = float(max(int(min_recovery_floor), int(math.ceil(soft_stake))))
+                            soft_stake = float(max(int(min_recovery_floor), floor_kes_int(soft_stake)))
                         expected_step_stake = soft_stake
                         reason += f" | SoftDouble {soft_mult:.2f}x (p={seq_rec.get('probability', 0.0):.2f}, n={seq_rec.get('samples', 0)})"
                         logger.info(f"🧠 [Sequential Pattern Intelligence] Applied Soft-Doubling ({soft_mult:.2f}x): stake {old_stk}->{expected_step_stake} KES (Floor={min_recovery_floor} KES)")
@@ -10801,12 +11083,36 @@ class BettingManager:
         async def run_primary_task():
             nonlocal p1_placed, primary_action, primary_stake
             if primary_action == "BET":
-                # Final Execution Gate: absolute last safety barrier
+                self._ensure_p0_authorities()
+                _p1_rid = f"P1_r{int(round_no) + 1}_{int(time.time() * 1000)}"
+                # P0 F05: Refuse to prepare/place P1 while an unresolved UNKNOWN order exists
+                _p1_can, _p1_why = self.exec_adapter.can_prepare("P1")
+                if getattr(self, "_p1_unknown_order", False) or not _p1_can:
+                    logger.error(f"🛑 [P1 UNKNOWN LOCK] Retaining prior state & blocking new P1 bet: {_p1_why}")
+                    self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "P1", "UNKNOWN_LOCK_HOLD", _p1_why, round_no=round_no + 1, panel_id="P1")
+                    return
+
+                _p1_entry = self.bet_ledger.propose(
+                    round_id=int(round_no) + 1,
+                    panel_id="P1",
+                    strategy_id="AGM_PRIMARY",
+                    proposed_base=primary_stake,
+                    proposed_injection=float(getattr(self, "last_injection_stake", 0.0) or 0.0),
+                    target_multiplier=2.0,
+                    event_id=_p1_rid,
+                )
+                # Final Execution Gate: absolute last safety barrier + durable reservation
                 gate_sig, gate_stake, gate_reason = self._final_execution_gate(
-                    primary_action, primary_stake
+                    primary_action,
+                    primary_stake,
+                    panel_id="P1",
+                    reservation_id=_p1_rid,
+                    commit_reservation=True,
                 )
                 if gate_sig != "BET":
                     logger.info(f"⏸️ [FINAL EXECUTION GATE] Physical bet suppressed: {gate_reason}")
+                    self.bet_ledger.authorize(_p1_entry.event_id, approved_combined_int=0, reason=gate_reason)
+                    self.capital_auth.release(_p1_rid)
                     # P0 FIX: Clear all pending P1 state & roll back pre-committed injection so Round N+1 cannot phantom-settle!
                     self.real_bet_placed_in_current_round = False
                     p1_placed = False
@@ -10828,10 +11134,26 @@ class BettingManager:
                             pass
                     return
                 primary_stake = gate_stake
+                self.bet_ledger.authorize(
+                    _p1_entry.event_id,
+                    approved_combined_int=int(primary_stake),
+                    actual_injection_int=int(floor_kes_int(getattr(self, "last_injection_stake", 0.0) or 0.0)),
+                    reason=gate_reason,
+                )
+                self.bet_ledger.reserve(_p1_entry.event_id, "capital_auth_reserved")
+                self.bet_ledger.mark_submitted(_p1_entry.event_id, int(primary_stake), f"order={_p1_rid}")
 
                 logger.info(f"🎯 Placer: Signal is BET! Initiating bet execution for stake {primary_stake:.2f} KES on panel #1...")
-                success = await self.execute_bet(0, primary_stake)
+                success = await self.execute_bet(0, primary_stake, order_id=_p1_rid)
+                _exec_out = str(getattr(self, "_last_exec_outcome", "REJECTED"))
                 if success:
+                    if self.dry_run or _exec_out == "SIMULATED_PLACED":
+                        self.bet_ledger.mark_simulated(_p1_entry.event_id, int(primary_stake), "dry_run_p1")
+                        self.capital_auth.release(_p1_rid)
+                    else:
+                        self.bet_ledger.mark_placement(_p1_entry.event_id, LifecycleStatus.ACCEPTED, "confirmed_dom")
+                        self._active_p1_event_id = _p1_entry.event_id
+                        self._active_p1_order_id = _p1_rid
                     logger.info("✅ Bet placed successfully on panel #1!")
                     self.real_bet_placed_in_current_round = True
                     p1_placed = True
@@ -10855,8 +11177,28 @@ class BettingManager:
                         )
                     except Exception as db_err:
                         logger.error(f"Failed to record primary bet into SQLite: {db_err}")
+                elif _exec_out == "UNKNOWN" or getattr(self, "_p1_unknown_order", False):
+                    # P0 F05: Retain pending stake, reservation, order ID, and injector pending_bet until reconciled!
+                    logger.error(
+                        f"🧊 [P1 UNKNOWN PRESERVED] Retaining pending stake={primary_stake:.2f}, "
+                        f"order={_p1_rid}, capital reservation, and injector state until manual reconcile."
+                    )
+                    self.bet_ledger.mark_placement(_p1_entry.event_id, LifecycleStatus.UNKNOWN, "ambiguous_click_retained")
+                    self.capital_auth.mark_unknown(_p1_rid, "ambiguous_p1_click")
+                    self._active_p1_event_id = _p1_entry.event_id
+                    self._active_p1_order_id = _p1_rid
+                    self._p1_bet_active = True
+                    self._pending_p1_stake = float(primary_stake)
+                    self.last_signal = "UNKNOWN_RECONCILE"
+                    if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
+                        try:
+                            self.injector.settle("unknown", bet_id=self.injector.pending_bet.bet_id)
+                        except Exception:
+                            pass
                 else:
-                    logger.error("❌ Failed to place bet on panel #1.")
+                    logger.error("❌ Failed to place bet on panel #1 (explicitly rejected pre-click).")
+                    self.bet_ledger.mark_placement(_p1_entry.event_id, LifecycleStatus.REJECTED, "execution_rejected")
+                    self.capital_auth.release(_p1_rid)
                     self.real_bet_placed_in_current_round = False
                     p1_placed = False
                     self._p1_bet_active = False
@@ -10871,10 +11213,10 @@ class BettingManager:
                             max(0.0, float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0) - _dd_delta), 2
                         )
                         self._pending_inj_drawdown_delta = 0.0
-                    # Roll back the pre-committed injection when the physical bet fails
+                    # Roll back the pre-committed injection ONLY on explicit rejection (never UNKNOWN)
                     if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
                         try:
-                            self.injector.abort_sequence("Execution failed on panel #1")
+                            self.injector.abort_sequence("Execution explicitly rejected on panel #1")
                         except Exception:
                             pass
             elif primary_action == "CANCEL":
@@ -10888,6 +11230,23 @@ class BettingManager:
         async def run_secondary_task():
             nonlocal p2_placed, target_to_configure, secondary_stake
             if secondary_action == "BET":
+                self._ensure_p0_authorities()
+                _p2_rid = f"P2_r{int(round_no) + 1}_{int(time.time() * 1000)}"
+                # P0 F05: Refuse P2 entry while an unresolved UNKNOWN order exists
+                _p2_can, _p2_why = self.exec_adapter.can_prepare("P2")
+                if getattr(self, "_p2_unknown_order", False) or not _p2_can:
+                    logger.error(f"🛑 [P2 UNKNOWN LOCK] Blocking new P2 bet: {_p2_why}")
+                    self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "P2", "UNKNOWN_LOCK_HOLD", _p2_why, round_no=round_no + 1, panel_id="P2")
+                    return
+
+                _p2_entry = self.bet_ledger.propose(
+                    round_id=int(round_no) + 1,
+                    panel_id="P2",
+                    strategy_id="P2_COMPOUND",
+                    proposed_base=secondary_stake,
+                    target_multiplier=float(self.sec_target_multiplier) if self.sec_state == "WAITING_BET_1" else 2.00,
+                    event_id=_p2_rid,
+                )
                 # P0 FIX: Panel 2 MUST pass the identical last-mile Final Execution Gate,
                 # accounting for P1's committed stake so P1 + P2 never double-spend capital.
                 _p1_reserved = float(primary_stake) if p1_placed else 0.0
@@ -10895,9 +11254,14 @@ class BettingManager:
                     secondary_action,
                     secondary_stake,
                     other_panel_reserved=_p1_reserved,
+                    panel_id="P2",
+                    reservation_id=_p2_rid,
+                    commit_reservation=True,
                 )
                 if _p2_gate_sig != "BET":
                     logger.info(f"⏸️ [FINAL EXECUTION GATE P2] Secondary bet suppressed: {_p2_gate_reason}")
+                    self.bet_ledger.authorize(_p2_entry.event_id, approved_combined_int=0, reason=_p2_gate_reason)
+                    self.capital_auth.release(_p2_rid)
                     p2_placed = False
                     self._p2_bet_active = False
                     self._pending_p2_stake = 0.0
@@ -10905,14 +11269,16 @@ class BettingManager:
                     return
                 secondary_stake = _p2_gate_stake
                 self.sec_current_stake = secondary_stake
+                self.bet_ledger.authorize(_p2_entry.event_id, approved_combined_int=int(secondary_stake), reason=_p2_gate_reason)
+                self.bet_ledger.reserve(_p2_entry.event_id, "capital_auth_reserved")
 
                 if len(self.panels) < 2:
                     logger.info("🔍 Locating panels to ensure panel #2 is available...")
                     await self.find_betting_panels()
-                    
+
                 if len(self.panels) >= 2:
                     target_to_configure = float(self.sec_target_multiplier) if self.sec_state == "WAITING_BET_1" else 2.00
-                    
+
                     # Adaptive Auto Cash Out configuration: Reconfigures when multiplier target changes
                     if getattr(self, "sec_configured_multiplier", None) != target_to_configure or not getattr(self, "auto_cashout_configured_sec", False):
                         logger.info(f"⚙️ Configuring secondary betting panel Auto Cash Out to {target_to_configure:.2f}x...")
@@ -10926,12 +11292,23 @@ class BettingManager:
                                 logger.info("🧪 [P2 SIM] Skipping cashout config failure in dry-run — continuing.")
                                 self.sec_configured_multiplier = target_to_configure
                             else:
+                                self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.REJECTED, "cashout_config_failed")
+                                self.capital_auth.release(_p2_rid)
                                 self.sec_state = "IDLE"
                                 return
-                    
+
+                    self.bet_ledger.mark_submitted(_p2_entry.event_id, int(secondary_stake), f"order={_p2_rid}")
                     logger.info(f"🚀 Placing secondary panel bet of {secondary_stake:.2f} KES on panel #2 (Target: {target_to_configure:.2f}x)...")
-                    sec_ok = await self.execute_bet(1, secondary_stake)
+                    sec_ok = await self.execute_bet(1, secondary_stake, order_id=_p2_rid)
+                    _sec_out = str(getattr(self, "_last_exec_outcome", "REJECTED"))
                     if sec_ok:
+                        if self.dry_run or _sec_out == "SIMULATED_PLACED":
+                            self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_p2")
+                            self.capital_auth.release(_p2_rid)
+                        else:
+                            self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.ACCEPTED, "confirmed_dom")
+                            self._active_p2_event_id = _p2_entry.event_id
+                            self._active_p2_order_id = _p2_rid
                         logger.info(f"✅ Secondary panel bet placed successfully at target {target_to_configure:.2f}x!")
                         p2_placed = True
                         self._p2_bet_active = True
@@ -10968,9 +11345,19 @@ class BettingManager:
                         elif self.sec_state == "COMPOUNDING":
                             self.sec_state = "COMPOUNDING_PENDING"
                             self.sec_bet_round_no = round_no + 1
+                    elif _sec_out == "UNKNOWN" or getattr(self, "_p2_unknown_order", False):
+                        logger.error(f"🧊 [P2 UNKNOWN PRESERVED] Retaining stake={secondary_stake:.2f}, order={_p2_rid} until reconcile.")
+                        self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.UNKNOWN, "ambiguous_p2_click_retained")
+                        self.capital_auth.mark_unknown(_p2_rid, "ambiguous_p2_click")
+                        self._active_p2_event_id = _p2_entry.event_id
+                        self._active_p2_order_id = _p2_rid
+                        self._p2_bet_active = True
+                        self._pending_p2_stake = secondary_stake
                     else:
                         if self.dry_run:
-                            logger.info("🧪 [P2 SIM] execute_bet returned False — booking simulated secondary placement.")
+                            logger.info("🧪 [P2 SIM] execute_bet returned False in dry-run — booking SIMULATED_PLACED (never ACCEPTED).")
+                            self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_fallback_sim")
+                            self.capital_auth.release(_p2_rid)
                             p2_placed = True
                             self._p2_bet_active = True
                             self._pending_p2_stake = secondary_stake
@@ -10986,6 +11373,8 @@ class BettingManager:
                                 self.sec_bet_round_no = round_no + 1
                         else:
                             logger.error("❌ Failed to place secondary panel bet.")
+                            self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.REJECTED, "execution_rejected")
+                            self.capital_auth.release(_p2_rid)
                             p2_placed = False
                             self._p2_bet_active = False
                             self._pending_p2_stake = 0.0
@@ -10994,12 +11383,14 @@ class BettingManager:
                             else:
                                 self.sec_state = "FAILED"
                 else:
-                    # Dry-run / sim: panels may be missing in DOM — still book the P2 bet so compounding works
+                    # Dry-run / sim: panels may be missing in DOM — mark explicitly SIMULATED_PLACED (never ACCEPTED)
                     if self.dry_run or not self.auto_bet_enabled:
                         logger.info(
-                            f"🧪 [P2 SIM] Panels < 2 on screen — simulating secondary bet "
+                            f"🧪 [P2 SIM] Panels < 2 on screen — booking SIMULATED_PLACED "
                             f"{secondary_stake:.2f} KES (state={self.sec_state})"
                         )
+                        self.bet_ledger.mark_simulated(_p2_entry.event_id, int(secondary_stake), "dry_run_panels_missing")
+                        self.capital_auth.release(_p2_rid)
                         p2_placed = True
                         self._p2_bet_active = True
                         self._pending_p2_stake = secondary_stake
@@ -11015,6 +11406,8 @@ class BettingManager:
                             self.sec_bet_round_no = round_no + 1
                     else:
                         logger.warning("⚠️ Cannot place secondary bet: Less than 2 panels available on screen.")
+                        self.bet_ledger.mark_placement(_p2_entry.event_id, LifecycleStatus.REJECTED, "panels_missing")
+                        self.capital_auth.release(_p2_rid)
                         p2_placed = False
                         self._p2_bet_active = False
                         self._pending_p2_stake = 0.0
@@ -11146,7 +11539,28 @@ class BettingManager:
         # Re-synchronize sequence contract lifecycle
         self._sync_sequence_contract()
 
-        # P0 FIX: Advance durable watermark & mark event PROCESSED ONLY after round pipeline succeeds!
+        # P0 F10: Update strictly read-only / shadow-gated research engines (zero execution authority)
+        _player_ctx = {
+            "player_count": player_count,
+            "total_win": total_win,
+        }
+        for _eng_name, _fn in (
+            ("boxcar_engine", lambda: self.boxcar_engine.update(round_no, crash_val)),
+            ("heavy_tail_engine", lambda: self.heavy_tail_engine.update(round_no, crash_val)),
+            ("pbdrm_shadow", lambda: self.pbdrm_shadow.update(round_no, crash_val, player_context=_player_ctx)),
+        ):
+            try:
+                _fn()
+            except Exception as _sh_err:
+                self._emit_diag(
+                    DiagnosticSeverity.LEVEL_2_DEGRADED,
+                    _eng_name,
+                    "SHADOW_UPDATE_FAILED",
+                    str(_sh_err),
+                    round_no=round_no,
+                )
+
+        # P0 F03: Advance durable watermark & mark event PROCESSED ONLY after round pipeline succeeds!
         self._last_processed_round_no = round_no
         self._last_processed_round_event_id = event_key or None
         if event_key:
@@ -11155,6 +11569,10 @@ class BettingManager:
                 processed_event_ids.pop(next(iter(processed_event_ids)))
             if getattr(self, "_in_flight_round_event_ids", None) is not None:
                 self._in_flight_round_event_ids.discard(event_key)
+        _rp_eid_done = getattr(self, "_current_rp_event_id", None)
+        if _rp_eid_done:
+            self.round_processor.commit(_rp_eid_done)
+            self._current_rp_event_id = None
 
         # Update Live Telemetry for UI Monitor asynchronously
         asyncio.create_task(self.monitor_ui_state())

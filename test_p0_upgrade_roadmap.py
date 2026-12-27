@@ -35,10 +35,15 @@ from capital_authorization import (
     CapitalAuthorizationService,
 )
 from bet_lifecycle_ledger import BetLifecycleLedger, LifecycleStatus
+import json
 from round_event_processor import (
     RoundEventProcessor,
     RoundEventStatus,
 )
+from boxcar_recovery_engine import BoxcarRecoveryEngine
+from heavy_tail_engine import HeavyTailEngine
+from pbdrm_shadow_engine import PBDRMShadowEngine
+from system_health_monitor import DiagnosticSeverity, SystemHealthMonitor
 
 
 class TestStakePolicyP0(unittest.TestCase):
@@ -260,13 +265,23 @@ class TestBetLifecycleLedgerP0(unittest.TestCase):
             self.assertFalse(ok2)
             self.assertEqual(pnl2, Decimal("0"))
 
-            # Unknown order must NOT settle before reconciliation
+            # Unknown order must NOT settle or reconcile before explicit resolve_unknown()
             e_unk = led.propose(round_id=102, panel_id="P1", strategy_id="AGM", proposed_base="5")
             led.authorize(e_unk.event_id, approved_combined_int=5)
+            led.reserve(e_unk.event_id)
             led.mark_submitted(e_unk.event_id, 5)
             led.mark_placement(e_unk.event_id, LifecycleStatus.UNKNOWN)
             ok_u, _ = led.settle(e_unk.event_id, won=False)
             self.assertFalse(ok_u)
+            with self.assertRaises(ValueError):
+                led.reconcile(e_unk.event_id, "must not bypass resolve_unknown")
+
+            # Simulated P2 dry-run order must NEVER settle
+            e_sim = led.propose(round_id=103, panel_id="P2", strategy_id="P2_COMPOUND", proposed_base="10")
+            led.authorize(e_sim.event_id, approved_combined_int=10)
+            led.mark_simulated(e_sim.event_id, 10, "dry_run")
+            ok_s, _ = led.settle(e_sim.event_id, won=True)
+            self.assertFalse(ok_s)
 
             # Restart recovery & exact conservation check
             led2 = BetLifecycleLedger("0", state_path=path)
@@ -275,6 +290,13 @@ class TestBetLifecycleLedgerP0(unittest.TestCase):
             self.assertEqual(diff, Decimal("0.00"))
             self.assertEqual(led2.ending_equity, Decimal("1010.00"))
             self.assertEqual(len(led2.get_unknown_orders()), 1)
+
+            # Explicit resolve_unknown -> ACCEPTED -> SETTLED works cleanly
+            led2.resolve_unknown(e_unk.event_id, accepted=True, evidence="sportpesa_bet_history_id_99")
+            ok_res, pnl_res = led2.settle(e_unk.event_id, won=False)
+            self.assertTrue(ok_res)
+            self.assertEqual(pnl_res, Decimal("-5.00"))
+            self.assertEqual(led2.ending_equity, Decimal("1005.00"))
 
 
 class TestRoundEventProcessorP0(unittest.TestCase):
@@ -356,6 +378,177 @@ class TestBettingManagerP0Wiring(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertNotIn("ROUND_HALF_UP", m.group(0))
         self.assertIn("ROUND_DOWN", m.group(0))
+
+    def test_zero_executable_math_ceil_in_betting_manager_f08(self):
+        bad_lines = []
+        for idx, line in enumerate(self.src.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            code_part = line.split("#", 1)[0]
+            if "math.ceil(" in code_part:
+                bad_lines.append((idx, stripped))
+        self.assertEqual(bad_lines, [], f"Found executable math.ceil calls: {bad_lines}")
+
+    def test_no_detached_retry_or_fallback_click_f04(self):
+        m_wrap = re.search(r"async def execute_bet\(.*?(?=\n    async def _execute_bet_internal)", self.src, re.S)
+        self.assertIsNotNone(m_wrap)
+        wrap_code = "\n".join(ln for ln in m_wrap.group(0).splitlines() if not ln.strip().startswith("#"))
+        self.assertNotIn("Retrying with fresh panels", wrap_code)
+        self.assertEqual(wrap_code.count("await self._execute_bet_internal"), 1)
+
+        m_int = re.search(r"async def _execute_bet_internal\(.*?(?=\n    async def cancel_pending_bet)", self.src, re.S)
+        self.assertIsNotNone(m_int)
+        int_code = "\n".join(ln for ln in m_int.group(0).splitlines() if not ln.strip().startswith("#"))
+        self.assertEqual(int_code.count("await btn.click("), 1, "Fallback second btn.click() must not exist!")
+        self.assertIn("verify_and_begin_submit", int_code)
+
+    def test_unknown_order_lock_enforced_and_state_retained_f05(self):
+        self.assertIn("_p1_unknown_order", self.src)
+        self.assertIn("PANEL_UNKNOWN_LOCK", self.src)
+        self.assertIn("P1 UNKNOWN PRESERVED", self.src)
+        self.assertIn("P2 UNKNOWN PRESERVED", self.src)
+        self.assertIn("exec_adapter.can_prepare", self.src)
+
+    def test_p0_and_shadow_engines_wired_into_betting_manager(self):
+        for symbol in (
+            "CapitalAuthorizationService",
+            "BetLifecycleLedger",
+            "ExecutionAdapter",
+            "RoundEventProcessor",
+            "BoxcarRecoveryEngine",
+            "HeavyTailEngine",
+            "PBDRMShadowEngine",
+            "SystemHealthMonitor",
+            "SIMULATED_PLACED",
+            "get_unified_runtime_status",
+        ):
+            self.assertIn(symbol, self.src, f"Expected {symbol} wired into betting_manager.py")
+
+
+class TestDefectClosuresF01F03F09(unittest.TestCase):
+    def test_f01_duplicate_reservation_rejected_and_persisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "cap.json")
+            svc = CapitalAuthorizationService(reserve_floor_kes="5.00", state_path=p)
+            r1 = svc.authorize_panel(reservation_id="dup_1", panel_id="P1", proposed_base="10", authoritative_balance="50")
+            self.assertTrue(r1.approved)
+            # Duplicate reservation_id MUST be rejected, never silently overwritten
+            r_dup = svc.authorize_panel(reservation_id="dup_1", panel_id="P1", proposed_base="20", authoritative_balance="50")
+            self.assertFalse(r_dup.approved)
+            self.assertIn("DUPLICATE_RESERVATION_ID", r_dup.reason)
+            self.assertEqual(svc.get_reservation("dup_1"), Decimal("10"))
+            # Restart persistence
+            svc.mark_unknown("dup_1", "click_uncertain")
+            svc2 = CapitalAuthorizationService(reserve_floor_kes="5.00", state_path=p)
+            self.assertEqual(svc2.get_reservation("dup_1"), Decimal("10"))
+            self.assertIn("dup_1", svc2.list_reservations(state="UNKNOWN"))
+
+    def test_f03_round_processor_persists_processing_before_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "rep.json")
+            rp = RoundEventProcessor(state_path=p)
+            ok, rec, why = rp.begin(500, 2.15, round_event_id="ev_500")
+            self.assertTrue(ok)
+            self.assertEqual(why, "ADMITTED")
+            # Inspect disk IMMEDIATELY before commit() -> must contain PROCESSING!
+            with open(p, "r", encoding="utf-8") as fh:
+                disk = json.load(fh)
+            statuses = {e["event_id"]: e["status"] for e in disk["events"]}
+            self.assertEqual(statuses.get("ev_500"), "PROCESSING")
+            self.assertIsNone(disk["last_committed_round_no"])
+            # Simulated crash restart promotes PROCESSING -> FAILED_RETRYABLE (watermark untouched)
+            rp2 = RoundEventProcessor(state_path=p)
+            self.assertIsNone(rp2.last_committed_round_no)
+            self.assertEqual(len(rp2.get_retryable()), 1)
+            ok2, rec2, why2 = rp2.begin(500, 2.15, round_event_id="ev_500")
+            self.assertTrue(ok2)
+            self.assertEqual(why2, "REPLAY_ADMITTED")
+            rp2.commit(rec2.event_id)
+            self.assertEqual(rp2.last_committed_round_no, 500)
+
+    def test_f09_execution_adapter_persists_and_promotes_submitting_on_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "exec.json")
+            ad = ExecutionAdapter(state_path=p)
+            ad.prepare("ord_crash", "P1", 700, 15)
+            ok, _ = ad.verify_and_begin_submit("ord_crash", "15.00")
+            self.assertTrue(ok)
+            # Simulate hard crash mid-click before outcome is recorded
+            ad2 = ExecutionAdapter(state_path=p)
+            rec = ad2.get_order("ord_crash")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.state, OrderState.UNKNOWN)
+            can_p, why_p = ad2.can_prepare("P1")
+            self.assertFalse(can_p)
+            self.assertIn("UNKNOWN", why_p)
+
+    def test_injector_actual_injection_stake_used_for_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inj = FinalStakeInjector(
+                config={"enabled": True, "min_balance_required": 100, "max_injection_bets": 3},
+                state_path=os.path.join(tmp, "inj2.json"),
+            )
+            inj.sequence_allocated_reserve = Decimal("30")
+            inj.state = InjectorState.ARMED
+            bid = inj.commit_injection(Decimal("5"), Decimal("10"), 10, Decimal("500"))
+            self.assertTrue(bid)
+            self.assertTrue(inj.settle("loss", injected_amount=Decimal("7"), bet_id=bid))
+            self.assertEqual(inj.sequence_used_reserve, Decimal("7.00"))
+
+
+class TestShadowResearchAndHealthEnginesF10(unittest.TestCase):
+    def test_boxcar_recovery_tracks_right_censored_non_recovery(self):
+        eng = BoxcarRecoveryEngine(window_size=6, min_plateau_rounds=4, recovery_threshold=2.0, censor_after_rounds=5)
+        for rno in range(1, 8):
+            eng.update(rno, 1.50)
+        st = eng.get_status()
+        self.assertTrue(st["in_plateau"])
+        self.assertFalse(st["betting_permission"])
+        self.assertFalse(st["guaranteed_countdown"])
+        # Break downward and stay below 2.0 past censor horizon
+        for rno in range(8, 16):
+            eng.update(rno, 1.05)
+        st2 = eng.get_status()
+        self.assertGreaterEqual(st2["right_censored_non_recoveries"], 1)
+
+    def test_heavy_tail_engine_separates_classical_and_robust_dispersion(self):
+        ht = HeavyTailEngine(window_size=30, short_window=10)
+        for i in range(1, 25):
+            ht.update(i, 100.0 if i == 20 else 1.40)
+        st = ht.get_status()
+        self.assertTrue(st["ready"])
+        self.assertFalse(st["betting_permission"])
+        self.assertGreater(st["classical"]["mean"], st["robust"]["median"])
+        self.assertGreater(st["quantiles"]["p99"], st["quantiles"]["p50"])
+        self.assertIn("tail_asymmetry_p95_p10", st)
+
+    def test_pbdrm_shadow_locked_and_deterministic(self):
+        p1 = PBDRMShadowEngine(window_size=30)
+        p2 = PBDRMShadowEngine(window_size=30)
+        self.assertFalse(p1.BETTING_PERMISSION)
+        for i in range(1, 20):
+            ctx = {"player_count": 100 + i * 5, "total_win": 1000.0 + i * 50.0}
+            c = 2.5 if i % 2 == 0 else 1.3
+            s1 = p1.update(i, c, player_context=ctx)
+            s2 = p2.update(i, c, player_context=ctx)
+        self.assertEqual(s1["shadow_p_ge_target"], s2["shadow_p_ge_target"])
+        self.assertEqual(s1["calibration_brier"], s2["calibration_brier"])
+        self.assertEqual(s1["promotion_gate"], "LOCKED_SHADOW_ONLY")
+        self.assertIsNotNone(s1["player_context_associations"]["player_count"]["pearson_r"])
+        self.assertEqual(
+            s1["player_context_associations"]["player_count"]["interpretation"],
+            "CORRELATIONAL_ONLY_NOT_CAUSAL",
+        )
+
+    def test_system_health_monitor_classifies_levels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hm = SystemHealthMonitor(log_path=os.path.join(tmp, "diag.jsonl"))
+            self.assertEqual(hm.evaluate()["overall_status"], "HEALTHY")
+            hm.record(DiagnosticSeverity.LEVEL_2_DEGRADED, "shadow", "ERR", "blip")
+            self.assertEqual(hm.evaluate()["overall_status"], "DEGRADED")
+            hm.record(DiagnosticSeverity.LEVEL_3_CRITICAL, "exec", "UNK", "unknown")
+            self.assertEqual(hm.evaluate(unknown_orders=1)["overall_status"], "CRITICAL_HOLD")
 
 
 if __name__ == "__main__":

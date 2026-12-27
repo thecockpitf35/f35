@@ -186,6 +186,7 @@ class RoundEventProcessor:
                     existing.attempts += 1
                     existing.status = RoundEventStatus.PROCESSING
                     existing.updated_at = now
+                    self._save()
                     return True, existing, "REPLAY_ADMITTED"
 
                 if existing.status == RoundEventStatus.PROCESSING:
@@ -225,6 +226,7 @@ class RoundEventProcessor:
             )
             self._events[event_id] = rec
             self._trim()
+            self._save()
             return True, rec, "ADMITTED"
 
     def commit(self, event_id: str) -> Optional[RoundEventRecord]:
@@ -376,6 +378,9 @@ class RoundEventProcessor:
                     created_at=float(item.get("created_at", time.time())),
                     updated_at=float(item.get("updated_at", time.time())),
                 )
+                if rec.status == RoundEventStatus.PROCESSING:
+                    rec.status = RoundEventStatus.FAILED_RETRYABLE
+                    rec.error = "RESTART_RECOVERY_IN_FLIGHT"
                 self._events[rec.event_id] = rec
             except Exception:
                 continue

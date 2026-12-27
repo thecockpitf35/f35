@@ -69,6 +69,7 @@ class PendingBet:
     sequence_id: str
     status: str              # submitted | settled | rejected | unknown
     created_at: str
+    actual_injection_stake: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -578,15 +579,17 @@ class FinalStakeInjector:
             try:
                 actual_inj = money_int(injected_amount)
                 committed_inj = money(self.pending_bet.injection_stake)
-                if actual_inj >= Decimal("0") and injected_amount != Decimal("0") and actual_inj != committed_inj:
-                    delta = money(actual_inj - committed_inj)
-                    self.sequence_used_reserve = money(
-                        max(Decimal("0"), self.sequence_used_reserve + delta)
-                    )
-                    logger.warning(
-                        f"💉 [Injector] Reconciled reserve delta={delta:+} KES "
-                        f"(committed={committed_inj}, actual={actual_inj}) for bet_id={bet_id}."
-                    )
+                if actual_inj >= Decimal("0") and injected_amount != Decimal("0"):
+                    self.pending_bet.actual_injection_stake = str(actual_inj)
+                    if actual_inj != committed_inj:
+                        delta = money(actual_inj - committed_inj)
+                        self.sequence_used_reserve = money(
+                            max(Decimal("0"), self.sequence_used_reserve + delta)
+                        )
+                        logger.warning(
+                            f"💉 [Injector] Reconciled reserve delta={delta:+} KES "
+                            f"(committed={committed_inj}, actual={actual_inj}) for bet_id={bet_id}."
+                        )
             except Exception as rec_err:
                 logger.debug(f"💉 [Injector] Reserve reconciliation note: {rec_err}")
 
@@ -606,7 +609,8 @@ class FinalStakeInjector:
             )
             if self.pending_bet is not None:
                 try:
-                    inj_amt = Decimal(self.pending_bet.injection_stake)
+                    raw_inj = self.pending_bet.actual_injection_stake or self.pending_bet.injection_stake
+                    inj_amt = Decimal(raw_inj)
                     self.sequence_used_reserve = money(
                         max(Decimal("0"), self.sequence_used_reserve - inj_amt)
                     )
@@ -695,7 +699,7 @@ class FinalStakeInjector:
         if self.state != InjectorState.FROZEN:
             return False, f"Not in FROZEN state (current: {self.state.value})."
         pending_id = self.pending_bet.bet_id if self.pending_bet else None
-        inj_amt = Decimal(self.pending_bet.injection_stake) if self.pending_bet else Decimal("0")
+        inj_amt = Decimal(self.pending_bet.actual_injection_stake or self.pending_bet.injection_stake) if self.pending_bet else Decimal("0")
         self.settle(outcome=outcome, injected_amount=inj_amt, bet_id=pending_id)
         return True, f"Manual resolution '{outcome}' applied."
 

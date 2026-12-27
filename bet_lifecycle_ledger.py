@@ -33,10 +33,25 @@ class LifecycleStatus(str, Enum):
     RESERVED = "RESERVED"
     SUBMITTED = "SUBMITTED"
     ACCEPTED = "ACCEPTED"
+    SIMULATED_PLACED = "SIMULATED_PLACED"
     REJECTED = "REJECTED"
     UNKNOWN = "UNKNOWN"
     SETTLED = "SETTLED"
     RECONCILED = "RECONCILED"
+
+
+_ALLOWED_TRANSITIONS: Dict[LifecycleStatus, set[LifecycleStatus]] = {
+    LifecycleStatus.PROPOSED: {LifecycleStatus.AUTHORIZED, LifecycleStatus.REJECTED},
+    LifecycleStatus.AUTHORIZED: {LifecycleStatus.RESERVED, LifecycleStatus.REJECTED, LifecycleStatus.SIMULATED_PLACED},
+    LifecycleStatus.RESERVED: {LifecycleStatus.SUBMITTED, LifecycleStatus.REJECTED, LifecycleStatus.SIMULATED_PLACED},
+    LifecycleStatus.SUBMITTED: {LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED, LifecycleStatus.UNKNOWN},
+    LifecycleStatus.UNKNOWN: {LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED},
+    LifecycleStatus.ACCEPTED: {LifecycleStatus.SETTLED},
+    LifecycleStatus.SIMULATED_PLACED: {LifecycleStatus.RECONCILED},
+    LifecycleStatus.REJECTED: {LifecycleStatus.RECONCILED},
+    LifecycleStatus.SETTLED: {LifecycleStatus.RECONCILED},
+    LifecycleStatus.RECONCILED: set(),
+}
 
 
 @dataclass
@@ -86,7 +101,11 @@ class BetLifecycleLedger:
         if self.state_path and os.path.exists(self.state_path):
             self._load()
 
-    def _append_event(self, entry: BetLifecycleEntry, status: LifecycleStatus, note: str = "") -> None:
+    def _append_event(self, entry: BetLifecycleEntry, status: LifecycleStatus, note: str = "", *, force: bool = False) -> None:
+        if not force and entry.audit_trail:
+            cur = entry.placement_status
+            if status not in _ALLOWED_TRANSITIONS.get(cur, set()):
+                raise ValueError(f"Illegal lifecycle transition for {entry.event_id}: {cur.value} -> {status.value}")
         entry.placement_status = status
         entry.updated_at = time.time()
         entry.audit_trail.append({
@@ -122,7 +141,7 @@ class BetLifecycleLedger:
                 target_multiplier=str(Decimal(str(target_multiplier))),
                 model_version=str(model_version),
             )
-            self._append_event(entry, LifecycleStatus.PROPOSED, "created")
+            self._append_event(entry, LifecycleStatus.PROPOSED, "created", force=True)
             self._entries[eid] = entry
             self._save()
             return entry
@@ -173,8 +192,18 @@ class BetLifecycleLedger:
             self._save()
             return entry
 
+    def mark_simulated(self, event_id: str, simulated_stake_int: int, note: str = "dry_run_simulated") -> BetLifecycleEntry:
+        """Record a dry-run simulation without marking physical ACCEPTED placement."""
+        with self._lock:
+            entry = self._entries[event_id]
+            entry.actual_submitted_int = int(simulated_stake_int)
+            entry.settlement_status = "SIMULATED_ONLY"
+            self._append_event(entry, LifecycleStatus.SIMULATED_PLACED, note)
+            self._save()
+            return entry
+
     def mark_placement(self, event_id: str, status: LifecycleStatus, note: str = "") -> BetLifecycleEntry:
-        if status not in (LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED, LifecycleStatus.UNKNOWN):
+        if status not in (LifecycleStatus.ACCEPTED, LifecycleStatus.REJECTED, LifecycleStatus.UNKNOWN, LifecycleStatus.SIMULATED_PLACED):
             raise ValueError(f"Invalid placement status: {status}")
         with self._lock:
             entry = self._entries[event_id]
@@ -182,7 +211,31 @@ class BetLifecycleLedger:
                 entry.actual_submitted_int = 0
                 entry.actual_injection_int = 0
                 entry.settlement_status = "NOT_APPLICABLE"
+            elif status == LifecycleStatus.SIMULATED_PLACED:
+                entry.settlement_status = "SIMULATED_ONLY"
             self._append_event(entry, status, note)
+            self._save()
+            return entry
+
+    def resolve_unknown(self, event_id: str, *, accepted: bool, evidence: str) -> BetLifecycleEntry:
+        """
+        Explicitly resolve an UNKNOWN order using external confirmation evidence.
+        Transitions UNKNOWN -> ACCEPTED (eligible to settle) or UNKNOWN -> REJECTED (never settles).
+        """
+        with self._lock:
+            entry = self._entries[event_id]
+            if entry.placement_status != LifecycleStatus.UNKNOWN:
+                raise ValueError(f"resolve_unknown requires UNKNOWN status, got {entry.placement_status.value}")
+            ev = str(evidence or "").strip()
+            if not ev:
+                raise ValueError("resolve_unknown requires non-empty confirmation evidence")
+            if accepted:
+                self._append_event(entry, LifecycleStatus.ACCEPTED, f"resolved_accepted: {ev}")
+            else:
+                entry.actual_submitted_int = 0
+                entry.actual_injection_int = 0
+                entry.settlement_status = "NOT_APPLICABLE"
+                self._append_event(entry, LifecycleStatus.REJECTED, f"resolved_rejected: {ev}")
             self._save()
             return entry
 
@@ -196,7 +249,8 @@ class BetLifecycleLedger:
     ) -> Tuple[bool, Decimal]:
         """
         Idempotent settlement per event_id.
-        Refuses to settle REJECTED, UNKNOWN, or already-settled entries.
+        Strictly requires placement_status == ACCEPTED.
+        Refuses UNKNOWN, RECONCILED, REJECTED, SIMULATED_PLACED, or in-flight entries.
         Returns (applied, realized_pnl_delta).
         """
         with self._lock:
@@ -205,10 +259,8 @@ class BetLifecycleLedger:
                 return False, Decimal("0")
             if event_id in self._settled_ids or entry.settlement_status in ("SETTLED_WIN", "SETTLED_LOSS", "RECONCILED"):
                 return False, Decimal("0")
-            if entry.placement_status in (LifecycleStatus.REJECTED, LifecycleStatus.PROPOSED):
-                return False, Decimal("0")
-            if entry.placement_status == LifecycleStatus.UNKNOWN:
-                # Must reconcile UNKNOWN placement before settling!
+            if entry.placement_status != LifecycleStatus.ACCEPTED:
+                # Never settle UNKNOWN, RECONCILED, REJECTED, SIMULATED_PLACED, or unconfirmed entries!
                 return False, Decimal("0")
 
             stake = Decimal(str(entry.actual_submitted_int or entry.approved_combined_int))
@@ -224,10 +276,23 @@ class BetLifecycleLedger:
             return True, pnl
 
     def reconcile(self, event_id: str, note: str = "reconciled") -> Optional[BetLifecycleEntry]:
+        """
+        Financial post-terminal audit marker ONLY.
+        Explicitly refuses UNKNOWN or unconfirmed entries — use resolve_unknown() instead.
+        """
         with self._lock:
             entry = self._entries.get(event_id)
             if entry is None:
                 return None
+            if entry.placement_status not in (
+                LifecycleStatus.SETTLED,
+                LifecycleStatus.REJECTED,
+                LifecycleStatus.SIMULATED_PLACED,
+            ):
+                raise ValueError(
+                    f"Cannot reconcile {event_id} from status {entry.placement_status.value}; "
+                    f"use resolve_unknown() for UNKNOWN orders."
+                )
             self._append_event(entry, LifecycleStatus.RECONCILED, note)
             self._save()
             return entry
