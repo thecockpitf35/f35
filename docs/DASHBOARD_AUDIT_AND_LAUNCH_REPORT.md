@@ -215,3 +215,62 @@ This offline container lacks Windows `.venv` dependencies (`Flask`, `Dash`, `Plo
 3. End-to-end **live dry-run browser test** covering crash detection → decision generation → dashboard display → independent P1/P2 operator acknowledgement (and verifying blocked-panel ack returns HTTP `409`).
 4. Review the 8 pre-existing `config_validator.py --strict` warnings (`CFG-TM-003`, `CFG-SOLV-001`, `CFG-SOLV-002`, `CFG-TM-004`, `CFG-TM-005`, `CFG-UNIT-001`, `CFG-SCALE-001`, `CFG-SIZE-002`) before any real-money transition.
 
+---
+
+## 10. Final Safety Hardening — Fail-Closed Execution Adapter Readiness
+
+**Status:** Execution-adapter fail-closed hardening **PASS** offline; **NO TAKE-OFF clearance** until Windows `.venv` dependencies, full test suite, and live dry-run browser checks pass.
+
+### 10.1 Original Defect & Cause
+In `betting_manager.py`, `_evaluate_panel_authorizations()` previously:
+1. Wrapped `exec_adapter.can_prepare("P1")` and `exec_adapter.can_prepare("P2")` in `except Exception: pass`, silently continuing as ready if the adapter raised.
+2. Skipped readiness checks entirely whenever `exec_adapter` was `None` or lacked a callable `can_prepare`.
+3. Accepted truthy non-boolean or malformed return shapes without rejecting them.
+4. Conflated non-`UNKNOWN` adapter denials (e.g. `PANEL_ORDER_IN_FLIGHT`) into `p1_unknown_order_lock` / `p2_unknown_order_lock`.
+5. In `execute_bet()`, `self.exec_adapter.can_prepare(panel_id)` lacked structured exception/shape guarding and logged raw adapter reason text.
+
+Interface verified in `/execution_adapter.py`: `ExecutionAdapter.can_prepare(panel_id: str) -> Tuple[bool, str]` returns `(True, "OK")` when clear, `(False, "PANEL_BLOCKED_UNKNOWN_ORDER(...)")` for `UNKNOWN` orders, or `(False, "PANEL_ORDER_IN_FLIGHT(...)")` for in-flight orders. State is independently keyed per panel (`"P1"` vs `"P2"`) inside `_active_by_panel`.
+
+### 10.2 Exact Fail-Closed Correction
+- **`/betting_manager.py` (`_evaluate_panel_authorizations`):** Replaced silent `try/except pass` with stateless inner helper `_check_panel_adapter_readiness(adapter, panel_id)` called fresh on every evaluation (zero caching / zero reuse of prior success):
+  - Missing adapter or non-callable `can_prepare` → `ready=False`, `p{1,2}_adapter_unavailable`, `status="UNAVAILABLE"`.
+  - Any exception from `can_prepare()` → `ready=False`, `p{1,2}_adapter_check_failed`, `status="EXCEPTION"`, logging **only** `type(exc).__name__` (never `str(exc)` secrets/credentials).
+  - Malformed / non-2-tuple / non-strict-`bool` first element → `ready=False`, `p{1,2}_adapter_check_failed`, `status="INVALID_RESPONSE"`.
+  - Explicit `(False, reason)` → `ready=False`, `p{1,2}_unknown_order_lock` if `"UNKNOWN"` in reason (preserving backward compatibility), else `p{1,2}_adapter_not_ready`, without echoing raw reason text in logs or payloads.
+  - Strictly `(True, ...)` → `ready=True`, `status="READY"`.
+  - Structured `adapter_readiness` metadata attached to `decision_evidence.p1_authority` and `decision_evidence.p2_authority`.
+- **`/betting_manager.py` (`execute_bet`):** Wrapped `self.exec_adapter.can_prepare(panel_id)` with the same exception/shape fail-closed check (`ADAPTER_CHECK_FAILED`), safe class-name logging, and diagnostic event emission.
+- **`/decision_contract.py`:** Added `p1_adapter_unavailable`, `p1_adapter_check_failed`, `p1_adapter_not_ready` to `PANEL1_BLOCKING_RESTRICTIONS` and `p2_adapter_unavailable`, `p2_adapter_check_failed`, `p2_adapter_not_ready` to `PANEL2_BLOCKING_RESTRICTIONS` so `build_authoritative_decision_snapshot()`, `validate_decision_consistency()`, `evaluate_dashboard_freshness()`, and `validate_and_build_ack_record()` all reject `BET` / non-zero `approved_stake` whenever adapter readiness is unestablished.
+
+### 10.3 P1 / P2 Independence Guarantees
+- `_check_panel_adapter_readiness()` executes separately for `"P1"` and `"P2"` with no shared readiness flag or cache.
+- A P1 adapter failure (`UNAVAILABLE`, `EXCEPTION`, `INVALID_RESPONSE`, `DENIED`, `UNKNOWN_ORDER`) produces `WAIT`, `approved_stake=0.0`, `p1_actionable=False`, and HTTP `409` on P1 ack, while P2 remains eligible (`BET`) if P2's own adapter check and every other mandatory gate pass — and vice versa.
+- Missing/unavailable `exec_adapter` blocks both panels independently (`p1_adapter_unavailable` + `p2_adapter_unavailable`).
+- Advisory engines (`fusion`, `hunter`, missing/inactive `tail_lock`) remain non-mandatory, and `dry_run_virtual_mode` remains non-blocking.
+
+### 10.4 Exact Files Changed
+- `/decision_contract.py`
+- `/betting_manager.py`
+- `/test_safety_authorization_gate.py` (added `TestAdapterReadinessFailClosed` with 10 new test methods)
+- `/docs/DASHBOARD_AUDIT_AND_LAUNCH_REPORT.md`
+
+`config_enhanced.yaml` is byte-for-byte unchanged (`sha256: 8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72`). No git repository (`.git`) is present in this container, so no commit hash was created.
+
+### 10.5 Verification Results (Exact & Honest)
+**Passed in this container (228/228 unittest cases across 12 files):**
+- `py_compile` on `decision_contract.py`, `betting_manager.py`, `execution_adapter.py`, `dashboard_server.py`, `test_safety_authorization_gate.py`, `test_dashboard_contract_and_freshness.py` — **exit 0**
+- Core safety & dashboard suite (`test_safety_authorization_gate`, `test_dashboard_contract_and_freshness`, `test_module_fusion_contract`, `test_remediation_suite`, `test_config_and_backtest_fidelity`, `test_p0_upgrade_roadmap`) — **118/118 OK** (`7.685s`)
+- `test_dashboard_reliability` (with `dist/` temporarily moved aside for the diagnostic-root assertion, then restored) — **7/7 OK** (`0.493s`)
+- Additional offline unittest files: `test_double_entry_and_db_center` (**33**), `test_step6_injector_intelligence` (**11**), `test_step6_tier3_and_frozen_abort` (**7**), `test_telegram_health` (**34**), `test_telegram_pipeline` (**18**) — **103/103 OK**
+- `config_validator.py --config config_enhanced.yaml --strict` — **Valid: True** (`0 ERROR / 8 WARN / 1 INFO`, unchanged pre-existing warnings)
+- `sha256sum config_enhanced.yaml` — `8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72`
+- `tsc --noEmit` (`lint_applet`) — **0 errors**
+- Production frontend build (`compile_applet`) — **Build succeeded**
+
+**Not run / blocked in this container (must run in Windows `.venv`):**
+- **Missing `flask` (`ModuleNotFoundError: No module named 'flask'`):** `test_balance_and_lifecycle_audit.py`, `test_bulletproof_5kes_setup.py`, `test_capital_risk_harmony.py`, `test_chaos_step_intelligence.py`, `test_freeze_and_config_fixes.py`, `test_merged_cockpit_and_guards.py`, `test_profit_retention_and_locking.py`, `test_statistical_skepticism_suite.py`, `test_system_upgrades.py`.
+- **Script-style / standalone harnesses (0 unittest cases discovered):** `test_agm.py`, `test_e_investigation.py`, `test_forensic_suite.py`, `test_governor.py`, `test_p2_compounding.py`, `test_p2_opportunistic.py`, `test_production_readiness_audit.py`, `test_ratio_staking.py`.
+- **Timeout (>10s):** `test_ma_wave_study.py`.
+- **Live runtime checks:** Live Flask/Dash startup, full `round_data/all_rounds.jsonl` replay, and end-to-end live dry-run browser test (crash detection → decision → dashboard display → independent P1/P2 acknowledgement & HTTP `409` on blocked panel).
+
+

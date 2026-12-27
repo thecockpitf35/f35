@@ -77,6 +77,9 @@ GLOBAL_BLOCKING_RESTRICTIONS = (
 PANEL1_BLOCKING_RESTRICTIONS = (
     "panel1_disabled",
     "p1_unknown_order_lock",
+    "p1_adapter_unavailable",
+    "p1_adapter_check_failed",
+    "p1_adapter_not_ready",
     "p1_cra_blocked",
     "p1_cra_no_new_sequence",
     "p1_insufficient_capital",
@@ -87,6 +90,9 @@ PANEL1_BLOCKING_RESTRICTIONS = (
 PANEL2_BLOCKING_RESTRICTIONS = (
     "panel2_disabled",
     "p2_unknown_order_lock",
+    "p2_adapter_unavailable",
+    "p2_adapter_check_failed",
+    "p2_adapter_not_ready",
     "p2_cra_blocked",
     "p2_cra_denied",
     "p2_insufficient_capital",

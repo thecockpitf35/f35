@@ -50,7 +50,7 @@ def _extract_bm_methods() -> Dict[str, Any]:
             captured["errors"].append(a)
 
         def warning(self, *a, **kw):
-            pass
+            captured["warnings"].append(a)
 
         def info(self, *a, **kw):
             pass
@@ -59,6 +59,7 @@ def _extract_bm_methods() -> Dict[str, Any]:
             pass
 
     captured["errors"] = []
+    captured["warnings"] = []
 
     def _fake_safe_atomic_write(path, data, is_json=True):
         captured["status_writes"].append((path, copy.deepcopy(data)))
@@ -218,10 +219,12 @@ class TestIndependentSafetyGates(unittest.TestCase):
         self.ns["_captured"]["status_writes"].clear()
         self.ns["_captured"]["signal_writes"].clear()
         self.ns["_captured"]["errors"].clear()
+        self.ns["_captured"]["warnings"].clear()
 
     def _run_save(self, bm: Any, panels_info: list = None) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         bm.save_status(panels_info=panels_info)
-        self.assertEqual(self.ns["_captured"]["errors"], [], f"save_status logged errors: {self.ns['_captured']['errors']}")
+        unexpected = [e for e in self.ns["_captured"]["errors"] if "Failed to save betting status" in str(e)]
+        self.assertEqual(unexpected, [], f"save_status logged unexpected errors: {unexpected}")
         self.assertEqual(len(self.ns["_captured"]["status_writes"]), 1)
         self.assertEqual(len(self.ns["_captured"]["signal_writes"]), 1)
         return self.ns["_captured"]["status_writes"][0][1], self.ns["_captured"]["signal_writes"][0]
@@ -615,6 +618,276 @@ class TestIndependentSafetyGates(unittest.TestCase):
         self.assertIn('action="STANDBY"', block)
         self.assertIn("stake=0.0", block)
         self.assertIn('lifecycle_state="EVALUATING_NEXT_ROUND"', block)
+
+
+class _ScriptedExecAdapter:
+    """Controlled execution adapter mock returning per-panel scripted results or exceptions."""
+
+    def __init__(self, p1_seq: List[Any], p2_seq: List[Any]) -> None:
+        self._p1_seq = list(p1_seq)
+        self._p2_seq = list(p2_seq)
+        self._p1_idx = 0
+        self._p2_idx = 0
+
+    def can_prepare(self, panel_id: str) -> Any:
+        if panel_id == "P1":
+            item = self._p1_seq[min(self._p1_idx, len(self._p1_seq) - 1)]
+            self._p1_idx += 1
+        else:
+            item = self._p2_seq[min(self._p2_idx, len(self._p2_seq) - 1)]
+            self._p2_idx += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class TestAdapterReadinessFailClosed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.ns = _extract_bm_methods()
+
+    def setUp(self) -> None:
+        self.ns["_captured"]["status_writes"].clear()
+        self.ns["_captured"]["signal_writes"].clear()
+        self.ns["_captured"]["errors"].clear()
+        self.ns["_captured"]["warnings"].clear()
+
+    def _run_save(self, bm: Any) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        self.ns["_captured"]["status_writes"].clear()
+        self.ns["_captured"]["signal_writes"].clear()
+        self.ns["_captured"]["errors"].clear()
+        self.ns["_captured"]["warnings"].clear()
+        bm.save_status()
+        unexpected = [e for e in self.ns["_captured"]["errors"] if "Failed to save betting status" in str(e)]
+        self.assertEqual(unexpected, [], f"Unexpected save_status errors: {unexpected}")
+        self.assertEqual(len(self.ns["_captured"]["status_writes"]), 1)
+        self.assertEqual(len(self.ns["_captured"]["signal_writes"]), 1)
+        return self.ns["_captured"]["status_writes"][0][1], self.ns["_captured"]["signal_writes"][0]
+
+    def _freshness(self, status: Dict[str, Any]) -> Dict[str, Any]:
+        dec = status["decision"]
+        val = dc.validate_decision_consistency(dec, status_data=status, now_ts=time.time())
+        self.assertTrue(val["consistent"], f"Decision inconsistent: {val['issues']}")
+        return dc.evaluate_dashboard_freshness(
+            data_source="live",
+            status_age_seconds=0.5,
+            signal_age_seconds=0.5,
+            signal_stale_flag=False,
+            status_stale_flag=False,
+            data_integrity={"status": "ok"},
+            decision=dec,
+            status_data=status,
+            raw_p1_action=dec["panel1"]["action"],
+            raw_p2_action=dec["panel2"]["action"],
+            now_ts=time.time(),
+        )
+
+    def test_adapter_unavailable_missing_or_without_can_prepare_blocks_both(self) -> None:
+        for bad_adapter in (None, types.SimpleNamespace(), types.SimpleNamespace(can_prepare="not_callable")):
+            with self.subTest(adapter=repr(bad_adapter)):
+                bm = _make_bm(self.ns, exec_adapter=bad_adapter)
+                status, signal = self._run_save(bm)
+                dec = status["decision"]
+                self.assertIn("p1_adapter_unavailable", dec["risk_restrictions"])
+                self.assertIn("p2_adapter_unavailable", dec["risk_restrictions"])
+                self.assertEqual(dec["panel1"]["action"], "WAIT")
+                self.assertEqual(dec["panel1"]["approved_stake"], 0.0)
+                self.assertEqual(dec["panel2"]["action"], "WAIT")
+                self.assertEqual(dec["panel2"]["approved_stake"], 0.0)
+                self.assertEqual(dec["lifecycle_state"], "WAIT_BLOCKED")
+                self.assertEqual(status["last_signal"], "WAIT")
+                self.assertEqual(status["last_stake"], 0.0)
+                self.assertEqual(signal["action"], "STANDBY")
+                fr = self._freshness(status)
+                self.assertFalse(fr["actionable"])
+                self.assertFalse(fr["p1_actionable"])
+                self.assertFalse(fr["p2_actionable"])
+                self.assertIn("p1_adapter_unavailable", fr["p1_blocking_reasons"])
+                self.assertIn("p2_adapter_unavailable", fr["p2_blocking_reasons"])
+
+    def test_p1_exception_blocks_p1_only_while_p2_passes(self) -> None:
+        adapter = _ScriptedExecAdapter([RuntimeError("state lock failed")], [(True, "OK")])
+        bm = _make_bm(self.ns, exec_adapter=adapter)
+        status, signal = self._run_save(bm)
+        dec = status["decision"]
+        self.assertIn("p1_adapter_check_failed", dec["risk_restrictions"])
+        self.assertNotIn("p2_adapter_check_failed", dec["risk_restrictions"])
+        self.assertEqual(dec["panel1"]["action"], "WAIT")
+        self.assertEqual(dec["panel1"]["approved_stake"], 0.0)
+        self.assertFalse(dec["panel1"]["authorized"])
+        self.assertEqual(dec["panel2"]["action"], "BET")
+        self.assertEqual(dec["panel2"]["approved_stake"], 4.0)
+        self.assertTrue(dec["panel2"]["authorized"])
+        self.assertEqual(status["last_signal"], "WAIT")
+        self.assertEqual(status["last_stake"], 0.0)
+        self.assertEqual(signal["action"], "STANDBY")
+        self.assertEqual(dec["decision_evidence"]["p1_authority"]["adapter_readiness"]["status"], "EXCEPTION")
+        self.assertEqual(dec["decision_evidence"]["p2_authority"]["adapter_readiness"]["status"], "READY")
+        fr = self._freshness(status)
+        self.assertFalse(fr["p1_actionable"])
+        self.assertTrue(fr["p2_actionable"])
+        self.assertEqual(fr["effective_p1_action"], "WAIT")
+        self.assertEqual(fr["effective_p2_action"], "BET")
+        ok1, _, code1 = dc.validate_and_build_ack_record(
+            {"decision_id": dec["decision_id"], "target_round": 101, "panel": 1},
+            current_decision=dec, freshness=fr,
+        )
+        ok2, _, code2 = dc.validate_and_build_ack_record(
+            {"decision_id": dec["decision_id"], "target_round": 101, "panel": 2},
+            current_decision=dec, freshness=fr,
+        )
+        self.assertFalse(ok1)
+        self.assertEqual(code1, 409)
+        self.assertTrue(ok2)
+        self.assertEqual(code2, 200)
+
+    def test_p2_exception_blocks_p2_only_while_p1_passes(self) -> None:
+        adapter = _ScriptedExecAdapter([(True, "OK")], [OSError("disk error")])
+        bm = _make_bm(self.ns, exec_adapter=adapter)
+        status, signal = self._run_save(bm)
+        dec = status["decision"]
+        self.assertIn("p2_adapter_check_failed", dec["risk_restrictions"])
+        self.assertNotIn("p1_adapter_check_failed", dec["risk_restrictions"])
+        self.assertEqual(dec["panel1"]["action"], "BET")
+        self.assertEqual(dec["panel1"]["approved_stake"], 8.0)
+        self.assertTrue(dec["panel1"]["authorized"])
+        self.assertEqual(dec["panel2"]["action"], "WAIT")
+        self.assertEqual(dec["panel2"]["approved_stake"], 0.0)
+        self.assertFalse(dec["panel2"]["authorized"])
+        self.assertEqual(status["last_signal"], "BET")
+        self.assertEqual(signal["action"], "BET")
+        fr = self._freshness(status)
+        self.assertTrue(fr["p1_actionable"])
+        self.assertFalse(fr["p2_actionable"])
+        self.assertEqual(fr["effective_p1_action"], "BET")
+        self.assertEqual(fr["effective_p2_action"], "WAIT")
+
+    def test_both_panels_raising_exceptions_independently_block_both(self) -> None:
+        adapter = _ScriptedExecAdapter([ValueError("p1 bad")], [KeyError("p2 bad")])
+        bm = _make_bm(self.ns, exec_adapter=adapter)
+        status, _ = self._run_save(bm)
+        dec = status["decision"]
+        self.assertIn("p1_adapter_check_failed", dec["risk_restrictions"])
+        self.assertIn("p2_adapter_check_failed", dec["risk_restrictions"])
+        self.assertEqual(dec["panel1"]["action"], "WAIT")
+        self.assertEqual(dec["panel2"]["action"], "WAIT")
+        self.assertEqual(dec["panel1"]["approved_stake"], 0.0)
+        self.assertEqual(dec["panel2"]["approved_stake"], 0.0)
+        self.assertEqual(dec["lifecycle_state"], "WAIT_BLOCKED")
+        fr = self._freshness(status)
+        self.assertFalse(fr["actionable"])
+
+    def test_one_panel_exception_other_panel_explicit_denial(self) -> None:
+        # P1 raises, P2 explicitly denied (non-UNKNOWN in-flight order)
+        adapter = _ScriptedExecAdapter(
+            [RuntimeError("p1 boom")],
+            [(False, "PANEL_ORDER_IN_FLIGHT(o123:SUBMITTING)")],
+        )
+        bm = _make_bm(self.ns, exec_adapter=adapter)
+        status, _ = self._run_save(bm)
+        dec = status["decision"]
+        self.assertIn("p1_adapter_check_failed", dec["risk_restrictions"])
+        self.assertIn("p2_adapter_not_ready", dec["risk_restrictions"])
+        self.assertEqual(dec["decision_evidence"]["p1_authority"]["adapter_readiness"]["status"], "EXCEPTION")
+        self.assertEqual(dec["decision_evidence"]["p2_authority"]["adapter_readiness"]["status"], "DENIED")
+        self.assertEqual(dec["panel1"]["action"], "WAIT")
+        self.assertEqual(dec["panel2"]["action"], "WAIT")
+        self.assertEqual(dec["panel1"]["approved_stake"], 0.0)
+        self.assertEqual(dec["panel2"]["approved_stake"], 0.0)
+        fr = self._freshness(status)
+        self.assertFalse(fr["actionable"])
+        self.assertIn("p1_adapter_check_failed", fr["p1_blocking_reasons"])
+        self.assertIn("p2_adapter_not_ready", fr["p2_blocking_reasons"])
+
+    def test_explicit_denial_with_and_without_unknown_for_both_panels(self) -> None:
+        bm_inflight = _make_bm(
+            self.ns,
+            exec_adapter=_ScriptedExecAdapter(
+                [(False, "PANEL_ORDER_IN_FLIGHT(p1_1:ACCEPTED)")],
+                [(False, "PANEL_BLOCKED_UNKNOWN_ORDER(p2_9)")],
+            ),
+        )
+        st, _ = self._run_save(bm_inflight)
+        dec = st["decision"]
+        self.assertIn("p1_adapter_not_ready", dec["risk_restrictions"])
+        self.assertIn("p2_unknown_order_lock", dec["risk_restrictions"])
+        self.assertEqual(dec["panel1"]["action"], "WAIT")
+        self.assertEqual(dec["panel2"]["action"], "WAIT")
+        self.assertEqual(dec["panel1"]["approved_stake"], 0.0)
+        self.assertEqual(dec["panel2"]["approved_stake"], 0.0)
+        self._freshness(st)
+
+    def test_prior_success_never_reused_after_exception(self) -> None:
+        adapter = _ScriptedExecAdapter(
+            [(True, "OK"), RuntimeError("transient fault")],
+            [(True, "OK"), (True, "OK")],
+        )
+        bm = _make_bm(self.ns, exec_adapter=adapter)
+        # Evaluation 1: both pass
+        st1, _ = self._run_save(bm)
+        self.assertEqual(st1["decision"]["panel1"]["action"], "BET")
+        self.assertEqual(st1["decision"]["panel1"]["approved_stake"], 8.0)
+        self.assertEqual(st1["decision"]["panel2"]["action"], "BET")
+        self.assertEqual(st1["decision"]["panel2"]["approved_stake"], 4.0)
+        # Evaluation 2: P1 throws -> MUST immediately fail closed (no stale READY cache!)
+        st2, _ = self._run_save(bm)
+        self.assertEqual(st2["decision"]["panel1"]["action"], "WAIT")
+        self.assertEqual(st2["decision"]["panel1"]["approved_stake"], 0.0)
+        self.assertIn("p1_adapter_check_failed", st2["decision"]["risk_restrictions"])
+        self.assertEqual(st2["decision"]["panel2"]["action"], "BET")
+        self.assertEqual(st2["decision"]["panel2"]["approved_stake"], 4.0)
+        self._freshness(st2)
+
+    def test_malformed_non_boolean_responses_fail_closed(self) -> None:
+        for bad_resp in (None, True, "OK", 1, (1, "OK"), ("true", "OK"), (True,), (True, "OK", "extra")):
+            with self.subTest(bad_resp=repr(bad_resp)):
+                bm = _make_bm(
+                    self.ns,
+                    exec_adapter=_ScriptedExecAdapter([bad_resp], [(True, "OK")]),
+                )
+                st, _ = self._run_save(bm)
+                dec = st["decision"]
+                self.assertIn("p1_adapter_check_failed", dec["risk_restrictions"])
+                self.assertEqual(dec["decision_evidence"]["p1_authority"]["adapter_readiness"]["status"], "INVALID_RESPONSE")
+                self.assertEqual(dec["panel1"]["action"], "WAIT")
+                self.assertEqual(dec["panel1"]["approved_stake"], 0.0)
+                self.assertEqual(dec["panel2"]["action"], "BET")
+                self.assertEqual(dec["panel2"]["approved_stake"], 4.0)
+                self._freshness(st)
+
+    def test_exception_and_denial_messages_never_leak_secrets(self) -> None:
+        secret_tok = "SECRET_BOT_TOKEN_987654321"
+        secret_pw = "db_password=UltraSecret!"
+        bm = _make_bm(
+            self.ns,
+            exec_adapter=_ScriptedExecAdapter(
+                [RuntimeError(f"Bearer {secret_tok} {secret_pw}")],
+                [(False, f"denied with {secret_tok} {secret_pw}")],
+            ),
+        )
+        st, sig = self._run_save(bm)
+        combined_dump = json.dumps({
+            "status": st,
+            "signal": sig,
+            "errors": [str(x) for x in self.ns["_captured"]["errors"]],
+            "warnings": [str(x) for x in self.ns["_captured"]["warnings"]],
+        })
+        self.assertNotIn(secret_tok, combined_dump)
+        self.assertNotIn(secret_pw, combined_dump)
+        self.assertIn("RuntimeError", combined_dump)
+
+    def test_dashboard_and_contract_reflect_adapter_wait_and_reason(self) -> None:
+        bm_src = (REPO_ROOT / "betting_manager.py").read_text(encoding="utf-8")
+        # Confirm silent exception swallow is completely gone from _evaluate_panel_authorizations
+        start = bm_src.index("def _evaluate_panel_authorizations(")
+        end = bm_src.index("def save_status(", start)
+        eval_body = bm_src[start:end]
+        self.assertNotIn("except Exception:\n                pass", eval_body)
+        self.assertIn("ADAPTER_CHECK_FAILED", bm_src)
+
+        f35_src = (REPO_ROOT / "src" / "F35CockpitDashboard.tsx").read_text(encoding="utf-8")
+        self.assertIn("BLOCKED (${p1Blocks.join(', ')}) — Panel 1 WAIT enforced.", f35_src)
+        self.assertIn("BLOCKED (${p2Blocks.join(', ')}) — Panel 2 WAIT enforced.", f35_src)
 
 
 if __name__ == "__main__":

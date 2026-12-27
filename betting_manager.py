@@ -2271,19 +2271,81 @@ class BettingManager:
         p1_unknown = bool(getattr(self, "_p1_unknown_order", False))
         p2_unknown = bool(getattr(self, "_p2_unknown_order", False))
         exec_adapter = getattr(self, "exec_adapter", None)
-        if exec_adapter is not None and hasattr(exec_adapter, "can_prepare"):
+
+        def _check_panel_adapter_readiness(adapter: Any, panel_id: str) -> Dict[str, Any]:
+            """Stateless, fail-closed execution-adapter readiness check for a single panel.
+
+            Never caches or reuses prior results, never swallows exceptions, requires an
+            exact 2-tuple/list with a strict bool first element, and logs only exception
+            class names so sensitive runtime data or credentials are never exposed.
+            """
+            prefix = "p1" if panel_id == "P1" else "p2"
+            can_prepare_fn = getattr(adapter, "can_prepare", None) if adapter is not None else None
+            if not callable(can_prepare_fn):
+                logger.error(
+                    f"🛑 [ADAPTER READINESS] {panel_id} execution adapter unavailable; failing closed."
+                )
+                return {
+                    "ready": False,
+                    "block_code": f"{prefix}_adapter_unavailable",
+                    "status": "UNAVAILABLE",
+                    "detail": "adapter_missing_or_no_can_prepare",
+                }
             try:
-                p1_can, _ = exec_adapter.can_prepare("P1")
-                if not p1_can:
-                    p1_unknown = True
-            except Exception:
-                pass
-            try:
-                p2_can, _ = exec_adapter.can_prepare("P2")
-                if not p2_can:
-                    p2_unknown = True
-            except Exception:
-                pass
+                resp = can_prepare_fn(panel_id)
+            except Exception as exc:
+                exc_type = type(exc).__name__
+                logger.error(
+                    f"🛑 [ADAPTER READINESS] {panel_id} can_prepare raised {exc_type}; failing closed."
+                )
+                return {
+                    "ready": False,
+                    "block_code": f"{prefix}_adapter_check_failed",
+                    "status": "EXCEPTION",
+                    "detail": f"exception:{exc_type}",
+                }
+            if not isinstance(resp, (tuple, list)) or len(resp) != 2 or not isinstance(resp[0], bool):
+                resp_type = type(resp).__name__
+                logger.error(
+                    f"🛑 [ADAPTER READINESS] {panel_id} can_prepare returned malformed response ({resp_type}); failing closed."
+                )
+                return {
+                    "ready": False,
+                    "block_code": f"{prefix}_adapter_check_failed",
+                    "status": "INVALID_RESPONSE",
+                    "detail": f"invalid_response_type:{resp_type}",
+                }
+            can_prep, prep_why = resp[0], resp[1]
+            if can_prep is False:
+                why_text = str(prep_why or "").strip()
+                if "UNKNOWN" in why_text.upper():
+                    logger.warning(
+                        f"🛑 [ADAPTER READINESS] {panel_id} blocked by UNKNOWN order state."
+                    )
+                    return {
+                        "ready": False,
+                        "block_code": f"{prefix}_unknown_order_lock",
+                        "status": "UNKNOWN_ORDER",
+                        "detail": "panel_blocked_unknown_order",
+                    }
+                logger.warning(
+                    f"🛑 [ADAPTER READINESS] {panel_id} denied preparation by execution adapter."
+                )
+                return {
+                    "ready": False,
+                    "block_code": f"{prefix}_adapter_not_ready",
+                    "status": "DENIED",
+                    "detail": "adapter_denied_prepare",
+                }
+            return {
+                "ready": True,
+                "block_code": "",
+                "status": "READY",
+                "detail": "OK",
+            }
+
+        p1_adapter_readiness = _check_panel_adapter_readiness(exec_adapter, "P1")
+        p2_adapter_readiness = _check_panel_adapter_readiness(exec_adapter, "P2")
 
         # Extract CRA state (honoring shadow_mode so shadow CRA never falsely vetoes)
         cra_obj = getattr(self, "last_capital_risk_decision", None)
@@ -2374,6 +2436,10 @@ class BettingManager:
             p1_blocks.append("panel1_disabled")
         if p1_unknown:
             p1_blocks.append("p1_unknown_order_lock")
+        if not p1_adapter_readiness["ready"]:
+            _p1_ac = p1_adapter_readiness["block_code"]
+            if _p1_ac and _p1_ac not in p1_blocks:
+                p1_blocks.append(_p1_ac)
         if cra_obj is not None and not cra_shadow and cra_action == "NO_NEW_SEQUENCE":
             if not bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False)):
                 p1_blocks.append("p1_cra_no_new_sequence")
@@ -2415,6 +2481,10 @@ class BettingManager:
             p2_blocks.append("panel2_disabled")
         if p2_unknown:
             p2_blocks.append("p2_unknown_order_lock")
+        if not p2_adapter_readiness["ready"]:
+            _p2_ac = p2_adapter_readiness["block_code"]
+            if _p2_ac and _p2_ac not in p2_blocks:
+                p2_blocks.append(_p2_ac)
         if cra_obj is not None and not cra_shadow:
             if (
                 cra_risk_level in ("HIGH", "EXTREME")
@@ -2483,6 +2553,8 @@ class BettingManager:
             "global_blocks": global_blocks,
             "p1_blocks": all_p1_blocks,
             "p2_blocks": all_p2_blocks,
+            "p1_adapter_readiness": p1_adapter_readiness,
+            "p2_adapter_readiness": p2_adapter_readiness,
             "disagreements": disagreements,
             "p1_raw_sig": p1_raw_sig,
             "p1_raw_act": p1_raw_act,
@@ -2618,6 +2690,7 @@ class BettingManager:
                             "authorized": p1_authorized,
                             "approved_stake": p1_stk,
                             "blocking_reasons": auth_eval["p1_blocks"],
+                            "adapter_readiness": auth_eval["p1_adapter_readiness"],
                         },
                         "p2_authority": {
                             "enabled": bool(getattr(self, "panel2_enabled", True)),
@@ -2625,6 +2698,7 @@ class BettingManager:
                             "authorized": p2_authorized,
                             "approved_stake": p2_stk,
                             "blocking_reasons": auth_eval["p2_blocks"],
+                            "adapter_readiness": auth_eval["p2_adapter_readiness"],
                             "shadow_only": False,
                         },
                         "disagreements": disagreements,
@@ -4740,12 +4814,44 @@ class BettingManager:
             self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "PANEL_UNKNOWN_LOCK", msg, panel_id=panel_id)
             return False
 
-        can_prep, prep_why = self.exec_adapter.can_prepare(panel_id)
+        try:
+            _adapter_resp = self.exec_adapter.can_prepare(panel_id)
+        except Exception as _ap_err:
+            _exc_type = type(_ap_err).__name__
+            logger.error(f"🛑 [EXECUTION ADAPTER LOCK] Panel {panel_id} can_prepare raised {_exc_type}; failing closed.")
+            self._last_exec_outcome = "REJECTED"
+            self._last_exec_reason = "ADAPTER_CHECK_FAILED"
+            self._emit_diag(
+                DiagnosticSeverity.LEVEL_3_CRITICAL,
+                "execution",
+                "ADAPTER_CHECK_FAILED",
+                f"Panel {panel_id} adapter readiness check failed ({_exc_type}).",
+                panel_id=panel_id,
+            )
+            return False
+        if (
+            not isinstance(_adapter_resp, (tuple, list))
+            or len(_adapter_resp) != 2
+            or not isinstance(_adapter_resp[0], bool)
+        ):
+            _resp_type = type(_adapter_resp).__name__
+            logger.error(f"🛑 [EXECUTION ADAPTER LOCK] Panel {panel_id} can_prepare returned malformed response ({_resp_type}); failing closed.")
+            self._last_exec_outcome = "REJECTED"
+            self._last_exec_reason = "ADAPTER_CHECK_FAILED"
+            self._emit_diag(
+                DiagnosticSeverity.LEVEL_3_CRITICAL,
+                "execution",
+                "ADAPTER_CHECK_FAILED",
+                f"Panel {panel_id} adapter readiness returned invalid response ({_resp_type}).",
+                panel_id=panel_id,
+            )
+            return False
+        can_prep, prep_why = _adapter_resp[0], str(_adapter_resp[1] or "")
         if not can_prep:
-            logger.error(f"🛑 [EXECUTION ADAPTER LOCK] Panel {panel_id} cannot prepare new order: {prep_why}")
-            self._last_exec_outcome = "UNKNOWN" if "UNKNOWN" in prep_why else "REJECTED"
+            logger.error(f"🛑 [EXECUTION ADAPTER LOCK] Panel {panel_id} cannot prepare new order.")
+            self._last_exec_outcome = "UNKNOWN" if "UNKNOWN" in prep_why.upper() else "REJECTED"
             self._last_exec_reason = "ADAPTER_PREPARE_BLOCKED"
-            self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "ADAPTER_PREPARE_BLOCKED", prep_why, panel_id=panel_id)
+            self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "execution", "ADAPTER_PREPARE_BLOCKED", f"Panel {panel_id} prepare denied", panel_id=panel_id)
             return False
 
         if len(self.panels) <= panel_index:
