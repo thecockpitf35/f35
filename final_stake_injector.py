@@ -43,10 +43,10 @@ def money(value) -> Decimal:
 
 
 def money_int(value) -> Decimal:
-    """Quantize up to whole KES (used only for final placeable stake)."""
+    """Quantize DOWN to whole KES (canonical P0 stake policy: never round up)."""
     if not isinstance(value, Decimal):
         value = Decimal(str(value))
-    return value.quantize(KES_UNIT, rounding=ROUND_HALF_UP)
+    return value.quantize(KES_UNIT, rounding=ROUND_DOWN)
 
 
 class InjectorState(str, Enum):
@@ -506,18 +506,31 @@ class FinalStakeInjector:
                 logger.warning("💉 [Injector] commit_injection refused: could not start sequence.")
                 return ""
 
-        bet_id = f"bet_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        total  = money(base_stake + injection_stake)
+        # Canonical P0 floor rounding & reserve ceiling guard (never over-commit reserve)
+        base_d = money(base_stake)
+        inj_d = money_int(injection_stake)
+        remaining_res = money(max(Decimal("0"), self.sequence_allocated_reserve - self.sequence_used_reserve))
+        if inj_d > remaining_res:
+            inj_d = money_int(remaining_res)
+        if inj_d < KES_UNIT:
+            logger.warning(
+                f"💉 [Injector] commit_injection refused: floored injection={inj_d} < 1 KES "
+                f"(requested={injection_stake}, remaining_reserve={remaining_res})."
+            )
+            return ""
 
-        self.sequence_used_reserve = money(self.sequence_used_reserve + injection_stake)
+        bet_id = f"bet_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+        total  = money(base_d + inj_d)
+
+        self.sequence_used_reserve = money(self.sequence_used_reserve + inj_d)
         self.injection_step += 1
         self._transition(InjectorState.ACTIVE)
 
         self.pending_bet = PendingBet(
             bet_id=bet_id,
             round_number=int(round_number),
-            base_stake=str(money(base_stake)),
-            injection_stake=str(money(injection_stake)),
+            base_stake=str(base_d),
+            injection_stake=str(inj_d),
             total_stake=str(total),
             injection_index=self.injection_step - 1,
             sequence_id=self.sequence_id or "",
@@ -554,6 +567,28 @@ class FinalStakeInjector:
             return False
 
         outcome_norm = (outcome or "").strip().lower()
+
+        # Reconcile actual injected_amount vs reserved pending_bet.injection_stake
+        # whenever caller supplies an explicit non-zero/different confirmed amount.
+        if (
+            self.pending_bet is not None
+            and injected_amount is not None
+            and outcome_norm in ("win", "loss")
+        ):
+            try:
+                actual_inj = money_int(injected_amount)
+                committed_inj = money(self.pending_bet.injection_stake)
+                if actual_inj >= Decimal("0") and injected_amount != Decimal("0") and actual_inj != committed_inj:
+                    delta = money(actual_inj - committed_inj)
+                    self.sequence_used_reserve = money(
+                        max(Decimal("0"), self.sequence_used_reserve + delta)
+                    )
+                    logger.warning(
+                        f"💉 [Injector] Reconciled reserve delta={delta:+} KES "
+                        f"(committed={committed_inj}, actual={actual_inj}) for bet_id={bet_id}."
+                    )
+            except Exception as rec_err:
+                logger.debug(f"💉 [Injector] Reserve reconciliation note: {rec_err}")
 
         if outcome_norm == "unknown":
             logger.error(

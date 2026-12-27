@@ -37,6 +37,8 @@ from session_cooldown import SessionCooldown
 from profit_cushion import ProfitCushion
 from capital_reservation import CapitalReservation
 from regime_t_targets import RegimeTTargets
+from stake_policy import finalise_stake_int, floor_kes_int
+from execution_adapter import verify_exact_dom_stake
 try:
     import yaml
 except ImportError:
@@ -4030,9 +4032,18 @@ class BettingManager:
             logger.warning(f"⚠️ Panel index {panel_index} out of bounds during bet execution. Available panels: {len(self.panels)}")
             return False
             
-        # Stake amount MUST be rounded UP to a whole number (no decimals) & at least 1 KES
-        actual_stake = float(max(1, math.ceil(stake)))
-        stake_int = int(actual_stake)
+        # Canonical P0 stake policy: WHOLE KES floored DOWN (never math.ceil / never inflate)
+        _exec_approval = finalise_stake_int(
+            stake,
+            (),
+            minimum_kes=max(1, int(getattr(self, "min_stake", 1) or 1)),
+        )
+        if not _exec_approval.approved:
+            logger.warning(f"🛡️ [Stake Policy] Refusing bet on panel #{panel_index + 1}: {_exec_approval.reason} (proposed={stake})")
+            self.log_error("execute_bet", "STAKE_POLICY_REJECTED", _exec_approval.reason, panel_index, stake)
+            return False
+        stake_int = _exec_approval.approved_int
+        actual_stake = float(stake_int)
         stake = actual_stake
         stake_str = str(stake_int)
             
@@ -4052,29 +4063,31 @@ class BettingManager:
             except Exception:
                 pass
 
-            is_already_set = self._matches_numeric_value(current_val, float(stake_int))
+            _cur_ok, _, _ = verify_exact_dom_stake(current_val, stake_int)
+            is_already_set = _cur_ok
             
             if not is_already_set:
                 logger.info(f"💵 Inputting stake amount: {stake_str} KES (was '{current_val}') on panel #{panel_index + 1}...")
                 await self._set_input_field_value(stake_input, stake_str, target_val=float(stake_int))
                 
-                # Double-check DOM value before placing bet
-                final_val = await stake_input.input_value()
-                if not self._matches_numeric_value(final_val, float(stake_int)):
-                    logger.warning(f"⚠️ Stake input verification check: DOM holds '{final_val}' (expected: '{stake_str}')")
-                    # Strict Safety Check: Prevent placing accidental oversized bets (e.g. 41 or 11 instead of 4 or 1)
-                    try:
-                        clean_num = float(re.sub(r"[^\d.]", "", final_val.strip()) or "0")
-                        if clean_num > float(stake_int) * 1.5:
-                            logger.error(f"🚨 [STAKE CORRUPTION SAFETY ABORT] Stake input field contains '{final_val}' (numeric: {clean_num}), which is significantly greater than intended stake {stake_int} KES! Aborting bet placement to protect balance.")
-                            self.log_error("execute_bet", "STAKE_CORRUPTION_ABORT", f"DOM value '{final_val}' > intended '{stake_str}'", panel_index, stake)
-                            return False
-                    except Exception:
-                        pass
-                else:
-                    logger.info(f"⚡ Verified stake input on panel #{panel_index + 1}: '{final_val.strip()}' == {stake_str} KES")
+                # Exact numeric DOM stake verification (P0): rejects underfill, overfill, missing & unparseable readbacks.
+                try:
+                    final_val = await stake_input.input_value()
+                except Exception as read_err:
+                    logger.error(f"🚨 [DOM VERIFICATION ABORT] Failed to read stake input on panel #{panel_index + 1}: {read_err}")
+                    self.log_error("execute_bet", "STAKE_READBACK_ERROR", str(read_err), panel_index, stake)
+                    return False
+                _dom_ok, _dom_num, _dom_reason = verify_exact_dom_stake(final_val, stake_int)
+                if not _dom_ok:
+                    logger.error(
+                        f"🚨 [STAKE VERIFICATION ABORT] DOM holds '{final_val}' != intended {stake_int} KES "
+                        f"({_dom_reason}). Aborting bet placement."
+                    )
+                    self.log_error("execute_bet", "STAKE_CORRUPTION_ABORT", f"{_dom_reason} (dom={final_val!r})", panel_index, stake)
+                    return False
+                logger.info(f"⚡ Verified EXACT stake input on panel #{panel_index + 1}: '{final_val.strip()}' == {stake_str} KES")
             else:
-                logger.info(f"💵 Stake on panel #{panel_index + 1} is already set to '{current_val.strip()}' (matches {stake_str} KES). Skipping input.")
+                logger.info(f"💵 Stake on panel #{panel_index + 1} is already set to '{current_val.strip()}' (exact match {stake_str} KES). Skipping input.")
         else:
             self.log_error("execute_bet", "INPUT_MISSING", "Could not find stake input field", panel_index, stake)
             return False
@@ -4116,30 +4129,24 @@ class BettingManager:
                         success = True
                         break
                 
-                # Fallback click: If still in BET state, click again as the first might have been swallowed by DOM refresh
+                # Reconciliation-first rule (P0): NEVER blindly click BET a second time after an ambiguous click.
                 if not success:
-                    logger.warning(f"⚠️ Button state did not transition to CANCEL after first click (still {new_state}). Retrying click...")
-                    state, btn = await self.get_button_state_and_el(panel_index)
-                    if state == "BET" and btn:
-                        try:
-                            await btn.click(timeout=1000, force=True, no_wait_after=True)
-                        except Exception as click_err:
-                            logger.warning(f"⚠️ Retried direct click on BET button failed: {click_err}. Trying standard click fallback...")
-                            await btn.click(timeout=1500, no_wait_after=True)
-                        # 2nd Polling Phase: Wait up to 0.45s (3 x 0.15s)
-                        for _ in range(3):
-                            await asyncio.sleep(0.15)
-                            new_state, _ = await self.get_button_state_and_el(panel_index)
-                            if new_state in ("CANCEL", "CASHOUT"):
-                                success = True
-                                break
-                
-                logger.info(f"🔄 Button state post-click sequence: {new_state}")
-                if not success:
-                    self.log_error("execute_bet", "STATE_MISMATCH", f"Expected button state CANCEL/CASHOUT but got {new_state}", panel_index, stake)
-                    alert_msg = f"⚠️ *Bet Placement FAILED* on Panel #{panel_index + 1} (button state mismatch: got {new_state})!"
+                    logger.warning(
+                        f"⚠️ [NO BLIND RETRY] Button state did not transition to CANCEL/CASHOUT after click "
+                        f"(got {new_state}). Marking order UNKNOWN for reconciliation — suppressing duplicate click."
+                    )
+                    if panel_index == 0:
+                        self._p1_unknown_order = True
+                    else:
+                        self._p2_unknown_order = True
+                    self.log_error("execute_bet", "STATE_UNKNOWN_RECONCILE", f"Post-click state ambiguous: {new_state} (no blind retry)", panel_index, stake)
+                    alert_msg = f"⚠️ *Bet Placement UNKNOWN (No Blind Retry)* on Panel #{panel_index + 1} (got {new_state}) — reconcile before next entry!"
                     asyncio.create_task(self.send_telegram_alert(alert_msg))
                 else:
+                    if panel_index == 0:
+                        self._p1_unknown_order = False
+                    else:
+                        self._p2_unknown_order = False
                     logger.info(f"✅ Bet placed successfully on panel #{panel_index + 1} for stake {stake:.2f} KES.")
                 return success
         elif state == "CANCEL":
@@ -4963,14 +4970,17 @@ class BettingManager:
         return float(max(1.0, math.floor(unit))) if unit >= 1.0 else float(unit)
 
     def _finalize_place_stake(self, stake: float, floor: float = 1.0) -> float:
-        """Phase A: single integerization at end of chain (place == settle basis)."""
+        """Canonical P0 integerization at end of chain using Decimal ROUND_DOWN (place == settle basis)."""
+        min_req = max(1, int(floor) if floor is not None and floor >= 1 else 1)
+        if bool((self.config or {}).get("bot", {}).get("integer_stakes_only", True)):
+            approval = finalise_stake_int(stake, (), minimum_kes=min_req)
+            return float(approval.approved_int)
         try:
             s = float(stake)
         except Exception:
-            s = float(floor)
-        s = max(float(floor), s)
-        if bool((self.config or {}).get("bot", {}).get("integer_stakes_only", True)):
-            s = float(max(1, int(math.ceil(s - 1e-9))))
+            return 0.0
+        if not math.isfinite(s) or s < float(floor):
+            return 0.0
         return s
 
     def _note_post_deep_cold(self, depth_experienced: int, ended_streak: int) -> None:
@@ -7346,23 +7356,21 @@ class BettingManager:
         self,
         signal: str,
         stake: float,
+        *,
+        other_panel_reserved: float = 0.0,
     ) -> Tuple[str, float, str]:
         """
-        Absolute last gate before physical execution.
+        Absolute last gate before physical execution (shared identically by P1 & P2).
+        Enforces canonical Decimal ROUND_DOWN whole-KES floor rounding via stake_policy.
         No downstream module is allowed to bypass this.
-        Harmony: returns structured reason codes (FINAL_GATE_* / CRA_*).
         """
         if signal != "BET":
             return signal, 0.0, self._tag_reason("FINAL_NON_BET", "non-BET signal")
-        try:
-            stake_val = float(stake)
-        except Exception:
-            return "WAIT", 0.0, self._tag_reason("FINAL_INVALID_STAKE", "invalid stake")
-        if stake_val <= 0:
-            return "WAIT", 0.0, self._tag_reason("FINAL_NON_POSITIVE_STAKE", "non-positive stake")
-        
+
         balance = self._get_authoritative_balance()
-        absolute_max = max(0.0, balance - 5.0)
+        reserved = max(0.0, float(other_panel_reserved or 0.0))
+        absolute_max = max(0.0, balance - 5.0 - reserved)
+        named_limits = {"balance_reserve_ceiling": absolute_max}
 
         cra = getattr(self, "last_capital_risk_decision", None)
         if cra is not None:
@@ -7383,28 +7391,28 @@ class BettingManager:
                     return "WAIT", 0.0, self._tag_reason(
                         code, f"CRA permitted max stake is 0.00 ({cra.reason})"
                     )
-                if stake_val > cra.max_stake:
-                    logger.info(
-                        f"🛡️ [Final Execution Gate] Stake capped by CRA ceiling: "
-                        f"{stake_val:.2f} -> {cra.max_stake:.2f} KES"
-                    )
-                    stake_val = cra.max_stake
+                named_limits["cra_max_stake"] = max(0.0, float(cra.max_stake) - reserved)
 
-        if stake_val > absolute_max:
-            logger.warning(
-                f"🛡️ [Final Execution Gate] Stake capped by balance reserve: "
-                f"{stake_val:.2f} -> {absolute_max:.2f} KES"
-            )
-            stake_val = absolute_max
-
-        if stake_val < getattr(self, "min_stake", 1.0):
+        min_req = max(1, int(getattr(self, "min_stake", 1) or 1))
+        approval = finalise_stake_int(
+            stake,
+            (),
+            named_limits=named_limits,
+            minimum_kes=min_req,
+        )
+        if not approval.approved:
+            code = "FINAL_BELOW_MIN_STAKE" if "BELOW_MIN" in approval.reason else "FINAL_INVALID_STAKE"
             return "WAIT", 0.0, self._tag_reason(
-                "FINAL_BELOW_MIN_STAKE",
-                f"Stake {stake_val:.2f} KES below platform minimum "
-                f"{getattr(self, 'min_stake', 1.0):.2f} KES",
+                code, f"Stake rejected ({approval.reason}; binding={approval.binding_limit_name}:{approval.binding_ceiling})"
             )
 
-        return "BET", stake_val, self._tag_reason("FINAL_AUTHORIZED", "authorized")
+        if float(approval.approved_int) < float(stake or 0.0):
+            logger.info(
+                f"🛡️ [Final Execution Gate] Stake floored/capped: "
+                f"{stake:.2f} -> {approval.approved_int} KES (binding={approval.binding_limit_name})"
+            )
+
+        return "BET", float(approval.approved_int), self._tag_reason("FINAL_AUTHORIZED", "authorized")
 
     def _persist_decision_snapshot(self, snapshot: Optional[DecisionSnapshot] = None):
         """Persists the complete immutable decision state for forensic audit and replay."""
@@ -7585,13 +7593,21 @@ class BettingManager:
                     crash_val, round_no, player_count, total_win, round_event_id, round_timestamp
                 )
             except Exception as proc_err:
+                _ev_key = str(round_event_id or "").strip()
+                if not _ev_key and round_timestamp:
+                    try:
+                        _ev_key = f"{round_no}|{round_timestamp}|{float(crash_val):.6f}"
+                    except Exception:
+                        _ev_key = ""
+                if _ev_key and getattr(self, "_in_flight_round_event_ids", None) is not None:
+                    self._in_flight_round_event_ids.discard(_ev_key)
                 logger.error(
                     f"⚠️ [RoundEnd] _process_round_end failed for #{round_no} "
                     f"(crash={crash_val}): {proc_err}",
                     exc_info=True,
                 )
                 # Do not re-raise: task completes "successfully" after logging so the event
-                # loop stays clean; scraper already advanced past this round.
+                # loop stays clean; failed event stays retryable because watermark was NOT committed.
 
     async def _process_round_end(
         self, crash_val: float, round_no: int, player_count=None, total_win=None,
@@ -7621,7 +7637,16 @@ class BettingManager:
                 round_no, previous_round_no,
             )
             return
-        self._last_processed_round_no = round_no
+        # Do NOT mark processed or advance durable watermark until round processing completes (P0).
+        in_flight_event_ids = getattr(self, "_in_flight_round_event_ids", None)
+        if in_flight_event_ids is None:
+            in_flight_event_ids = set()
+            self._in_flight_round_event_ids = in_flight_event_ids
+        if event_key and event_key in in_flight_event_ids:
+            logger.warning("[Deduplication] Round event %s is currently in-flight; skipping concurrent duplicate.", event_key)
+            return
+        if event_key:
+            in_flight_event_ids.add(event_key)
         # Detect forward round-number gaps without disturbing active bet sequences.
         if previous_round_no is not None:
             try:
@@ -7653,11 +7678,6 @@ class BettingManager:
                         _eng.current_streak = 0
                     if hasattr(self, "sec_consecutive_hits"):
                         self.sec_consecutive_hits = 0
-        self._last_processed_round_event_id = event_key or None
-        if event_key:
-            processed_event_ids[event_key] = True
-            if len(processed_event_ids) > 10000:
-                processed_event_ids.pop(next(iter(processed_event_ids)))
         self._current_round_event_id = event_key or None
         self._current_round_timestamp = round_timestamp
         self.current_round_no = round_no
@@ -9890,9 +9910,9 @@ class BettingManager:
             planned_stk = 1.0
             try:
                 p1_s, _, _, _, _, _ = self.engine.compute_dual_panel_parameters(self.get_wagerable_balance())
-                planned_stk = float(max(1, math.ceil(p1_s))) if p1_s > 0 else float(self.engine.base_unit)
+                planned_stk = float(floor_kes_int(p1_s, minimum_kes=1)) if p1_s > 0 else float(floor_kes_int(self.engine.base_unit, minimum_kes=1))
             except Exception:
-                planned_stk = float(max(1, math.ceil(getattr(self.engine, "base_unit", 1.0))))
+                planned_stk = float(floor_kes_int(getattr(self.engine, "base_unit", 1.0), minimum_kes=1))
             alert_msg = (
                 f"⚠️ *AGM THRESHOLD REACHED* ⚠️\n"
                 f"• Current Cold Streak: *{self.engine.current_streak}* consecutive rounds < 2.00x\n"
@@ -10399,9 +10419,14 @@ class BettingManager:
                         self.sec_state = "COMPOUNDING_PENDING"
                         self.sec_bet_round_no = round_no + 1
 
-        # Round up stakes to whole integers (no decimals) & at least 1 KES
+        # Floor stakes to whole KES (canonical P0 policy — never round up!)
         if primary_action == "BET" and primary_stake > 0:
-            primary_stake = float(max(1, math.ceil(primary_stake)))
+            _p1_floor = finalise_stake_int(primary_stake, (), minimum_kes=max(1, int(getattr(self, "min_stake", 1) or 1)))
+            if _p1_floor.approved:
+                primary_stake = float(_p1_floor.approved_int)
+            else:
+                primary_action = "WAIT"
+                primary_stake = 0.0
         # P2-Hunter: if base P2 idle, try high-odds hunter ticket (non-shadow)
         if secondary_action != "BET":
             try:
@@ -10424,8 +10449,14 @@ class BettingManager:
                 logger.debug(f"hunter place note: {_hp}")
 
         if secondary_action == "BET" and secondary_stake > 0:
-            secondary_stake = float(max(1, math.ceil(secondary_stake)))
-            self.sec_current_stake = secondary_stake
+            _p2_floor = finalise_stake_int(secondary_stake, (), minimum_kes=max(1, int(getattr(self, "min_stake", 1) or 1)))
+            if _p2_floor.approved:
+                secondary_stake = float(_p2_floor.approved_int)
+                self.sec_current_stake = secondary_stake
+            else:
+                secondary_action = "NONE"
+                secondary_stake = 0.0
+                self.sec_current_stake = 0.0
 
         # ---------------------------------------------------------------------
         # 3.45 Final Stake Injector (Deep-Martingale Turbo Exploit) Evaluation
@@ -10557,15 +10588,37 @@ class BettingManager:
                     _inj_amt_chk = Decimal("0")
                 if inj_preview.get("inject", False) or _inj_amt_chk >= Decimal("1"):
                     inj_amount = _inj_amt_chk if _inj_amt_chk >= Decimal("1") else inj_preview.get("injection_stake", Decimal("0"))
+                    # Canonical P0 ordering: apply CRA / balance ceiling BEFORE committing injector reserve!
+                    _pre_base = float(floor_kes_int(primary_stake, minimum_kes=1))
+                    _cand_combined = _pre_base + float(inj_amount)
+                    _cra_ceil = (
+                        float(self.last_capital_risk_decision.max_stake)
+                        if (self.last_capital_risk_decision is not None and not getattr(self.capital_risk, "shadow_mode", False))
+                        else _cand_combined
+                    )
+                    _bal_ceil = max(0.0, float(avail_bal or 0.0) - 5.0 - float(sec_res_needed or 0))
+                    _comb_ok = finalise_stake_int(
+                        _cand_combined,
+                        (),
+                        named_limits={"cra_ceiling": _cra_ceil, "balance_ceiling": _bal_ceil},
+                        minimum_kes=1,
+                    )
+                    effective_injection_int = max(0, _comb_ok.approved_int - int(_pre_base)) if _comb_ok.approved else 0
+                    if effective_injection_int < float(inj_amount):
+                        logger.warning(
+                            f"🛡️ [Injector] Ceiling reduced injection BEFORE commit: "
+                            f"{inj_amount} -> {effective_injection_int} KES (binding={_comb_ok.binding_limit_name})"
+                        )
+                    inj_amount = Decimal(str(effective_injection_int))
                     committed_id = ""
-                    if inj_amount > 0:
+                    if inj_amount >= Decimal("1"):
                         _dec = inj_preview.get("decision")
                         _override_stk = getattr(_dec, "effective_stake", None) if _dec is not None else None
                         _override_res = getattr(_dec, "effective_reserve_ceiling", None) if _dec is not None else inj_preview.get("effective_reserve_ceiling")
                         try:
                             try:
                                 committed_id = self.injector.commit_injection(
-                                    base_stake=Decimal(str(primary_stake)),
+                                    base_stake=Decimal(str(int(_pre_base))),
                                     injection_stake=inj_amount,
                                     round_number=int(round_no + 1),
                                     balance=Decimal(str(avail_bal)),
@@ -10574,7 +10627,7 @@ class BettingManager:
                                 )
                             except TypeError:
                                 committed_id = self.injector.commit_injection(
-                                    base_stake=Decimal(str(primary_stake)),
+                                    base_stake=Decimal(str(int(_pre_base))),
                                     injection_stake=inj_amount,
                                     round_number=int(round_no + 1),
                                     balance=Decimal(str(avail_bal)),
@@ -10584,42 +10637,22 @@ class BettingManager:
                             committed_id = ""
 
                     if committed_id:
-                        # CRA Hard Ceiling on Final Combined Stake
-                        candidate_after_injection = primary_stake + float(inj_amount)
-                        cra_ceiling = (
-                            float(self.last_capital_risk_decision.max_stake)
-                            if (self.last_capital_risk_decision is not None and not getattr(self.capital_risk, "shadow_mode", False))
-                            else candidate_after_injection
-                        )
-                        candidate_after_injection = min(candidate_after_injection, cra_ceiling)
-                        effective_injection = max(0.0, candidate_after_injection - primary_stake)
-                        if effective_injection < float(inj_amount):
-                            logger.warning(
-                                f"🛡️ [Injector] CapitalRiskAuthority reduced injection "
-                                f"{inj_amount} -> {effective_injection:.2f} KES"
-                            )
-                        inj_amount = Decimal(str(round(effective_injection, 2)))
-
+                        _committed_inj_f = float(inj_amount)
+                        primary_stake = _pre_base
                         logger.info(
-                            f"💉 [Injector Activated] Deep-Martingale Boost: Injected +{inj_amount} KES "
+                            f"💉 [Injector Activated] Deep-Martingale Boost: Injected +{_committed_inj_f:.0f} KES "
                             f"on top of Base {primary_stake:.2f} KES -> Total Stake: "
-                            f"{primary_stake + float(inj_amount):.2f} KES "
+                            f"{primary_stake + _committed_inj_f:.2f} KES "
                             f"({inj_preview.get('reason', '')})"
                         )
-                        # Fractional-rounding invariant: ensure base stake is integral
-                        if primary_stake != math.ceil(primary_stake):
-                            primary_stake = float(math.ceil(primary_stake))
-
                         self.last_base_stake = primary_stake
-                        self.last_injection_stake = float(inj_amount)
-                        primary_stake = primary_stake + float(inj_amount)
+                        self.last_injection_stake = _committed_inj_f
+                        primary_stake = primary_stake + _committed_inj_f
 
-                        # BUG FIX B Invariant: AGMEngine.settle() increments active_seq_drawdown by
-                        # base_stake (the directive), NOT actual_stake. Therefore we must manually
-                        # feed the committed injection delta into active_seq_drawdown so the subsequent
-                        # step's full recovery calculation accounts for the true cumulative loss.
+                        # Defer active_seq_drawdown mutation until physical placement succeeds (tracked for rollback).
+                        self._pending_inj_drawdown_delta = _committed_inj_f
                         self.engine.active_seq_drawdown = round(
-                            getattr(self.engine, "active_seq_drawdown", 0.0) + float(inj_amount), 2
+                            getattr(self.engine, "active_seq_drawdown", 0.0) + _committed_inj_f, 2
                         )
                     else:
                         self.last_base_stake = primary_stake
@@ -10694,30 +10727,37 @@ class BettingManager:
                             _inj_budget,
                         )
                         _add = float(max(0, int(math.floor(_add))))
-                        if _add >= 1 and _inj_budget >= _add:
-                            primary_stake = float(primary_stake + _add)
-                            inj_amount = Decimal(str(_add))
-                            self.last_injection_stake = _add
-                            logger.info(
-                                f"💉 [Injector Fallback] step={_step1} trigger={_trig.get('trigger')} "
-                                f"+{_add:.0f} KES → stake {primary_stake:.0f} | p={_pressure:.2f} | {_trig.get('reason')}"
+                        if _add >= 1 and _inj_budget >= _add and getattr(self, "injector", None) is not None:
+                            # Never bypass injector lifecycle: commit fallback injection through commit_injection()
+                            _fb_bal = Decimal(str(self.dry_run_balance if self.dry_run else (self.current_balance or 0.0)))
+                            _fb_cid = self.injector.commit_injection(
+                                base_stake=Decimal(str(int(floor_kes_int(primary_stake, minimum_kes=1)))),
+                                injection_stake=Decimal(str(int(_add))),
+                                round_number=int(round_no + 1),
+                                balance=_fb_bal,
                             )
+                            if _fb_cid:
+                                primary_stake = float(primary_stake + _add)
+                                inj_amount = Decimal(str(int(_add)))
+                                self.last_injection_stake = _add
+                                self._pending_inj_drawdown_delta = _add
+                                logger.info(
+                                    f"💉 [Injector Fallback Committed] step={_step1} trigger={_trig.get('trigger')} "
+                                    f"+{_add:.0f} KES → stake {primary_stake:.0f} | p={_pressure:.2f} | {_trig.get('reason')}"
+                                )
         except Exception as _fb_err:
             logger.debug(f"injector fallback note: {_fb_err}")
 
         if primary_action == "BET" and primary_stake > 0:
-            primary_stake = float(max(1, math.ceil(primary_stake)))
-            self.last_stake = primary_stake
-            # Final place identity — after injector / recovery mutations
-            try:
-                self.sg_register_place(
-                    "P1",
-                    float(self.last_stake),
-                    int(round_no + 1),
-                )
-                self._pending_p1_stake = float(self.last_stake)
-            except Exception:
-                pass
+            _final_p1_app = finalise_stake_int(primary_stake, (), minimum_kes=max(1, int(getattr(self, "min_stake", 1) or 1)))
+            if _final_p1_app.approved:
+                primary_stake = float(_final_p1_app.approved_int)
+                self.last_stake = primary_stake
+            else:
+                primary_action = "WAIT"
+                primary_stake = 0.0
+                self.last_stake = 0.0
+            # P0 FIX: Do NOT set _pending_p1_stake or call sg_register_place BEFORE _final_execution_gate() approves!
 
         # ---------------------------------------------------------------------
         # 3.5 Real-Time Dual-Panel Combined Solvency Margin Guard
@@ -10767,6 +10807,25 @@ class BettingManager:
                 )
                 if gate_sig != "BET":
                     logger.info(f"⏸️ [FINAL EXECUTION GATE] Physical bet suppressed: {gate_reason}")
+                    # P0 FIX: Clear all pending P1 state & roll back pre-committed injection so Round N+1 cannot phantom-settle!
+                    self.real_bet_placed_in_current_round = False
+                    p1_placed = False
+                    self._p1_bet_active = False
+                    self._pending_p1_stake = 0.0
+                    self.last_stake = 0.0
+                    self.last_base_stake = 0.0
+                    self.last_injection_stake = 0.0
+                    _dd_delta = float(getattr(self, "_pending_inj_drawdown_delta", 0.0) or 0.0)
+                    if _dd_delta > 0:
+                        self.engine.active_seq_drawdown = round(
+                            max(0.0, float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0) - _dd_delta), 2
+                        )
+                        self._pending_inj_drawdown_delta = 0.0
+                    if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
+                        try:
+                            self.injector.abort_sequence(f"Final execution gate suppressed: {gate_reason}")
+                        except Exception:
+                            pass
                     return
                 primary_stake = gate_stake
 
@@ -10778,13 +10837,12 @@ class BettingManager:
                     p1_placed = True
                     self._p1_bet_active = True
                     self._pending_p1_stake = float(primary_stake)
-                    # Re-affirm SG identity at physical/dry click (source of truth)
+                    self._pending_inj_drawdown_delta = 0.0
+                    # Register SG identity ONLY after gate approval AND successful placement (source of truth)
                     try:
                         self.sg_register_place("P1", float(primary_stake), int(round_no + 1))
                     except Exception:
                         pass
-                    # Commit injector state if injection occurred
-                    # Injector was pre-committed atomically before bet placement
                     try:
                         db_manager.insert_bet(
                             round_no=round_no + 1,
@@ -10807,7 +10865,12 @@ class BettingManager:
                     self.last_stake = 0.0
                     self.last_base_stake = 0.0
                     self.last_injection_stake = 0.0
-                    # Abort unplaced injection if commit failed
+                    _dd_delta = float(getattr(self, "_pending_inj_drawdown_delta", 0.0) or 0.0)
+                    if _dd_delta > 0:
+                        self.engine.active_seq_drawdown = round(
+                            max(0.0, float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0) - _dd_delta), 2
+                        )
+                        self._pending_inj_drawdown_delta = 0.0
                     # Roll back the pre-committed injection when the physical bet fails
                     if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
                         try:
@@ -10823,8 +10886,26 @@ class BettingManager:
                 self._pending_p1_stake = 0.0
 
         async def run_secondary_task():
-            nonlocal p2_placed, target_to_configure
+            nonlocal p2_placed, target_to_configure, secondary_stake
             if secondary_action == "BET":
+                # P0 FIX: Panel 2 MUST pass the identical last-mile Final Execution Gate,
+                # accounting for P1's committed stake so P1 + P2 never double-spend capital.
+                _p1_reserved = float(primary_stake) if p1_placed else 0.0
+                _p2_gate_sig, _p2_gate_stake, _p2_gate_reason = self._final_execution_gate(
+                    secondary_action,
+                    secondary_stake,
+                    other_panel_reserved=_p1_reserved,
+                )
+                if _p2_gate_sig != "BET":
+                    logger.info(f"⏸️ [FINAL EXECUTION GATE P2] Secondary bet suppressed: {_p2_gate_reason}")
+                    p2_placed = False
+                    self._p2_bet_active = False
+                    self._pending_p2_stake = 0.0
+                    self.sec_state = "IDLE" if self.sec_state == "WAITING_BET_1" else "IDLE"
+                    return
+                secondary_stake = _p2_gate_stake
+                self.sec_current_stake = secondary_stake
+
                 if len(self.panels) < 2:
                     logger.info("🔍 Locating panels to ensure panel #2 is available...")
                     await self.find_betting_panels()
@@ -11064,6 +11145,16 @@ class BettingManager:
 
         # Re-synchronize sequence contract lifecycle
         self._sync_sequence_contract()
+
+        # P0 FIX: Advance durable watermark & mark event PROCESSED ONLY after round pipeline succeeds!
+        self._last_processed_round_no = round_no
+        self._last_processed_round_event_id = event_key or None
+        if event_key:
+            processed_event_ids[event_key] = True
+            if len(processed_event_ids) > 10000:
+                processed_event_ids.pop(next(iter(processed_event_ids)))
+            if getattr(self, "_in_flight_round_event_ids", None) is not None:
+                self._in_flight_round_event_ids.discard(event_key)
 
         # Update Live Telemetry for UI Monitor asynchronously
         asyncio.create_task(self.monitor_ui_state())
