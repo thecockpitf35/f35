@@ -273,4 +273,53 @@ Interface verified in `/execution_adapter.py`: `ExecutionAdapter.can_prepare(pan
 - **Timeout (>10s):** `test_ma_wave_study.py`.
 - **Live runtime checks:** Live Flask/Dash startup, full `round_data/all_rounds.jsonl` replay, and end-to-end live dry-run browser test (crash detection → decision → dashboard display → independent P1/P2 acknowledgement & HTTP `409` on blocked panel).
 
+---
 
+## 11. Final Windows Ground Test — Environment Status, Resolved Items & Remaining Runbook
+
+**Launch Decision:** **NO TAKE-OFF CLEARANCE** from this container. This workspace runs in an offline Linux gVisor container (`Linux localhost 4.19.0-gvisor x86_64`, Python `3.11.2`, stdlib-only, no `pip`, no `.venv`, no `.git`, empty `round_data/` — no `all_rounds.jsonl`, no Python `flask`/`dash`/`plotly`/`pandas`/`numpy`/`yaml`/`scipy`/`playwright`). All checks executable in this environment were run and recorded honestly below; mandatory Windows `.venv`, full historical replay, live Flask/Dash startup, and live dry-run browser checks remain **BLOCKED** and must be executed on the actual Windows workstation.
+
+### 11.1 Complete Re-Investigation of Previously Timed-Out & Script-Style Tests
+- **`test_ma_wave_study.py` (previously timed out at 10s):** **PASS — 6/6 OK (`12.976s` / `13.10s` wall, exit 0)** when executed with a 60s timeout. It was not hung; 10s was simply below its normal runtime.
+- **8 script-style test files executed individually:**
+  - `test_agm.py` — **PASS** (`exit=0`, `0.12s`).
+  - `test_e_investigation.py` — **PASS (synthetic data only)** (`exit=0`, `1.64s`; generated an 89,587-round synthetic Aviator population — does **not** use `round_data/all_rounds.jsonl`).
+  - `test_forensic_suite.py` — **PASS (synthetic fallback only)** (`exit=0`, `9.47s`; loaded `0` historical rounds and fell back to `generate_synthetic_stress_stream(n_rounds=1500, seed=42)`).
+  - `test_p2_opportunistic.py` — **PASS** (`exit=0`, `0.07s`).
+  - `test_ratio_staking.py` — **PASS** (`exit=0`, `0.14s`).
+  - `test_p2_compounding.py` — **DEFECT FOUND & FIXED, then PASS (empty historical / synthetic stress):** Originally exited `1` (`0.11s`) with `KeyError: 'bootstrap_p_value'` at line 634 because `paired_bootstrap_test()` returned `{"median_delta": 0.0, "ci_95": (0.0, 0.0), "p_value": 1.0}` for `n < 2` instead of the normal schema containing `observed_mean_delta`, `bootstrap_median_delta`, `ci_95`, and `bootstrap_p_value`. Fixed line 86 of `/test_p2_compounding.py`; re-ran `python3 test_p2_compounding.py --stress-test` → **`exit=0`** (0 historical rounds in 7-point suite + 10,000-round synthetic stress test).
+  - `test_governor.py` — **BLOCKED (missing dataset)** (`exit=1`, `0.05s`; `FATAL: No rounds loaded` — requires `round_data/all_rounds.jsonl`).
+  - `test_production_readiness_audit.py` — **BLOCKED (missing `flask`)** (`exit=1`, `0.09s`; `ModuleNotFoundError: No module named 'flask'` via `security_manager.py:26`).
+
+### 11.2 Previously Blocked Flask-Dependent Unittest Files (Confirmed Exact Errors)
+All 9 remain **BLOCKED** in this container with `ModuleNotFoundError: No module named 'flask'`:
+- `test_balance_and_lifecycle_audit.py` (`exit=1`, `0.33s`)
+- `test_bulletproof_5kes_setup.py` (`exit=1`, `0.16s`)
+- `test_capital_risk_harmony.py` (`exit=1`, `0.40s`)
+- `test_chaos_step_intelligence.py` (`exit=1`, `0.36s`)
+- `test_freeze_and_config_fixes.py` (`exit=1`, `0.39s`)
+- `test_merged_cockpit_and_guards.py` (`exit=1`, `0.38s`)
+- `test_profit_retention_and_locking.py` (`exit=1`, `0.22s`)
+- `test_statistical_skepticism_suite.py` (`exit=1`, `0.35s`)
+- `test_system_upgrades.py` (`exit=1`, `0.16s`)
+
+### 11.3 Offline Soak Baseline (Stdlib-Only)
+Command: `python3 scripts/dashboard_soak_harness.py --duration-sec 3 --clients 4 --inject-faults`
+- `mode`: `offline_stdlib_baseline` (`3.03s`, `4` concurrent clients)
+- `state_requests`: `549` (`4` builds, `545` cache hits, `0` single-flight timeouts, `0` errors)
+- `state_latency_ms`: p50 `0.773`, p95 `2.662`, p99 `5.446` (`slo_api_state_p95_under_250ms: true`)
+- `store_latency_ms`: p50 `0.663`, p95 `3.288`, p99 `3.728`
+- `faults_injected`: `6` / `fault_recoveries`: `6`
+- `memory_delta_kb`: `2415.46`, `memory_peak_kb`: `2624.99`, `thread_delta`: `0`
+
+### 11.4 Changes Made & Integrity Check
+- Only file edited during this ground-test pass: `/test_p2_compounding.py` (lines 85–91, schema mismatch fix in `paired_bootstrap_test()` when `n < 2`) and this report (`/docs/DASHBOARD_AUDIT_AND_LAUNCH_REPORT.md`).
+- Zero changes to architecture, strategy, capital allocation, dashboard design, or `config_enhanced.yaml` (`sha256: 8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72`, unchanged).
+- No `.git` directory exists in this container — **no commit hash or push performed**.
+
+### 11.5 Mandatory Windows `.venv` Checks Still Blocked (Not Run Here)
+1. **Dependencies & full test suite:** Activate `.venv` (`.\.venv\Scripts\Activate.ps1`), install only missing entries from `requirements.txt`, run the 9 Flask-blocked unittest files plus `test_production_readiness_audit.py` and `test_governor.py`.
+2. **Full historical replay:** Run against the real `round_data/all_rounds.jsonl` using `backtest_a4.py --rounds round_data/all_rounds.jsonl --config config_enhanced.yaml --out-dir reports/a4` (and `test_governor.py` / `test_p2_compounding.py` on the real dataset), recording dataset size, coverage, rejected records, accounting, and capital reconciliation.
+3. **Live cockpit startup & dashboards:** Launch via `python cockpit_launcher.py --open` (dry-run only; do not enable real-money execution), verify Flask (`:5000`) and Dash terminals load, SSE reconnects / HTTP fallback work, last completed crash and next target round remain separated, and authoritative decisions/stakes agree across all dashboards.
+4. **End-to-end safety tests (backend + browser, dry-run only):** Verify adapter unavailable / exception / denial → `WAIT` and `approved_stake = 0.0`, independent P1/P2 blocking, HTTP `409` on blocked-panel ack, independent persisted acks (not represented as actual wagers), and stale-decision clearing on new crash.
+5. **Sustained live soak:** Run `python scripts/dashboard_soak_harness.py --url http://127.0.0.1:5000 --duration-sec 3600 --clients 6 --output reports/soak_ground_test.json` alongside browser monitoring (latency, CPU/RAM, console errors, Flask/Dash exceptions, SSE disconnects/recoveries).

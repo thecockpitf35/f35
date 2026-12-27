@@ -48,7 +48,7 @@ def _wait_for_health(host: str, port: int, process: subprocess.Popen, label: str
         if process.poll() is not None:
             raise RuntimeError(f"{label} exited during health check with code {process.returncode}")
         try:
-            with urllib.request.urlopen(url, timeout=5.0) as response:
+            with urllib.request.urlopen(url, timeout=15.0) as response:
                 payload = json.loads(response.read().decode("utf-8"))
             if payload.get("status") == "ok":
                 return

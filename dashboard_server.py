@@ -67,8 +67,18 @@ else:
 _SCRIPT_DIR = str(PROJECT_ROOT)
 
 
-def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None) -> Dict[str, Any]:
-    """Return authoritative SQLite <-> JSONL integrity telemetry without masking faults."""
+_INTEGRITY_CACHE_LOCK = threading.Lock()
+_INTEGRITY_CACHE_TTL_SEC = float(os.getenv("F35_INTEGRITY_CACHE_TTL_SEC", "30.0"))
+_INTEGRITY_COLD_WAIT_SEC = float(os.getenv("F35_INTEGRITY_COLD_WAIT_SEC", "0.15"))
+_INTEGRITY_CACHE_VALUE: Optional[Dict[str, Any]] = None
+_INTEGRITY_CACHE_KEY: Optional[Tuple[Any, ...]] = None
+_INTEGRITY_CACHE_AT = 0.0
+_INTEGRITY_REFRESHING = False
+
+
+def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None, *, wait_cold: bool = True) -> Dict[str, Any]:
+    """Return authoritative SQLite <-> JSONL integrity telemetry without blocking /healthz or live SSE."""
+    global _INTEGRITY_CACHE_VALUE, _INTEGRITY_CACHE_KEY, _INTEGRITY_CACHE_AT, _INTEGRITY_REFRESHING
     if _db_manager is None:
         return {
             "status": "unavailable",
@@ -78,16 +88,101 @@ def _get_data_integrity_snapshot(jsonl_path: Optional[str] = None) -> Dict[str, 
             "db_jsonl_in_sync": False,
             "parity_status": "unavailable",
         }
-    try:
-        return _db_manager.get_integrity_status(jsonl_path=jsonl_path or resolve_path(ROUNDS_REL))
-    except Exception as exc:
+
+    fn = getattr(_db_manager, "get_integrity_status", None)
+    if not callable(fn):
         return {
             "status": "unavailable",
             "source_of_truth": "sqlite_db_manager",
-            "error": str(exc),
+            "error": "get_integrity_status_missing",
             "canonical_rounds": 0,
             "db_jsonl_in_sync": False,
-            "parity_status": "error",
+            "parity_status": "unavailable",
+        }
+
+    target_path = str(jsonl_path or resolve_path(ROUNDS_REL) or "")
+    db_file = getattr(_db_manager, "_DB_PATH", None)
+    db_wal = f"{db_file}-wal" if db_file else None
+    fn_id = (id(_db_manager), id(getattr(fn, "__func__", fn)))
+    cache_key: Tuple[Any, ...] = (
+        target_path,
+        fn_id,
+        _file_sig(target_path),
+        _file_sig(db_file) if db_file else None,
+        _file_sig(db_wal) if db_wal else None,
+    )
+    now_mono = time.monotonic()
+    done_event: Optional[threading.Event] = None
+    start_bg = False
+
+    with _INTEGRITY_CACHE_LOCK:
+        key_changed = _INTEGRITY_CACHE_KEY != cache_key
+        if key_changed:
+            _INTEGRITY_CACHE_VALUE = None
+            _INTEGRITY_CACHE_KEY = cache_key
+            _INTEGRITY_CACHE_AT = 0.0
+
+        cached = _INTEGRITY_CACHE_VALUE
+        fresh = (cached is not None) and ((now_mono - _INTEGRITY_CACHE_AT) < _INTEGRITY_CACHE_TTL_SEC)
+        if fresh:
+            return dict(cached)  # type: ignore[arg-type]
+
+        if not _INTEGRITY_REFRESHING:
+            _INTEGRITY_REFRESHING = True
+            done_event = threading.Event()
+            start_bg = True
+
+    if start_bg and done_event is not None:
+        def _bg_refresh(ev: threading.Event, path_arg: str, key_arg: Tuple[Any, ...], fn_arg: Any) -> None:
+            global _INTEGRITY_CACHE_VALUE, _INTEGRITY_CACHE_KEY, _INTEGRITY_CACHE_AT, _INTEGRITY_REFRESHING
+            try:
+                res = fn_arg(jsonl_path=path_arg)
+                if not isinstance(res, dict):
+                    res = {
+                        "status": "unavailable",
+                        "source_of_truth": "sqlite_db_manager",
+                        "error": "invalid_integrity_response",
+                        "canonical_rounds": 0,
+                        "db_jsonl_in_sync": False,
+                        "parity_status": "error",
+                    }
+            except Exception as exc:
+                res = {
+                    "status": "unavailable",
+                    "source_of_truth": "sqlite_db_manager",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "canonical_rounds": 0,
+                    "db_jsonl_in_sync": False,
+                    "parity_status": "error",
+                }
+            finally:
+                with _INTEGRITY_CACHE_LOCK:
+                    if _INTEGRITY_CACHE_KEY == key_arg:
+                        _INTEGRITY_CACHE_VALUE = dict(res)
+                        _INTEGRITY_CACHE_AT = time.monotonic()
+                    _INTEGRITY_REFRESHING = False
+                ev.set()
+
+        t = threading.Thread(
+            target=_bg_refresh,
+            args=(done_event, target_path, cache_key, fn),
+            name="f35-integrity-refresh",
+            daemon=True,
+        )
+        t.start()
+        if cached is None and wait_cold and _INTEGRITY_COLD_WAIT_SEC > 0:
+            done_event.wait(timeout=_INTEGRITY_COLD_WAIT_SEC)
+
+    with _INTEGRITY_CACHE_LOCK:
+        if _INTEGRITY_CACHE_KEY == cache_key and _INTEGRITY_CACHE_VALUE is not None:
+            return dict(_INTEGRITY_CACHE_VALUE)
+        return {
+            "status": "indexing",
+            "source_of_truth": "sqlite_db_manager",
+            "canonical_rounds": 0,
+            "db_jsonl_in_sync": False,
+            "parity_status": "indexing",
+            "indexing": True,
         }
 
 
@@ -271,11 +366,11 @@ def read_json_safe(filepath: Optional[str]) -> Dict[str, Any]:
         return {"_read_error": str(e)}
 
 
-def read_rounds_with_total(limit: int = 100) -> Tuple[List[dict], int, Optional[str]]:
+def read_rounds_with_total(limit: int = 100, integrity: Optional[Dict[str, Any]] = None) -> Tuple[List[dict], int, Optional[str]]:
     path = resolve_path(ROUNDS_REL)
     if _db_manager is not None:
         try:
-            integ = _db_manager.get_integrity_status(jsonl_path=path)
+            integ = integrity if isinstance(integrity, dict) else _get_data_integrity_snapshot(path)
             canon_total = int(integ.get("canonical_rounds") or 0)
             if canon_total > 0:
                 rows = _db_manager.get_canonical_rounds(limit=limit if limit > 0 else 2500)
@@ -883,7 +978,8 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
     cra_risk = cra.get("risk_level") or "—"
     cra_max = _f(cra.get("max_stake"), 0.0)
 
-    rounds, total_rounds_count, _ = read_rounds_with_total(50)
+    data_integrity = _get_data_integrity_snapshot(resolve_path(ROUNDS_REL))
+    rounds, total_rounds_count, _ = read_rounds_with_total(50, integrity=data_integrity)
     recent_mults: List[float] = []
     for r in rounds[-25:]:
         m = r.get("crash_multiplier") or r.get("multiplier") or r.get("crash")
@@ -1013,7 +1109,6 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         account["source"] = data_source
 
     live_status = status if has_live else {}
-    data_integrity = _get_data_integrity_snapshot(resolve_path(ROUNDS_REL))
     round_feed_source = (
         "sqlite_db_manager"
         if int(data_integrity.get("canonical_rounds") or 0) > 0
@@ -1134,15 +1229,15 @@ def create_app():
     def healthz():
         feed_path = resolve_path(ROUNDS_REL)
         feed_status = round_data_status(feed_path)
-        data_integrity = _get_data_integrity_snapshot(feed_path)
         snap = build_state()
+        data_integrity = snap.get("data_integrity") if isinstance(snap.get("data_integrity"), dict) else {}
         return jsonify({
             "status": "ok" if data_integrity.get("status") != "unavailable" else "degraded",
             "health_state": snap.get("health_state", "UNKNOWN"),
             "lifecycle_state": snap.get("lifecycle_state", "UNKNOWN"),
             "actionable": bool(snap.get("actionable", False)),
             "round_feed_available": bool((data_integrity.get("canonical_rounds") or 0) > 0 or (feed_path and os.path.isfile(feed_path))),
-            "round_indexing": bool(feed_status.get("counting")),
+            "round_indexing": bool(feed_status.get("counting") or data_integrity.get("indexing")),
             "round_total_known": bool(feed_status.get("total_known")),
             "data_integrity": data_integrity,
             "dist_compiled": bool(has_dist),

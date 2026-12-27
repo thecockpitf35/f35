@@ -83,7 +83,12 @@ def paired_bootstrap_test(diffs: List[float], n_boot: int = 1000, seed: int = 42
     """
     n = len(diffs)
     if n < 2:
-        return {"median_delta": 0.0, "ci_95": (0.0, 0.0), "p_value": 1.0}
+        return {
+            "observed_mean_delta": 0.0,
+            "bootstrap_median_delta": 0.0,
+            "ci_95": (0.0, 0.0),
+            "bootstrap_p_value": 1.0,
+        }
     rng = random.Random(seed)
     boot_means = []
     zero_crossings = 0

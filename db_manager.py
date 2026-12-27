@@ -2515,20 +2515,56 @@ def insert_round(round_data: dict):
     return res
 
 
+_JSONL_COUNT_CACHE_LOCK = threading.Lock()
+_JSONL_COUNT_CACHE: Dict[str, Tuple[int, int, int, Optional[int], Optional[float]]] = {}
+
+
 def _jsonl_count_and_tail(jsonl_path: str) -> Tuple[bool, int, Optional[int], Optional[float]]:
     if not jsonl_path or not os.path.isfile(jsonl_path):
         return False, 0, None, None
+    try:
+        st = os.stat(jsonl_path)
+        size = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+    except OSError:
+        return False, 0, None, None
+
+    cache_key = os.path.abspath(jsonl_path)
+    with _JSONL_COUNT_CACHE_LOCK:
+        cached = _JSONL_COUNT_CACHE.get(cache_key)
+        if cached is not None and cached[0] == size and cached[1] == mtime_ns:
+            return True, cached[2], cached[3], cached[4]
+
     count = 0
     tail_rnum: Optional[int] = None
     tail_mult: Optional[float] = None
     try:
+        # Count non-empty lines with 1 MiB binary chunk reads (orders of magnitude faster on Windows NTFS).
+        chunk_size = 1024 * 1024
+        carry = b""
         with open(jsonl_path, "rb") as f:
-            for raw in f:
-                if raw.strip():
-                    count += 1
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                data = carry + chunk
+                last_nl = data.rfind(b"\n")
+                if last_nl < 0:
+                    carry = data
+                    continue
+                complete = data[: last_nl + 1]
+                carry = data[last_nl + 1 :]
+                if b"\n\n" not in complete and b"\r\n\r\n" not in complete and not complete.startswith((b"\n", b"\r\n")) and b"\n \n" not in complete:
+                    count += complete.count(b"\n")
+                else:
+                    for raw in complete.splitlines():
+                        if raw.strip():
+                            count += 1
+            if carry.strip():
+                count += 1
+
         # Parse last non-empty line efficiently
         with open(jsonl_path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
             f.seek(max(0, size - 65536))
             chunk = f.read().decode("utf-8", errors="ignore")
         for line in reversed(chunk.splitlines()):
@@ -2547,6 +2583,11 @@ def _jsonl_count_and_tail(jsonl_path: str) -> Tuple[bool, int, Optional[int], Op
                 continue
     except Exception:
         return True, count, None, None
+
+    with _JSONL_COUNT_CACHE_LOCK:
+        if len(_JSONL_COUNT_CACHE) > 16:
+            _JSONL_COUNT_CACHE.clear()
+        _JSONL_COUNT_CACHE[cache_key] = (size, mtime_ns, count, tail_rnum, tail_mult)
     return True, count, tail_rnum, tail_mult
 
 

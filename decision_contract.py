@@ -625,11 +625,13 @@ def evaluate_dashboard_freshness(
     if cache_stale:
         blocking_reasons.append(f"Dashboard state cache is stale ({stale_reason or 'cache_stale'}).")
 
-    integrity_ok = di_status not in ("unavailable", "error", "corrupt", "degraded")
+    integrity_ok = di_status not in ("unavailable", "error", "corrupt", "degraded", "indexing")
     if di_status in ("unavailable", "error", "corrupt"):
         blocking_reasons.append(f"Round data integrity is {di_status}.")
     elif di_status == "degraded":
         blocking_reasons.append("Round data integrity is degraded (DB/JSONL mismatch or fault).")
+    elif di_status == "indexing":
+        blocking_reasons.append("Round data integrity check is still initializing.")
     elif di_status == "unknown":
         warnings.append("Round data integrity status has not been reported.")
 
