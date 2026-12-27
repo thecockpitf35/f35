@@ -1,0 +1,175 @@
+# F-35 Cockpit Dashboard Audit, Refinement, Performance Optimisation & Launch Readiness Report
+
+**System:** THE COCKPIT — F-35 Aviator Automation System (`https://github.com/thecockpitf35/f35`)  
+**Work Order Type:** Enhancement & integration refinement (NOT a dashboard redevelopment)  
+**Config Integrity:** `config_enhanced.yaml` **unmodified** (`sha256: 8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72`)  
+**Scope Preserved:** Existing layouts, F-35 Tactical Radar HUD, dual-panel flight deck, audio/TTS, Telegram broadcast modal, 6 lower gauges, AGM Analytics charts, Live Operations Dash, SSE streaming, single-flight state cache, ring buffers, coalescing scheduler, RBAC/security, and dry-run isolation remain intact.
+
+---
+
+## 0. Helper-Agent Review Reconciliation (Commit `7f0da5ab`)
+
+The attached helper-agent review (`Paste_December_27__2026_-_12_22PM`) evaluated GitHub commit **`7f0da5abc3298e3fa8bc655edec8884f728dff3f`** and recommended executing the Configuration Reconciliation & Backtest Fidelity Rejoinder.
+
+| Item from Helper-Agent Review | Current Workspace Status |
+|---|---|
+| Secondary-panel dry-run rejection semantics | **Already pushed & CI green** on commit `7f0da5ab`. |
+| Config Reconciliation & Backtest Fidelity Rejoinder (`betting_manager.py`, `config_validator.py`, `backtest_a4.py`, `backtest_harness.py`, `backtest_governor.py`, `test_config_and_backtest_fidelity.py`, `docs/CONFIG_RECONCILIATION_REPORT.md`, `docs/BACKTEST_FIDELITY_REPORT.md`) | **Implemented & verified locally (uncommitted)** in the immediately preceding turn; included in this turn's regression pass (**96/96** combined + **7/7** `test_dashboard_reliability`). |
+| `config_enhanced.yaml` edits (`CFG-TM-003`, `CFG-SOLV-001/002`, `CFG-TM-004/005`, `CFG-UNIT-001`, `CFG-SCALE-001`, `CFG-SIZE-002`) | **Pending explicit user approval** — file deliberately left untouched (`Valid: True`, 0 ERROR / 8 WARN / 1 INFO). |
+| Full historical replay (`210k`/`116k` datasets), `test_capital_risk_harmony` (requires `flask`), Git commit & push | **Requires Windows `.venv` / local repository** — no `.git` directory, `flask`, `dash`, `plotly`, `numpy`, `pandas`, `yaml`, or production `round_data/all_rounds.jsonl` exist in this container. |
+
+---
+
+## 1. Reconciliation Table — Previous Audit Claims & Newly Discovered Defects
+
+Classifications: `Confirmed defect`, `Partially addressed`, `Already resolved`, `Not reproducible`, `Architectural limitation`, `Requires live-runtime verification`.
+
+| ID / Area | Claim / Issue | Classification | Evidence & Current Status |
+|---|---|---|---|
+| `DASH-001` | AGM feed health, failure/stale tracking, recovery (`chartpro995.py`) | **Already resolved** (enhanced) | `_FeedHealthTracker` verified by `test_dash001_feed_health_failure_stale_and_recovery` (pass). Further enhanced with `runtime_paths.status_path` resolution & `>45s` / `>20s` staleness gating. |
+| `DASH-002` | Row/render bounds & callback telemetry (`chartpro995.py`) | **Already resolved** | `_clamp_period`, `_clamp_points_limit`, `_CallbackTelemetry` verified by `test_dash002_bounds_and_callback_telemetry` (pass). |
+| `DASH-003` | Coalescing refresh scheduler (`chartpro995.py`) | **Already resolved** | `_CoalescingScheduler` verified by `test_dash003_coalescing_scheduler_runs_single_followup_at_latest_version` (pass). |
+| `DASH-004` | SSE monotonic IDs, no-buffer headers, resync, diagnostic `/` (`dashboard_server.py`) | **Already resolved** (enhanced) | Verified 7/7 in `test_dashboard_reliability` (with `dist/` temporarily absent for diagnostic-root check). SSE `push_key` now also tracks `health_state`, `lifecycle_state`, `actionable`, `decision_id`, `effective_p1_action`, `effective_p2_action`. |
+| `DASH-005` | Single-flight state cache avoiding stampede (`dashboard_server.py`) | **Already resolved** | Verified by `test_dash005_single_flight_no_stampede_and_timeout_stale` (pass). |
+| `DASH-006` | Fail-fast dependency check & smoke override (`chartpro995.py`) | **Already resolved** | Verified by `test_dash006_startup_fails_fast_without_deps_and_flags_smoke_override` (pass). |
+| `DASH-OC-001..005` | Open remediation cards (Live Dash `/healthz`, full browser smoke, live soak, AGM/Cockpit parity) | **Partially addressed / Requires live-runtime verification** | Unified decision contract, staleness gating, preview relabeling, and startup URL/dry-run posture printing are implemented. Live Operations (`8050`) still lacks a dedicated `/healthz` endpoint (documented below as P2 follow-up), and real Flask/Dash browser soak requires Windows `.venv`. |
+| `NEW-P0-01` | `betting_manager.py` published `BET` BEFORE balance protection check, panel check, and final execution gate | **Confirmed defect → Fixed** | Pre-execution publish now emits `STANDBY` / `EVALUATING_NEXT_ROUND` / `CAPITAL_AUTHORIZED`. Final authoritative `save_status()` executes post-gate at end of `_handle_round_end_background()`. |
+| `NEW-P0-02` | `betting_manager.py` called `publish_signal()` 3× per `save_status()` with fake `1.0` fallback stake on `STANDBY` | **Confirmed defect → Fixed** | Unified into **one** atomic `build_authoritative_decision_snapshot()` embedded in `betting_status.json` and passed once to `publish_signal()`. |
+| `NEW-P0-03` | `dashboard_server.py` had contradictory thresholds: `SIGNAL_FRESH_SECONDS = 120.0` vs `SIGNAL_STALE_SECONDS = 20.0` | **Confirmed defect → Fixed** | Both aligned to `DEFAULT_SIGNAL_STALE_SECONDS` (`20.0s`) via shared `decision_contract.py`. |
+| `NEW-P0-04` | `dashboard_server.py` allowed stale `signal_state.json` `BET` to override `betting_status.json` `WAIT` | **Confirmed defect → Fixed** | `_build_state_uncached()` blocks stale and `manual_test_ingest` overrides; `evaluate_dashboard_freshness()` forces `WAIT` when non-actionable. Verified in integration test. |
+| `NEW-P0-05` | `dashboard_server.py` `/api/rounds` POST test ingest overwrote live `signal_state.json` | **Confirmed defect → Fixed** | Writes isolated `test_signal_state.json` tagged `"source": "manual_test_ingest", "simulated": True`. Verified in integration test. |
+| `NEW-P0-06` | `dashboard_server.py` `/api/ack` accepted missing/stale `decision_id` with minimal validation | **Confirmed defect → Fixed** | Replaced with `validate_and_build_ack_record(..., require_actionable=True)` checking `panel`, `decision_id`, `target_round`, actionability, and `actual_stake`; emits `operator_ack_reported` audit event; added `GET /api/acks`. |
+| `NEW-P0-07` | `chartpro995.py` ignored `F35_SIGNAL_PATH`, omitted staleness gate, and framed forecasts like live directives | **Confirmed defect → Fixed** | `update_status()` and `_update_hunter_banner()` resolve paths via `runtime_paths.status_path`, enforce `>45s` / `>20s` staleness gating (`WAIT (STALE)`), default `dry_run=True`, and explicitly label previews `Analytical Preview (Not a Wager Directive)` / `SHADOW PREVIEW` / `NOT A DIRECTIVE`. |
+| `NEW-P1-01` | `F35CockpitDashboard.tsx` had hardcoded `currentRound=1042`, fake `multCurve`, shared `ackPlaced`, optimistic ack ignoring errors, fake `LOGGED TO LEDGER` copy, stale closures, local balance mutation on live telemetry, hardcoded `(>15s)` banner, and visible test controls | **Confirmed defect → Fixed** | Replaced with authoritative `decision_contract` fields, separated `COMPLETED #X → TARGET #Y`, `Decision Evidence & Safety Audit` panel, independent `p1Ack`/`p2Ack` confirmed only on HTTP 200 (`OPERATOR ACK RECORDED (UNVERIFIED)`), optional actual stake input, ref-safe event handler, dynamic `staleThresholdSec`, and collapsed Dev/Test controls labeled `SIMULATION ONLY`. |
+| `NEW-P1-02` | `App.tsx` duplicated `/api/rounds?limit=250` polling on `f35` tab, ignored `freshness.actionable`, flipped `dryRun` optimistically in `catch`, exposed misleading local-only `AUTO-BET` toggle & global simulation bar | **Confirmed defect → Fixed** | Skips `/api/rounds` polling when `activeTab === 'f35'`, throttles header `/api/state` poll to `10s` on `f35` (`2.5s` elsewhere), honors `freshness.actionable`, reports server errors instead of flipping `dryRun`, renders read-only `ENGINE AUTO-BET: ON/OFF` when connected to live backend, gates simulation bar behind toggle, and labels simulator Telegram replies `[LOCAL SIMULATOR — NOT SENT TO BOT]`. |
+| `NEW-P2-01` | Live Operations Dash (`8050`) does not expose a dedicated `/healthz` endpoint | **Architectural limitation** | Noted in `cockpit_launcher.py` startup output; port readiness check remains active. Can be added in a future Flask-server route hook on `live_telemetry_dash.py` when Dash runtime is available for verification. |
+| `NEW-P2-02` | `test_dashboard_reliability.py` diagnostic-root test expects `dist/` to be absent | **Not reproducible when `dist/` unbuilt; expected once `npm run build` runs** | When `dist/index.html` exists, `/` correctly serves the built React app instead of the 503 missing-build diagnostic page. Verified 7/7 pass with `dist/` moved aside temporarily, then restored `dist/`. |
+
+---
+
+## 2. Files Created / Modified
+
+- **New:**
+  - `decision_contract.py` — Pure-stdlib shared authoritative decision snapshot builder, SHA-256 integrity hash, consistency validator, centralised 6-state freshness/fail-safe evaluator, independent manual operator acknowledgement validator, and AGM preview formatter.
+  - `test_dashboard_contract_and_freshness.py` — 9-test stdlib unit, integration, source-contract, and latency micro-benchmark suite.
+  - `docs/DASHBOARD_AUDIT_AND_LAUNCH_REPORT.md` — This report.
+- **Modified:**
+  - `betting_manager.py` — Crash-detection timing stamps, unified single atomic `build_authoritative_decision_snapshot()` publish in `save_status()`, pre-execution `EVALUATING_NEXT_ROUND` guard, final post-gate `save_status()` call.
+  - `dashboard_server.py` — Aligned `20.0s` thresholds, unified `freshness`/`decision`/`decision_validation`/`completed_round_number`/`target_round_number` in `/api/state`, fail-closed `/healthz`, isolated `test_signal_state.json` on `/api/rounds` POST, validated `/api/ack` + new `GET /api/acks`, extended SSE `push_key`.
+  - `live_telemetry_dash.py` — Consumes authoritative `freshness` & `decision`, displays `AUTHORITATIVE DECISION · ID · COMPLETED → TARGET`, forces `WAIT · <health_state>` when non-actionable, surfaces blocking reasons.
+  - `chartpro995.py` — `runtime_paths.status_path` resolution, staleness gates, preview-only relabeling (`Analytical Preview (Not a Wager Directive)` / `SHADOW PREVIEW` / `NOT A DIRECTIVE`).
+  - `cockpit_launcher.py` — Prints explicit `/healthz` URLs and `F35_ALLOW_LIVE_MODE` dry-run lock posture at startup.
+  - `src/F35CockpitDashboard.tsx` — Authoritative contract consumption, 6 health states & 4 lifecycle states, Completed vs Target round display, crash-to-publish & publish-to-display latency, Decision Evidence & Safety Audit panel, independent HTTP-200-verified `p1Ack`/`p2Ack` with optional actual stake, closure-safe refs, dynamic staleness limit, gated local dev controls.
+  - `src/App.tsx` — Eliminated duplicate `/api/rounds` polling on `f35` tab, aligned `isSignalCurrent` with `freshness.actionable`, fixed optimistic `dryRun` catch flip, read-only `ENGINE AUTO-BET` when live, gated Test/Sim Bar, `[LOCAL SIMULATOR — NOT SENT TO BOT]` replies.
+
+---
+
+## 3. Verification Results (Executed in This Environment)
+
+| Check | Command | Result |
+|---|---|---|
+| Python syntax compile | `python3 -m py_compile decision_contract.py betting_manager.py dashboard_server.py live_telemetry_dash.py chartpro995.py cockpit_launcher.py test_dashboard_contract_and_freshness.py` | **Exit 0** |
+| Combined stdlib regression suite | `python3 -m unittest test_dashboard_contract_and_freshness test_module_fusion_contract test_remediation_suite test_config_and_backtest_fidelity test_p0_upgrade_roadmap` | **96/96 OK** (5.484s) |
+| Existing dashboard reliability suite (with `dist/` temporarily absent for diagnostic-root assertion, then restored) | `python3 -m unittest test_dashboard_reliability -v` | **7/7 OK** (0.462s) |
+| Total offline Python tests passing | Combined above | **103/103 OK** |
+| Strict config validation | `python3 config_validator.py --config config_enhanced.yaml --strict` | **Exit 0 — Valid: True** (0 ERROR, 8 WARN, 1 INFO) |
+| Protected config SHA-256 | `sha256sum config_enhanced.yaml` | `8ee8ef23b4985909a342ec782008e8dce0515a0dcc31615296ddb8d833a86c72` (**unchanged**) |
+| TypeScript check | `npm run lint` (`tsc --noEmit`) | **Exit 0 — 0 errors** |
+| Production frontend build | `npm run build` (`vite build`) | **Exit 0** — built `dist/assets/index-DHN35qC9.js` (588.11 kB, gzip 166.34 kB) in 1.34s |
+
+---
+
+## 4. Performance Measurements
+
+- **`decision_contract` snapshot build + freshness evaluation micro-benchmark (1,000 iterations, Python 3.11 stdlib):**
+  - `mean = 0.0818 ms` | `p50 = 0.0693 ms` | `p95 = 0.1361 ms` | `p99 = 0.2624 ms` | `max = 0.5216 ms`
+  - Well under the `5.0 ms` p95 assertion in `test_contract_latency_micro_benchmark`.
+- **Previous fusion+ledger+CRA 200-round benchmark (`test_module_fusion_contract`):**
+  - `mean = 2.181 ms` | `p95 = 2.741 ms` | `peak_mem = 79.5 KiB`
+- **Frontend request reduction (`App.tsx` on `f35` tab):**
+  - Removed duplicate `/api/rounds?limit=250` fetch on `f35` tab (previously fired every `5s` alongside `F35CockpitDashboard` SSE).
+  - Reduced redundant `/api/state` header poll interval on `f35` tab from `5000 ms` → `10000 ms` (`2500 ms` on non-`f35` tabs).
+- **Frontend bundle note:** Vite reports one non-fatal chunk-size advisory (`588.11 kB > 500 kB`). Code-splitting can be considered later if needed.
+
+---
+
+## 5. Open P0 / P1 / P2 Status & Limitations
+
+- **P0 (Launch Blockers):** **0 open code defects.** All 7 backend P0 findings (`NEW-P0-01`..`07`) are fixed and covered by offline tests.
+- **P1 (Operational Safety / UX):** **0 open code defects.** `NEW-P1-01` and `NEW-P1-02` are fixed and TypeScript/Vite verified.
+- **P2 (Follow-ups / Environment-dependent verification):**
+  1. Live Flask/Dash runtime verification in Windows `.venv` (real SSE reconnect, multi-tab focus, `test_capital_risk_harmony`, full 210k/116k dataset backtest replay, 24h–72h dry-run soak).
+  2. Optional `/healthz` endpoint on `live_telemetry_dash.py` (port `8050`).
+  3. Approve or decline the 8 WARN items in `config_enhanced.yaml` (documented in `docs/CONFIG_RECONCILIATION_REPORT.md`).
+  4. Optional Vite code-splitting for the 588 kB bundle warning.
+
+**Honesty boundary:** No live browser session, Flask server, Dash server, Telegram API, broker DOM, or production `all_rounds.jsonl` dataset was executed in this container.
+
+---
+
+## 6. Windows PowerShell Launch & Verification Commands
+
+Run from your project root with `.venv` active (keeps `dry_run: true` and `F35_ALLOW_LIVE_MODE` locked off):
+
+```powershell
+# 1. Activate venv & confirm strict config + dry-run lock
+.\.venv\Scripts\Activate.ps1
+$env:F35_ALLOW_LIVE_MODE = "false"
+python config_validator.py --config config_enhanced.yaml --strict
+
+# 2. Run full offline + Flask test suites (including test_capital_risk_harmony)
+python -m unittest test_dashboard_contract_and_freshness test_module_fusion_contract test_remediation_suite test_config_and_backtest_fidelity test_p0_upgrade_roadmap test_capital_risk_harmony -v
+
+# 3. Run dashboard_reliability (only when verifying missing-dist diagnostic check, skip if dist/ already built)
+# python -m unittest test_dashboard_reliability -v
+
+# 4. Build UI (if source changed) and launch all local dashboards
+npm run build
+python cockpit_launcher.py --open
+
+# 5. Optional: launch with browser scraper in dry-run mode
+python cockpit_launcher.py --with-scraper --open
+
+# 6. Health checks (in a second PowerShell window)
+Invoke-RestMethod http://127.0.0.1:5000/healthz | ConvertTo-Json -Depth 4
+Invoke-RestMethod http://127.0.0.1:8051/healthz | ConvertTo-Json -Depth 4
+
+# 7. Graceful authenticated shutdown
+python cockpit_launcher.py --stop
+```
+
+---
+
+## 7. Dashboard URLs, Health Checks & Log Locations
+
+| Service | Default URL | Health Endpoint | Log File |
+|---|---|---|---|
+| F-35 Tactical Cockpit (UI + API + SSE) | `http://127.0.0.1:5000` | `http://127.0.0.1:5000/healthz` | `logs\dashboard_server.log` |
+| Live Operations Dash | `http://127.0.0.1:8050` | Port check only (no `/healthz` yet) | `logs\live_telemetry_dash.log` |
+| AGM Analytics (`chartpro995`) | `http://127.0.0.1:8051` | `http://127.0.0.1:8051/healthz` | `logs\chartpro995.log` |
+| Round Scraper (optional `--with-scraper`) | — | — | `logs\scraper_rebuilt.log` |
+
+**Key Runtime Files & Audit Logs:**
+- `betting_status.json` — authoritative engine status containing embedded `"decision"` snapshot (`f35.decision.v1`).
+- `signal_state.json` — atomic signal mirror synchronized to the same `decision_id`.
+- `test_signal_state.json` — isolated manual test-ingest preview (never read as live directive).
+- `acks_ledger.jsonl` (served by `GET /api/acks`) — independent P1/P2 operator-reported acknowledgements (`verification_status: "operator_reported"`).
+- `.security\launcher.json` — managed launcher PID manifest.
+- Security audit trail — emits `operator_ack_reported` events via `security_manager.audit_event`.
+
+---
+
+## 8. 12-Point Launch Handover Checklist
+
+1. **Files changed:** Listed in Section 2.
+2. **Verified previous audit findings:** Reconciled in Section 1 (`DASH-001..006`, `DASH-OC-001..005`).
+3. **New issues uncovered:** `NEW-P0-01..07`, `NEW-P1-01..02`, `NEW-P2-01..02`.
+4. **Fixes applied:** Authoritative decision contract, fail-safe freshness gate, round causality separation, Decision Evidence panel, independent HTTP-200 operator acks, isolated test ingest, AGM preview labeling, polling de-duplication, closure fixes.
+5. **Preserved functionality:** All existing HUD/radar, dual panels, audio/TTS, Telegram modal, 6 gauges, Dash charts, SSE, single-flight cache, ring buffers, coalescing scheduler, RBAC, and dry-run lock preserved.
+6. **Test results:** **103/103** Python tests passing (96/96 combined + 7/7 `test_dashboard_reliability`), `config_validator.py --strict` Valid: True, `npm run lint` 0 errors, `npm run build` OK.
+7. **Performance measurements:** `decision_contract` mean `0.0818 ms`, p95 `0.1361 ms` (1,000 iters); fusion+ledger+CRA p95 `2.741 ms`; duplicate `/api/rounds` polling removed on `f35` tab.
+8. **Limitations:** Offline container lacks Flask/Dash/Plotly/NumPy/pandas/YAML, `.git`, and production `all_rounds.jsonl`; live-browser soak and `test_capital_risk_harmony` must run in Windows `.venv`.
+9. **P0 / P1 / P2 status:** 0 open P0, 0 open P1, 4 tracked P2/runtime follow-ups (Section 5).
+10. **Windows PowerShell commands:** Exact commands in Section 6.
+11. **URLs & health checks:** Exact endpoints in Section 7.
+12. **Monitoring & log locations:** Exact paths in Section 7.

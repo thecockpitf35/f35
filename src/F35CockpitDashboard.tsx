@@ -43,6 +43,33 @@ interface SignalEvent {
   roundNumber?: number;
 }
 
+type HealthState = 'CONNECTING' | 'LIVE' | 'DEGRADED' | 'STALE' | 'OFFLINE' | 'RECOVERING';
+
+interface PanelAckState {
+  status: 'idle' | 'saving' | 'confirmed' | 'error';
+  message: string;
+  ackId?: string;
+  decisionId?: string;
+  actualStakeInput: string;
+}
+
+interface DecisionEvidenceView {
+  strategyName: string;
+  tmSummary: string;
+  nroSummary: string;
+  fusionScore: number | null;
+  fusionShadow: boolean;
+  hunterShadow: boolean;
+  p2Authority: string;
+  restrictions: string[];
+  disagreements: string[];
+  executionMode: string;
+  integrityHash: string;
+  integrityConsistent: boolean;
+  autoBetEnabled: boolean;
+  authStage: string;
+}
+
 export function F35CockpitDashboard() {
   // Audio state
   const [audioArmed, setAudioArmed] = useState<boolean>(false);
@@ -50,8 +77,9 @@ export function F35CockpitDashboard() {
   const [fullscreen, setFullscreen] = useState<boolean>(false);
   const [channelLink, setChannelLink] = useState<string>('https://t.me/f35_cockpit_signals');
   const [showChannelModal, setShowChannelModal] = useState<boolean>(false);
+  const [showTestControls, setShowTestControls] = useState<boolean>(false);
 
-  // Independent simulated accounting
+  // Simulated fallback accounting (never mutated by local simulation when live backend is connected)
   const [simBalance, setSimBalance] = useState<number>(() => {
     const saved = localStorage.getItem('f35_sim_balance');
     return saved ? parseFloat(saved) : SIMULATED_DEFAULT_BALANCE;
@@ -64,13 +92,43 @@ export function F35CockpitDashboard() {
     return new Date().toISOString().split('T')[0];
   });
 
-  // Current Live Flight & Game Signals State
+  // Authoritative Telemetry, Freshness & Round Identification State
   const [currentMultiplier, setCurrentMultiplier] = useState<number>(1.0);
-  const [currentRound, setCurrentRound] = useState<number>(1042);
-  const [sourceConnected, setSourceConnected] = useState<boolean>(true);
-  const [lastHeartbeat, setLastHeartbeat] = useState<string>('00:00:01s ago');
-  const [feedStale, setFeedStale] = useState<boolean>(false);
-  const [ackPlaced, setAckPlaced] = useState<boolean>(false);
+  const [currentRound, setCurrentRound] = useState<number>(0);
+  const [completedRound, setCompletedRound] = useState<number>(0);
+  const [targetRound, setTargetRound] = useState<number>(0);
+  const [decisionId, setDecisionId] = useState<string>('');
+  const [sourceConnected, setSourceConnected] = useState<boolean>(false);
+  const [lastHeartbeat, setLastHeartbeat] = useState<string>('connecting...');
+  const [feedStale, setFeedStale] = useState<boolean>(true);
+  const [healthState, setHealthState] = useState<HealthState>('CONNECTING');
+  const [lifecycleState, setLifecycleState] = useState<string>('WAIT_BLOCKED');
+  const [actionable, setActionable] = useState<boolean>(false);
+  const [blockingReasons, setBlockingReasons] = useState<string[]>(['Waiting for authoritative engine decision snapshot.']);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [staleThresholdSec, setStaleThresholdSec] = useState<number>(20);
+  const [crashToPublishMs, setCrashToPublishMs] = useState<number | null>(null);
+  const [pubToDisplayMs, setPubToDisplayMs] = useState<number | null>(null);
+  const [evidence, setEvidence] = useState<DecisionEvidenceView>({
+    strategyName: '—',
+    tmSummary: '—',
+    nroSummary: '—',
+    fusionScore: null,
+    fusionShadow: true,
+    hunterShadow: true,
+    p2Authority: 'STANDBY',
+    restrictions: [],
+    disagreements: [],
+    executionMode: 'DRY_RUN_VIRTUAL',
+    integrityHash: '',
+    integrityConsistent: false,
+    autoBetEnabled: false,
+    authStage: 'BLOCKED',
+  });
+
+  // Independent Panel 1 & Panel 2 Operator Acknowledgements (confirmed ONLY after HTTP 200)
+  const [p1Ack, setP1Ack] = useState<PanelAckState>({ status: 'idle', message: '', actualStakeInput: '' });
+  const [p2Ack, setP2Ack] = useState<PanelAckState>({ status: 'idle', message: '', actualStakeInput: '' });
 
   // Live CRA & Engine Telemetry Summary
   const [liveCra, setLiveCra] = useState<{
@@ -79,10 +137,10 @@ export function F35CockpitDashboard() {
     maxStake: number | null;
     reason: string;
   }>({
-    action: 'ALLOW',
-    riskLevel: 'NORMAL',
+    action: '—',
+    riskLevel: '—',
     maxStake: null,
-    reason: 'Nominal risk equilibrium',
+    reason: 'Awaiting telemetry sync',
   });
   const [liveMeta, setLiveMeta] = useState<{
     streak: number;
@@ -97,7 +155,7 @@ export function F35CockpitDashboard() {
     T: 7,
     M: 8,
     dryRun: true,
-    autoBet: true,
+    autoBet: false,
     totalRounds: 0,
     realBalance: 0,
   });
@@ -116,12 +174,12 @@ export function F35CockpitDashboard() {
     message: string;
   }>({
     status: 'STANDBY',
-    action: 'STANDBY',
-    stake: 1.0,
+    action: 'WAIT',
+    stake: 0.0,
     target: 2.0,
     step: 0,
     maxStep: 8,
-    message: 'AWAITING LIVE ENGINE TELEMETRY SYNC...'
+    message: 'AWAITING AUTHORITATIVE ENGINE TELEMETRY SYNC...'
   });
 
   // Flight Panel 2: Secondary Compounding Sieve
@@ -135,12 +193,12 @@ export function F35CockpitDashboard() {
     message: string;
   }>({
     status: 'STANDBY',
-    action: 'STANDBY',
-    stake: 1.0,
+    action: 'WAIT',
+    stake: 0.0,
     target: 2.0,
     step: 0,
     maxStep: 4,
-    message: 'SCANNING FOR CLUSTER ENTRY (≥2.0x CONVERGENCE)'
+    message: 'AWAITING AUTHORITATIVE ENGINE TELEMETRY SYNC...'
   });
 
   // Full-screen Big Screen Alert Banner
@@ -153,27 +211,38 @@ export function F35CockpitDashboard() {
     color: string;
   }>({
     active: false,
-    title: 'BET NOW',
-    amount: '2.00 KES',
+    title: 'WAIT',
+    amount: '0.00 KES',
     target: '2.00x',
     panel: 1,
     color: '#ffb800'
   });
 
-  // Multiplier curve history for display
-  const [multCurve, setMultCurve] = useState<number[]>([1.0, 1.08, 1.15, 1.25, 1.38, 1.48]);
+  // Multiplier curve history for display (populated exclusively from received rounds)
+  const [multCurve, setMultCurve] = useState<number[]>([]);
   const curveRef = useRef<HTMLCanvasElement | null>(null);
 
-  // Deduplication tracking to prevent duplicate debits
+  // Deduplication & closure-safe refs
   const processedRoundsRef = useRef<Set<string>>(new Set());
+  const currentRoundRef = useRef<number>(0);
+  const p1MaxStepRef = useRef<number>(8);
+  const liveAuthoritativeRef = useRef<boolean>(false);
+  const audioArmedRef = useRef<boolean>(false);
+  const ttsEnabledRef = useRef<boolean>(true);
+  const lastDecisionIdRef = useRef<string>('');
 
-  // 1. Midnight Reset Check: Session strictly from 00:00 to 23:59
+  useEffect(() => { currentRoundRef.current = currentRound; }, [currentRound]);
+  useEffect(() => { p1MaxStepRef.current = p1State.maxStep || liveMeta.M || 8; }, [p1State.maxStep, liveMeta.M]);
+  useEffect(() => { audioArmedRef.current = audioArmed; }, [audioArmed]);
+  useEffect(() => { ttsEnabledRef.current = ttsEnabled; }, [ttsEnabled]);
+
+  // 1. Midnight Reset Check (local simulation only when no live backend telemetry is authoritative)
   useEffect(() => {
     const timer = setInterval(() => {
+      if (liveAuthoritativeRef.current) return;
       const now = new Date();
       const todayStr = now.toISOString().split('T')[0];
       if (todayStr !== lastMidnightResetDate) {
-        // Midnight transition reached!
         setSimBalance(SIMULATED_DEFAULT_BALANCE);
         setSessionPeak(SIMULATED_DEFAULT_BALANCE);
         setSessionProfit(0.0);
@@ -182,14 +251,14 @@ export function F35CockpitDashboard() {
         setLastMidnightResetDate(todayStr);
         localStorage.setItem('f35_sim_balance', SIMULATED_DEFAULT_BALANCE.toString());
         triggerFlashAlert('SESSION REBOOT', '12,500.00 KES', 'MIDNIGHT CAPITAL RESET', 1, '#00d4ff');
-        if (audioArmed) {
+        if (audioArmedRef.current) {
           playWinTone();
-          if (ttsEnabled) speakTacticalCommand('Session reset. Simulated capital restored to twelve thousand five hundred.');
+          if (ttsEnabledRef.current) speakTacticalCommand('Session reset. Simulated capital restored to twelve thousand five hundred.');
         }
       }
     }, 10000);
     return () => clearInterval(timer);
-  }, [lastMidnightResetDate, audioArmed, ttsEnabled]);
+  }, [lastMidnightResetDate]);
 
   // 2. Draw Multiplier Trajectory Curve in HUD
   useEffect(() => {
@@ -268,17 +337,76 @@ export function F35CockpitDashboard() {
     }
   };
 
-  const handleObserverAck = (panel: number) => {
-    setAckPlaced(true);
-    if (audioArmed && ttsEnabled) {
-      speakTacticalCommand(`Order acknowledged. Manual copy placed.`);
+  const handleObserverAck = async (panel: 1 | 2) => {
+    const setAck = panel === 1 ? setP1Ack : setP2Ack;
+    const ackState = panel === 1 ? p1Ack : p2Ack;
+    const pState = panel === 1 ? p1State : p2State;
+
+    if (!actionable || pState.action !== 'BET NOW') {
+      setAck(prev => ({
+        ...prev,
+        status: 'error',
+        message: `Panel ${panel} is not actionable (${healthState} / ${pState.action}).`,
+      }));
+      return;
     }
-    fetch('/api/ack', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ round_number: currentRound, panel })
-    }).catch(() => {});
-    setTimeout(() => setAckPlaced(false), 5000);
+    if (!decisionId || targetRound <= 0) {
+      setAck(prev => ({
+        ...prev,
+        status: 'error',
+        message: 'Missing authoritative decision_id or target_round.',
+      }));
+      return;
+    }
+
+    const parsedActual = ackState.actualStakeInput.trim() === '' ? null : Number(ackState.actualStakeInput);
+    if (parsedActual !== null && (!Number.isFinite(parsedActual) || parsedActual < 0)) {
+      setAck(prev => ({
+        ...prev,
+        status: 'error',
+        message: 'Actual stake must be a non-negative number.',
+      }));
+      return;
+    }
+
+    setAck(prev => ({ ...prev, status: 'saving', message: 'Persisting operator acknowledgement...' }));
+    try {
+      const res = await fetch('/api/ack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision_id: decisionId,
+          target_round: targetRound,
+          round_number: targetRound,
+          panel,
+          approved_stake: pState.stake,
+          actual_stake: parsedActual,
+          target_multiplier: pState.target,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || body?.status !== 'acknowledged') {
+        const errMsg = body?.error || `Acknowledgement rejected (HTTP ${res.status}).`;
+        setAck(prev => ({ ...prev, status: 'error', message: errMsg }));
+        return;
+      }
+      setAck(prev => ({
+        ...prev,
+        status: 'confirmed',
+        ackId: String(body.ack_id || ''),
+        decisionId: String(body.decision_id || decisionId),
+        message: `Ack ${body.ack_id || 'saved'} — operator reported (unverified).`,
+      }));
+      if (audioArmedRef.current && ttsEnabledRef.current) {
+        speakTacticalCommand(`Panel ${panel} operator acknowledgement recorded.`);
+      }
+    } catch {
+      setAck(prev => ({
+        ...prev,
+        status: 'error',
+        message: 'Network error persisting acknowledgement. Not recorded.',
+      }));
+    }
   };
 
   // Trigger Flash Alert
@@ -296,21 +424,24 @@ export function F35CockpitDashboard() {
     }, 4000);
   };
 
-  // Simulate or Receive Live Signal Action (Independent Observer Engine)
-  const processSignalEvent = (event: SignalEvent) => {
-    const rId = event.roundNumber ?? `${currentRound}_${event.timestamp}`;
+  // Process Signal Action (ref-safe; never mutates live accounting when backend telemetry is authoritative)
+  const processSignalEvent = (event: SignalEvent, fromLocalSim = false) => {
+    const rId = event.roundNumber ?? `${currentRoundRef.current}_${event.timestamp}`;
     const eventKey = `${rId}_${event.panel}_${event.action}_${event.step}`;
-    if (processedRoundsRef.current.has(eventKey)) return; // Deduplication protection
+    if (processedRoundsRef.current.has(eventKey)) return;
     processedRoundsRef.current.add(eventKey);
     if (processedRoundsRef.current.size > 2000) {
       const oldest = processedRoundsRef.current.values().next().value;
       if (oldest) processedRoundsRef.current.delete(oldest);
     }
 
+    const mutateSimAccounting = fromLocalSim || !liveAuthoritativeRef.current;
+
     if (event.action === 'BET') {
+      const effMax = p1MaxStepRef.current || 8;
       if (event.panel === 1) {
         setP1State(prev => {
-          const effMax = prev.maxStep || liveMeta.M || 8;
+          const maxS = prev.maxStep || effMax;
           return {
             ...prev,
             status: 'LOCKED',
@@ -318,14 +449,14 @@ export function F35CockpitDashboard() {
             stake: event.stake,
             target: event.targetMultiplier,
             step: event.step,
-            maxStep: effMax,
-            message: `TARGET ACQUIRED — STEP ${event.step}/${effMax} — PLACE ${event.stake.toFixed(2)} KES`
+            maxStep: maxS,
+            message: `${fromLocalSim ? '[SIM] ' : ''}TARGET ACQUIRED — STEP ${event.step}/${maxS} — PLACE ${event.stake.toFixed(2)} KES`
           };
         });
         triggerFlashAlert('BET NOW [PANEL 1]', `${event.stake.toFixed(2)} KES`, `CASHOUT @ ${event.targetMultiplier.toFixed(2)}x`, 1, '#ffb800');
-        if (audioArmed) {
+        if (audioArmedRef.current) {
           playLockTone(event.step);
-          if (ttsEnabled) speakTacticalCommand(`Panel one. Bet ${event.stake.toFixed(0)} shillings. Target ${event.targetMultiplier.toFixed(1)}.`);
+          if (ttsEnabledRef.current) speakTacticalCommand(`Panel one. Bet ${event.stake.toFixed(0)} shillings. Target ${event.targetMultiplier.toFixed(1)}.`);
         }
       } else {
         setP2State(prev => ({
@@ -335,23 +466,25 @@ export function F35CockpitDashboard() {
           stake: event.stake,
           target: event.targetMultiplier,
           step: event.step,
-          message: `TAIL MOMENTUM LOCK — STEP ${event.step} — PLACE ${event.stake.toFixed(2)} KES`
+          message: `${fromLocalSim ? '[SIM] ' : ''}TAIL MOMENTUM LOCK — STEP ${event.step} — PLACE ${event.stake.toFixed(2)} KES`
         }));
         triggerFlashAlert('BET NOW [PANEL 2]', `${event.stake.toFixed(2)} KES`, `CASHOUT @ ${event.targetMultiplier.toFixed(2)}x`, 2, '#a855f7');
-        if (audioArmed) {
+        if (audioArmedRef.current) {
           playLockTone(event.step);
-          if (ttsEnabled) speakTacticalCommand(`Panel two. Bet ${event.stake.toFixed(0)} shillings. Target ${event.targetMultiplier.toFixed(1)}.`);
+          if (ttsEnabledRef.current) speakTacticalCommand(`Panel two. Bet ${event.stake.toFixed(0)} shillings. Target ${event.targetMultiplier.toFixed(1)}.`);
         }
       }
     } else if (event.action === 'WIN') {
       const netGain = event.stake * (event.targetMultiplier - 1.0);
-      setSimBalance(prev => {
-        const next = prev + netGain;
-        localStorage.setItem('f35_sim_balance', next.toString());
-        return next;
-      });
-      setSessionProfit(prev => prev + netGain);
-      setSessionWins(prev => prev + 1);
+      if (mutateSimAccounting) {
+        setSimBalance(prev => {
+          const next = prev + netGain;
+          localStorage.setItem('f35_sim_balance', next.toString());
+          return next;
+        });
+        setSessionProfit(prev => prev + netGain);
+        setSessionWins(prev => prev + 1);
+      }
 
       if (event.panel === 1) {
         setP1State(prev => ({
@@ -359,7 +492,7 @@ export function F35CockpitDashboard() {
           status: 'DESTROYED',
           action: 'CASHOUT',
           step: 0,
-          message: `TARGET DESTROYED — CASHOUT @ ${event.targetMultiplier.toFixed(2)}x (+${netGain.toFixed(2)} KES)`
+          message: `${fromLocalSim ? '[SIM] ' : ''}TARGET DESTROYED — CASHOUT @ ${event.targetMultiplier.toFixed(2)}x (+${netGain.toFixed(2)} KES)`
         }));
       } else {
         setP2State(prev => ({
@@ -367,27 +500,29 @@ export function F35CockpitDashboard() {
           status: 'DESTROYED',
           action: 'CASHOUT',
           step: 0,
-          message: `TARGET DESTROYED — SECONDARY WIN (+${netGain.toFixed(2)} KES)`
+          message: `${fromLocalSim ? '[SIM] ' : ''}TARGET DESTROYED — SECONDARY WIN (+${netGain.toFixed(2)} KES)`
         }));
       }
 
       triggerFlashAlert('TARGET DESTROYED', `+${netGain.toFixed(2)} KES`, `CASHOUT @ ${event.targetMultiplier.toFixed(2)}x`, event.panel, '#00ff88');
-      if (audioArmed) {
+      if (audioArmedRef.current) {
         playWinTone();
-        if (ttsEnabled) speakTacticalCommand(`Target destroyed. Cashout verified.`);
+        if (ttsEnabledRef.current) speakTacticalCommand(`Target destroyed. Cashout verified.`);
       }
     } else if (event.action === 'LOSS') {
-      setSimBalance(prev => {
-        const next = Math.max(0, prev - event.stake);
-        localStorage.setItem('f35_sim_balance', next.toString());
-        return next;
-      });
-      setSessionProfit(prev => prev - event.stake);
-      setSessionLosses(prev => prev + 1);
+      if (mutateSimAccounting) {
+        setSimBalance(prev => {
+          const next = Math.max(0, prev - event.stake);
+          localStorage.setItem('f35_sim_balance', next.toString());
+          return next;
+        });
+        setSessionProfit(prev => prev - event.stake);
+        setSessionLosses(prev => prev + 1);
+      }
 
       const nextStep = event.step + 1;
       const nextStake = event.stake * 2;
-      const effMax = p1State.maxStep || liveMeta.M || 8;
+      const effMax = p1MaxStepRef.current || 8;
 
       if (event.panel === 1) {
         setP1State(prev => ({
@@ -396,14 +531,14 @@ export function F35CockpitDashboard() {
           action: 'WAIT',
           step: nextStep,
           stake: nextStake,
-          message: `TARGET ESCAPED — MARTINGALE STEP ${nextStep}/${prev.maxStep || effMax} — NEXT BET: ${nextStake.toFixed(2)} KES`
+          message: `${fromLocalSim ? '[SIM] ' : ''}TARGET ESCAPED — STEP ${nextStep}/${prev.maxStep || effMax} — NEXT BET: ${nextStake.toFixed(2)} KES`
         }));
       }
 
       triggerFlashAlert('TARGET ESCAPED', `STEP ${nextStep}/${effMax}`, `NEXT BET: ${nextStake.toFixed(2)} KES`, event.panel, '#ff3b3b');
-      if (audioArmed) {
+      if (audioArmedRef.current) {
         playLossTone(nextStep);
-        if (ttsEnabled) speakTacticalCommand(`Target escaped. Advance to step ${nextStep}. Next bet ${nextStake.toFixed(0)}.`);
+        if (ttsEnabledRef.current) speakTacticalCommand(`Target escaped. Advance to step ${nextStep}. Next bet ${nextStake.toFixed(0)}.`);
       }
     }
   };
@@ -417,30 +552,101 @@ export function F35CockpitDashboard() {
       if (!isMounted || !data) return;
 
       setSourceConnected(true);
-      if (data.signal_stale !== undefined || data.cache_stale !== undefined) {
-        setFeedStale(Boolean(data.signal_stale || data.cache_stale));
-      }
-      if (data.signal_age_seconds !== null && data.signal_age_seconds !== undefined) {
-        setLastHeartbeat(`${data.signal_age_seconds}s ago`);
-      } else {
-        setLastHeartbeat('live sync');
-      }
-
-      if (data.last_round) {
-        setCurrentRound(Number(data.last_round.round_number || 0));
-        setCurrentMultiplier(Number(data.last_round.crash_multiplier || 1.0));
-        setMultCurve(prev => {
-          if (prev[prev.length - 1] === data.last_round.crash_multiplier) return prev;
-          const updated = [...prev, Number(data.last_round.crash_multiplier)];
-          return updated.length > 20 ? updated.slice(-20) : updated;
-        });
-      }
 
       const bs = data.betting_status || data.status || null;
       const acct = data.account || null;
       const strat = bs?.strategy || null;
       const cra = bs?.capital_risk_authority || null;
       const hasBs = Boolean(bs && typeof bs === 'object' && Object.keys(bs).length > 0);
+      const dec = (data.decision && typeof data.decision === 'object') ? data.decision : (bs?.decision || null);
+      const fr = (data.freshness && typeof data.freshness === 'object') ? data.freshness : null;
+      const decVal = (data.decision_validation && typeof data.decision_validation === 'object') ? data.decision_validation : null;
+
+      liveAuthoritativeRef.current = Boolean(hasBs || dec);
+
+      const threshold = Number(fr?.thresholds?.signal_stale_seconds ?? 20);
+      if (Number.isFinite(threshold) && threshold > 0) {
+        setStaleThresholdSec(threshold);
+      }
+
+      const rawHealth = String(fr?.health_state || (data.cache_stale || data.signal_stale || data.status_stale ? 'STALE' : (hasBs ? 'LIVE' : 'CONNECTING'))).toUpperCase();
+      const normalizedHealth: HealthState = (
+        ['CONNECTING', 'LIVE', 'DEGRADED', 'STALE', 'OFFLINE', 'RECOVERING'].includes(rawHealth)
+          ? rawHealth
+          : 'DEGRADED'
+      ) as HealthState;
+      setHealthState(normalizedHealth);
+
+      const nextLifecycle = String(fr?.lifecycle_state || dec?.lifecycle_state || 'WAIT_BLOCKED');
+      setLifecycleState(nextLifecycle);
+
+      const isActionable = fr !== null
+        ? Boolean(fr.actionable)
+        : Boolean(
+            data.data_source === 'live' &&
+            !data.signal_stale &&
+            !data.status_stale &&
+            !data.cache_stale &&
+            Boolean(data.signal_fresh) &&
+            Boolean(dec) &&
+            nextLifecycle === 'DECISION_READY'
+          );
+      setActionable(isActionable);
+      setFeedStale(!isActionable && normalizedHealth !== 'LIVE');
+
+      const nextBlocking: string[] = Array.isArray(fr?.blocking_reasons)
+        ? fr.blocking_reasons.map((r: any) => String(r))
+        : (!isActionable ? ['Telemetry not actionable — WAIT enforced by fail-safe policy.'] : []);
+      setBlockingReasons(nextBlocking);
+      setWarnings(Array.isArray(fr?.warnings) ? fr.warnings.map((w: any) => String(w)) : []);
+
+      if (data.signal_age_seconds !== null && data.signal_age_seconds !== undefined) {
+        setLastHeartbeat(`${Number(data.signal_age_seconds).toFixed(1)}s ago`);
+      } else {
+        setLastHeartbeat('live sync');
+      }
+
+      // Explicit Completed Round vs Authoritative Target Round (never frontend-computed!)
+      const compR = Number(dec?.completed_round_number ?? data.completed_round_number ?? data.last_round?.round_number ?? 0);
+      const targR = Number(dec?.target_round_number ?? data.target_round_number ?? 0);
+      if (compR > 0) setCompletedRound(compR);
+      setTargetRound(targR > 0 ? targR : 0);
+
+      const decId = String(dec?.decision_id || '');
+      if (decId !== lastDecisionIdRef.current) {
+        lastDecisionIdRef.current = decId;
+        setDecisionId(decId);
+        // Reset independent operator acknowledgements whenever the decision changes.
+        setP1Ack(prev => ({ status: 'idle', message: '', actualStakeInput: prev.status === 'confirmed' ? '' : prev.actualStakeInput }));
+        setP2Ack(prev => ({ status: 'idle', message: '', actualStakeInput: prev.status === 'confirmed' ? '' : prev.actualStakeInput }));
+      }
+
+      // Measure crash-to-publish and publish-to-display latency
+      const c2p = dec?.crash_to_publish_ms;
+      setCrashToPublishMs(typeof c2p === 'number' && Number.isFinite(c2p) ? c2p : null);
+      const pubIso = dec?.published_at_utc || dec?.created_at_utc;
+      if (pubIso) {
+        const pubMs = Date.parse(String(pubIso));
+        if (Number.isFinite(pubMs)) {
+          const delta = Math.max(0, Date.now() - pubMs);
+          setPubToDisplayMs(delta <= 600_000 ? Math.round(delta) : null);
+        }
+      } else {
+        setPubToDisplayMs(null);
+      }
+
+      if (data.last_round) {
+        setCurrentRound(Number(data.last_round.round_number || compR || 0));
+        setCurrentMultiplier(Number(data.last_round.crash_multiplier || 1.0));
+        setMultCurve(prev => {
+          const nextMult = Number(data.last_round.crash_multiplier || 0);
+          if (nextMult <= 0 || prev[prev.length - 1] === nextMult) return prev;
+          const updated = [...prev, nextMult];
+          return updated.length > 20 ? updated.slice(-20) : updated;
+        });
+      } else if (compR > 0) {
+        setCurrentRound(compR);
+      }
 
       if (hasBs || acct) {
         const isDry = bs?.dry_run ?? acct?.dry_run ?? true;
@@ -469,7 +675,7 @@ export function F35CockpitDashboard() {
           T: Number(strat?.current_T ?? strat?.base_T ?? 7),
           M: Number(strat?.current_M ?? strat?.base_M ?? 8),
           dryRun: Boolean(isDry),
-          autoBet: Boolean(bs?.auto_bet_enabled ?? data.auto_bet_enabled ?? true),
+          autoBet: Boolean(bs?.auto_bet_enabled ?? data.auto_bet_enabled ?? false),
           totalRounds: Number(data.total_rounds_recorded ?? data.total_rounds ?? 0),
           realBalance: Number(bs?.real_balance ?? acct?.real_balance ?? 0),
         });
@@ -477,112 +683,20 @@ export function F35CockpitDashboard() {
 
       if (cra) {
         setLiveCra({
-          action: String(cra.action || 'ALLOW'),
-          riskLevel: String(cra.risk_level || 'NORMAL'),
+          action: String(cra.action || '—'),
+          riskLevel: String(cra.risk_level || '—'),
           maxStake: cra.max_stake !== undefined && cra.max_stake !== null ? Number(cra.max_stake) : null,
           reason: String(cra.reason || ''),
         });
       }
 
-      const signalCurrent = Boolean(data.signal_fresh) && !Boolean(data.signal_stale);
-      const sig = signalCurrent ? (data.signal || {}) : {};
-      const p1 = sig.panel1 || (sig.panel === 1 ? sig : null);
-      const p2 = sig.panel2 || (sig.panel === 2 ? sig : null);
-
-      if (p1 && (p1.action === 'WIN' || p1.action === 'LOSS')) {
-        processSignalEvent({
-          panel: 1,
-          action: p1.action,
-          stake: Number(p1.stake || 1.0),
-          targetMultiplier: Number(p1.target || 2.0),
-          step: Number(p1.step || 1),
-          roundNumber: p1.round_number || data.last_round?.round_number,
-          timestamp: p1.timestamp || sig.timestamp || new Date().toISOString(),
-        });
-      } else if (signalCurrent && hasBs && bs.last_signal) {
-        const rawSig = String(bs.last_signal).toUpperCase();
-        const maxM = Number(strat?.current_M || strat?.base_M || 8);
-        const curStep = Number(strat?.martingale_step || 0);
-        const curStake = Number(bs.last_stake ?? strat?.martingale_start_stake ?? 1.0);
-        const curReason = String(bs.last_reason || sig.reason || 'Monitoring pre-hit variance');
-
-        if (rawSig === 'BET') {
-          setP1State({
-            status: 'LOCKED',
-            action: 'BET NOW',
-            stake: curStake,
-            target: Number(p1?.target || 2.0),
-            step: curStep + 1,
-            maxStep: maxM,
-            message: curReason,
-          });
-          processSignalEvent({
-            panel: 1,
-            action: 'BET',
-            stake: curStake,
-            targetMultiplier: Number(p1?.target || 2.0),
-            step: curStep + 1,
-            roundNumber: data.last_round?.round_number || p1?.round_number,
-            timestamp: bs.last_updated || sig.timestamp || new Date().toISOString(),
-          });
-        } else if (rawSig === 'STOP') {
-          setP1State({
-            status: 'ESCAPED',
-            action: 'WAIT',
-            stake: 0.0,
-            target: Number(p1?.target || 2.0),
-            step: curStep,
-            maxStep: maxM,
-            message: curReason,
-          });
-        } else {
-          setP1State({
-            status: 'STANDBY',
-            action: 'STANDBY',
-            stake: curStake,
-            target: Number(p1?.target || 2.0),
-            step: curStep,
-            maxStep: maxM,
-            message: curReason,
-          });
-        }
-      } else if (p1 && p1.action) {
-        if (p1.action !== 'STANDBY') {
-          processSignalEvent({
-            panel: 1,
-            action: p1.action,
-            stake: Number(p1.stake || 1.0),
-            targetMultiplier: Number(p1.target || 2.0),
-            step: Number(p1.step || 1),
-            roundNumber: p1.round_number || data.last_round?.round_number,
-            timestamp: p1.timestamp || sig.timestamp || new Date().toISOString(),
-          });
-        } else {
-          setP1State(prev => ({
-            ...prev,
-            status: 'STANDBY',
-            action: 'STANDBY',
-            stake: Number(p1.stake || prev.stake),
-            step: Number(p1.step || 0),
-            message: String(sig.reason || 'STANDBY — MONITORING COLD STREAK'),
-          }));
-        }
-      }
-
-      else if (!signalCurrent) {
-        setP1State(prev => ({
-          ...prev,
-          status: 'STANDBY',
-          action: 'STANDBY',
-          stake: 0.0,
-          message: 'Signal stale (' + String(data.signal_age_seconds ?? 'unknown') + 's); waiting for a fresh engine update.',
-        }));
-      }
-
       const sg = data.settlement_guard || bs?.settlement_guard || {};
-      const tl = data.tail_lock || sig?.tail_lock || {};
-      const h = data.hunter || sig?.hunter || bs?.hunter || {};
-      const fus = data.fusion || bs?.fusion || sig?.fusion || {};
+      const tl = data.tail_lock || data.signal?.tail_lock || {};
+      const h = data.hunter || dec?.hunter || data.signal?.hunter || bs?.hunter || {};
+      const fus = data.fusion || bs?.fusion || data.signal?.fusion || {};
+      const decEv = dec?.decision_evidence || {};
+      const tmPol = dec?.tm_policy || {};
+      const shadowObj = dec?.shadow_status || {};
 
       setTailLockActive(Boolean(tl?.active));
       setSgFrozen(Boolean(sg?.frozen));
@@ -590,44 +704,162 @@ export function F35CockpitDashboard() {
         const hState = String(h.state || h.action || 'IDLE');
         const hTier = String(h.tier || 'A');
         const hScore = Number(h.score ?? 0);
-        setHunterSummary(`${hState} T${hTier} (${hScore.toFixed(2)})`);
+        setHunterSummary(`${hState} T${hTier} (${hScore.toFixed(2)})${h.shadow !== false ? ' [SHADOW]' : ''}`);
       } else {
         setHunterSummary('');
       }
 
-      if (!signalCurrent) {
+      const restrictionsList: string[] = Array.isArray(dec?.risk_restrictions)
+        ? dec.risk_restrictions.map((r: any) => String(r))
+        : [];
+      const disagreementsList: string[] = Array.isArray(decEv?.disagreements)
+        ? decEv.disagreements.map((d: any) => String(d))
+        : [];
+      const seqM = tmPol?.sequence_contract_M ?? bs?.sequence_contract?.M_contract;
+      const curT = tmPol?.current_T ?? strat?.current_T ?? strat?.base_T;
+      const curM = tmPol?.current_M ?? strat?.current_M ?? strat?.base_M;
+      const nroRaw = decEv?.nro_status ?? strat?.nro_status ?? bs?.nro_status;
+      setEvidence({
+        strategyName: String(dec?.strategy_recommendation?.strategy || decEv?.strategy || (hasBs ? 'Primary AGM' : '—')),
+        tmSummary: curT !== undefined && curM !== undefined
+          ? `T=${curT} / M=${curM}${seqM !== undefined ? ` (Contract M=${seqM})` : ''}`
+          : '—',
+        nroSummary: nroRaw ? String(typeof nroRaw === 'object' ? (nroRaw.mode || nroRaw.state || 'ACTIVE') : nroRaw) : '—',
+        fusionScore: fus?.fusion_score !== undefined && fus?.fusion_score !== null ? Number(fus.fusion_score) : null,
+        fusionShadow: Boolean(shadowObj?.fusion_shadow_only ?? (fus?.operating_mode !== 'LIVE')),
+        hunterShadow: Boolean(shadowObj?.hunter_shadow_only ?? (h?.shadow !== false)),
+        p2Authority: String(dec?.panel2?.authorized ? 'AUTHORIZED' : (dec?.panel2?.shadow_only ? 'SHADOW ONLY' : (strat?.sec_state || 'STANDBY'))),
+        restrictions: restrictionsList,
+        disagreements: disagreementsList,
+        executionMode: String(dec?.execution_mode || ((bs?.dry_run ?? acct?.dry_run ?? true) ? 'DRY_RUN_VIRTUAL' : 'LIVE_REAL')),
+        integrityHash: String(dec?.integrity_hash || ''),
+        integrityConsistent: Boolean(decVal ? decVal.consistent : Boolean(dec?.integrity_hash)),
+        autoBetEnabled: Boolean(dec?.auto_bet_enabled ?? bs?.auto_bet_enabled ?? data.auto_bet_enabled ?? false),
+        authStage: String(dec?.authorization_stage || 'BLOCKED'),
+      });
+
+      // Authoritative Panel 1 & Panel 2 directives (fail-safe: force WAIT whenever !isActionable)
+      const effP1 = String(fr?.effective_p1_action || (isActionable ? (dec?.panel1?.action || data.signal?.panel1?.action || 'WAIT') : 'WAIT')).toUpperCase();
+      const effP2 = String(fr?.effective_p2_action || (isActionable ? (dec?.panel2?.action || data.signal?.panel2?.action || 'WAIT') : 'WAIT')).toUpperCase();
+      const p1Dec = dec?.panel1 || data.signal?.panel1 || {};
+      const p2Dec = dec?.panel2 || data.signal?.panel2 || {};
+      const maxM = Number(p1Dec.max_step || strat?.current_M || strat?.base_M || 8);
+
+      if (!isActionable) {
+        const blockText = nextBlocking[0] || `Health ${normalizedHealth} — waiting for valid authoritative decision.`;
+        setP1State(prev => ({
+          ...prev,
+          status: 'STANDBY',
+          action: 'WAIT',
+          stake: 0.0,
+          target: Number(p1Dec.target_multiplier ?? p1Dec.target ?? prev.target ?? 2.0),
+          step: Number(p1Dec.step ?? strat?.martingale_step ?? 0),
+          maxStep: maxM,
+          message: `WAIT (${normalizedHealth}): ${blockText}`,
+        }));
         setP2State(prev => ({
           ...prev,
           status: 'STANDBY',
-          action: 'STANDBY',
+          action: 'WAIT',
           stake: 0.0,
-          message: 'Signal stale (' + String(data.signal_age_seconds ?? 'unknown') + 's); waiting for a fresh engine update.',
+          target: Number(p2Dec.target_multiplier ?? p2Dec.target ?? prev.target ?? 2.0),
+          step: Number(p2Dec.step ?? strat?.sec_compound_step ?? 0),
+          maxStep: Number(p2Dec.max_step || strat?.sec_target_rounds || 4),
+          message: `WAIT (${normalizedHealth}): ${blockText}`,
         }));
-      } else if (p2 && (p2.action === 'WIN' || p2.action === 'LOSS' || p2.action === 'BET')) {
+        return;
+      }
+
+      // Actionable & LIVE authoritative state
+      if (effP1 === 'BET') {
+        const stake1 = Number(p1Dec.approved_stake ?? p1Dec.stake ?? 0);
+        const targ1 = Number(p1Dec.target_multiplier ?? p1Dec.target ?? 2.0);
+        const step1 = Number(p1Dec.step ?? strat?.martingale_step ?? 1);
+        const reason1 = String(p1Dec.reason || dec?.final_reason || 'Authoritative Panel 1 BET directive');
+        setP1State({
+          status: 'LOCKED',
+          action: 'BET NOW',
+          stake: stake1,
+          target: targ1,
+          step: step1,
+          maxStep: maxM,
+          message: reason1,
+        });
+        processSignalEvent({
+          panel: 1,
+          action: 'BET',
+          stake: stake1,
+          targetMultiplier: targ1,
+          step: step1,
+          roundNumber: targR || compR,
+          timestamp: dec?.created_at_utc || new Date().toISOString(),
+        });
+      } else if (effP1 === 'WIN' || effP1 === 'LOSS') {
+        processSignalEvent({
+          panel: 1,
+          action: effP1 as 'WIN' | 'LOSS',
+          stake: Number(p1Dec.approved_stake ?? p1Dec.stake ?? 0),
+          targetMultiplier: Number(p1Dec.target_multiplier ?? p1Dec.target ?? 2.0),
+          step: Number(p1Dec.step ?? 1),
+          roundNumber: compR || targR,
+          timestamp: dec?.created_at_utc || new Date().toISOString(),
+        });
+      } else {
+        setP1State({
+          status: effP1 === 'STOP' ? 'ESCAPED' : 'STANDBY',
+          action: 'WAIT',
+          stake: 0.0,
+          target: Number(p1Dec.target_multiplier ?? p1Dec.target ?? 2.0),
+          step: Number(p1Dec.step ?? strat?.martingale_step ?? 0),
+          maxStep: maxM,
+          message: String(p1Dec.reason || dec?.final_reason || 'Monitoring — no authorized Panel 1 entry.'),
+        });
+      }
+
+      const tlTag = tl?.active ? `TAIL-LOCK (${Number(tl.min_p_tail ?? tl.p_hat ?? 0).toFixed(2)}) • ` : '';
+      const fusTag = fus?.fusion_score !== undefined ? ` • FUS ${Number(fus.fusion_score).toFixed(2)}${shadowObj?.fusion_shadow_only !== false ? ' (SHADOW)' : ''}` : '';
+      if (effP2 === 'BET') {
+        const stake2 = Number(p2Dec.approved_stake ?? p2Dec.stake ?? 0);
+        const targ2 = Number(p2Dec.target_multiplier ?? p2Dec.target ?? 2.0);
+        const step2 = Number(p2Dec.step ?? strat?.sec_compound_step ?? 0);
+        setP2State({
+          status: 'LOCKED',
+          action: 'BET NOW',
+          stake: stake2,
+          target: targ2,
+          step: step2,
+          maxStep: Number(p2Dec.max_step || strat?.sec_target_rounds || 4),
+          message: `${tlTag}${String(p2Dec.reason || 'Authoritative Panel 2 BET directive')}${fusTag}`,
+        });
         processSignalEvent({
           panel: 2,
-          action: p2.action,
-          stake: Number(p2.stake || 1.0),
-          targetMultiplier: Number(p2.target || 2.0),
-          step: Number(p2.step || 0),
-          roundNumber: p2.round_number || data.last_round?.round_number,
-          timestamp: p2.timestamp || sig.timestamp || new Date().toISOString(),
+          action: 'BET',
+          stake: stake2,
+          targetMultiplier: targ2,
+          step: step2,
+          roundNumber: targR || compR,
+          timestamp: dec?.created_at_utc || new Date().toISOString(),
         });
-      } else if (strat) {
-        const secState = String(strat.sec_state || 'IDLE');
-        const isSecActive = ['WAITING_BET_1', 'BET_1_PENDING', 'COMPOUNDING', 'COMPOUNDING_PENDING'].includes(secState);
-        const tlTag = tl?.active ? `TAIL-LOCK (${Number(tl.min_p_tail ?? tl.p_hat ?? 0).toFixed(2)}) • ` : '';
-        const fusTag = fus?.fusion_score !== undefined ? ` • FUS ${Number(fus.fusion_score).toFixed(2)}` : '';
+      } else if (effP2 === 'WIN' || effP2 === 'LOSS') {
+        processSignalEvent({
+          panel: 2,
+          action: effP2 as 'WIN' | 'LOSS',
+          stake: Number(p2Dec.approved_stake ?? p2Dec.stake ?? 0),
+          targetMultiplier: Number(p2Dec.target_multiplier ?? p2Dec.target ?? 2.0),
+          step: Number(p2Dec.step ?? 0),
+          roundNumber: compR || targR,
+          timestamp: dec?.created_at_utc || new Date().toISOString(),
+        });
+      } else {
+        const secState = String(p2Dec.state || strat?.sec_state || 'IDLE');
         setP2State({
-          status: isSecActive ? 'LOCKED' : 'STANDBY',
-          action: isSecActive ? 'BET NOW' : 'STANDBY',
-          stake: Number(strat.sec_current_stake ?? 1.0),
-          target: Number(strat.sec_target_multiplier ?? 2.0),
-          step: Number(strat.sec_compound_step ?? 0),
-          maxStep: Number(strat.sec_target_rounds || 4),
-          message: isSecActive
-            ? `${tlTag}SECONDARY ${secState} — COMPOUND ${Number(strat.sec_compound_step ?? 0)}/${Number(strat.sec_target_rounds || 4)}${fusTag}`
-            : `${tlTag}SIEVE STATE: ${secState} — SCANNING FOR CLUSTER ENTRY${fusTag}`,
+          status: 'STANDBY',
+          action: 'WAIT',
+          stake: 0.0,
+          target: Number(p2Dec.target_multiplier ?? strat?.sec_target_multiplier ?? 2.0),
+          step: Number(p2Dec.step ?? strat?.sec_compound_step ?? 0),
+          maxStep: Number(p2Dec.max_step || strat?.sec_target_rounds || 4),
+          message: `${tlTag}SIEVE STATE: ${secState}${p2Dec.shadow_only ? ' [SHADOW ONLY]' : ''}${fusTag}`,
         });
       }
     };
@@ -662,13 +894,25 @@ export function F35CockpitDashboard() {
       try {
         const res = await fetch('/api/state', { signal: controller.signal });
         if (!res.ok) {
-          if (isMounted) setSourceConnected(false);
+          if (isMounted) {
+            setSourceConnected(false);
+            setHealthState('OFFLINE');
+            setActionable(false);
+            setFeedStale(true);
+            setBlockingReasons([`Backend telemetry HTTP ${res.status}.`]);
+          }
           return;
         }
         const data = await res.json();
         applyTelemetryPayload(data);
       } catch {
-        if (isMounted) setSourceConnected(false);
+        if (isMounted) {
+          setSourceConnected(false);
+          setHealthState('OFFLINE');
+          setActionable(false);
+          setFeedStale(true);
+          setBlockingReasons(['Backend telemetry unreachable (offline).']);
+        }
       } finally {
         clearTimeout(timeoutId);
       }
@@ -821,16 +1065,33 @@ export function F35CockpitDashboard() {
                 {liveMeta.dryRun ? 'DRY-RUN SIM' : 'LIVE MONEY'}
               </span>
               <span className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border font-mono ${
-                sourceConnected
+                healthState === 'LIVE'
                   ? 'bg-emerald-950/80 text-emerald-400 border-emerald-800'
+                  : healthState === 'CONNECTING' || healthState === 'RECOVERING'
+                  ? 'bg-cyan-950/80 text-cyan-300 border-cyan-800'
+                  : healthState === 'STALE' || healthState === 'DEGRADED'
+                  ? 'bg-amber-950/80 text-amber-300 border-amber-700'
                   : 'bg-rose-950/80 text-rose-400 border-rose-800'
               }`}>
-                <span className={`w-1.5 h-1.5 rounded-full ${sourceConnected ? 'bg-emerald-400 animate-ping' : 'bg-rose-400'}`} />
-                {sourceConnected ? `ROUND #${currentRound}` : 'OFFLINE'}
+                <span className={`w-1.5 h-1.5 rounded-full ${
+                  healthState === 'LIVE' ? 'bg-emerald-400 animate-ping'
+                    : healthState === 'OFFLINE' ? 'bg-rose-400'
+                    : 'bg-amber-400'
+                }`} />
+                {healthState}
+              </span>
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold border border-slate-700 bg-slate-900 text-slate-300 font-mono">
+                {lifecycleState}
               </span>
             </div>
             <p className="text-[11px] font-mono tracking-wider text-slate-400">
-              STREAK {liveMeta.streak}/{liveMeta.T} • CRA: {liveCra.action} ({liveCra.riskLevel}) • LIVE BAL: {liveMeta.realBalance.toFixed(2)} KES{hunterSummary ? ` • HUNTER: ${hunterSummary}` : ''}{tailLockActive ? ' • TAIL-LOCK' : ''}{sgFrozen ? ' • SG-FROZEN' : ''}
+              COMPLETED #{completedRound > 0 ? completedRound : '—'} → TARGET #{targetRound > 0 ? targetRound : '—'}
+              {decisionId ? ` • ID ${decisionId}` : ''}
+              {crashToPublishMs !== null ? ` • C→P ${crashToPublishMs.toFixed(0)}ms` : ''}
+              {pubToDisplayMs !== null ? ` • P→UI ${pubToDisplayMs}ms` : ''}
+            </p>
+            <p className="text-[10px] font-mono tracking-wider text-slate-500">
+              STREAK {liveMeta.streak}/{liveMeta.T} • CRA: {liveCra.action} ({liveCra.riskLevel}){hunterSummary ? ` • HUNTER: ${hunterSummary}` : ''}{tailLockActive ? ' • TAIL-LOCK' : ''}{sgFrozen ? ' • SG-FROZEN' : ''}
             </p>
           </div>
         </div>
@@ -913,15 +1174,21 @@ export function F35CockpitDashboard() {
 
       {/* ── Main Dual Windscreen Flight Deck (F-35 Cockpit) ── */}
       <main className="relative z-10 flex-1 p-3 md:p-5 flex flex-col gap-4 max-w-[1920px] w-full mx-auto">
-        {/* Signal Feed Staleness Alert Banner (P0 Guard) */}
-        {feedStale && (
-          <div className="bg-rose-950/90 border-2 border-rose-500 rounded-xl p-3 flex items-center justify-between text-rose-200 text-xs font-mono font-bold animate-pulse shadow-lg shadow-rose-900/40">
+        {/* Centralised Health / Non-Actionable Safety Banner (P0 Guard) */}
+        {(!actionable || feedStale) && (
+          <div className={`rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono font-bold border-2 shadow-lg ${
+            healthState === 'CONNECTING' || healthState === 'RECOVERING'
+              ? 'bg-cyan-950/70 border-cyan-500/80 text-cyan-200'
+              : 'bg-rose-950/90 border-rose-500 text-rose-200 shadow-rose-900/40'
+          }`}>
             <div className="flex items-center gap-2">
-              <AlertTriangle className="w-5 h-5 text-rose-400" />
-              <span>⚠️ SIGNAL FEED STALE (&gt;15s) — DO NOT PLACE BETS UNTIL TELEMETRY RECONNECTS</span>
+              <AlertTriangle className="w-5 h-5 shrink-0 text-amber-400" />
+              <span>
+                {healthState} · WAIT ENFORCED (signal limit {staleThresholdSec}s) — {blockingReasons[0] || 'Awaiting valid authoritative decision snapshot.'}
+              </span>
             </div>
-            <span className="text-[10px] text-rose-400 border border-rose-800 px-2 py-0.5 rounded bg-black/40">
-              LIVENESS SAFETY ACTIVE
+            <span className="text-[10px] border border-current/40 px-2 py-0.5 rounded bg-black/40">
+              FAIL-SAFE ACTIVE · ACKS DISABLED
             </span>
           </div>
         )}
@@ -1014,22 +1281,47 @@ export function F35CockpitDashboard() {
                 {p1State.message}
               </div>
 
-              {/* Observer Signal Acknowledgment Button (P3 Upgrade) */}
-              <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-center">
+              {/* Independent Panel 1 Operator Acknowledgement */}
+              <div className="mt-3 pt-2 border-t border-slate-800/80 space-y-2">
+                {actionable && p1State.action === 'BET NOW' && (
+                  <div className="flex items-center justify-center gap-2 text-[11px] font-mono">
+                    <label className="text-slate-400">Actual stake (optional):</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder={p1State.stake.toFixed(2)}
+                      value={p1Ack.actualStakeInput}
+                      onChange={(e) => setP1Ack(prev => ({ ...prev, actualStakeInput: e.target.value }))}
+                      className="w-28 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-amber-500"
+                    />
+                  </div>
+                )}
                 <button
                   onClick={() => handleObserverAck(1)}
-                  disabled={feedStale}
+                  disabled={!actionable || p1State.action !== 'BET NOW' || p1Ack.status === 'saving' || p1Ack.status === 'confirmed'}
                   className={`w-full py-2 px-4 rounded-xl font-mono text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 border transition ${
-                    ackPlaced
+                    p1Ack.status === 'confirmed'
                       ? 'bg-emerald-600/90 border-emerald-400 text-white shadow-lg shadow-emerald-600/30'
-                      : feedStale
+                      : (!actionable || p1State.action !== 'BET NOW')
                       ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed'
                       : 'bg-amber-950/80 hover:bg-amber-900 border-amber-500/80 text-amber-300 hover:shadow-lg hover:shadow-amber-500/20'
                   }`}
                 >
-                  <CheckCircle2 className={`w-4 h-4 ${ackPlaced ? 'text-white' : 'text-amber-400'}`} />
-                  <span>{ackPlaced ? 'BET PLACED & LOGGED TO LEDGER' : 'I PLACED THIS BET (ACKNOWLEDGE)'}</span>
+                  <CheckCircle2 className={`w-4 h-4 ${p1Ack.status === 'confirmed' ? 'text-white' : 'text-amber-400'}`} />
+                  <span>
+                    {p1Ack.status === 'saving'
+                      ? 'SAVING OPERATOR ACK...'
+                      : p1Ack.status === 'confirmed'
+                      ? 'OPERATOR ACK RECORDED (UNVERIFIED)'
+                      : 'ACK PANEL 1 MANUAL PLACEMENT'}
+                  </span>
                 </button>
+                {p1Ack.message && (
+                  <p className={`text-[10px] font-mono ${p1Ack.status === 'error' ? 'text-rose-400' : 'text-emerald-300'}`}>
+                    {p1Ack.message}
+                  </p>
+                )}
               </div>
             </div>
           </section>
@@ -1118,26 +1410,113 @@ export function F35CockpitDashboard() {
                 {p2State.message}
               </div>
 
-              {/* Observer Signal Acknowledgment Button for Panel 2 */}
-              <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-center">
+              {/* Independent Panel 2 Operator Acknowledgement */}
+              <div className="mt-3 pt-2 border-t border-slate-800/80 space-y-2">
+                {actionable && p2State.action === 'BET NOW' && (
+                  <div className="flex items-center justify-center gap-2 text-[11px] font-mono">
+                    <label className="text-slate-400">Actual stake (optional):</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder={p2State.stake.toFixed(2)}
+                      value={p2Ack.actualStakeInput}
+                      onChange={(e) => setP2Ack(prev => ({ ...prev, actualStakeInput: e.target.value }))}
+                      className="w-28 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-purple-500"
+                    />
+                  </div>
+                )}
                 <button
                   onClick={() => handleObserverAck(2)}
-                  disabled={feedStale}
+                  disabled={!actionable || p2State.action !== 'BET NOW' || p2Ack.status === 'saving' || p2Ack.status === 'confirmed'}
                   className={`w-full py-2 px-4 rounded-xl font-mono text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 border transition ${
-                    ackPlaced
+                    p2Ack.status === 'confirmed'
                       ? 'bg-purple-600/90 border-purple-400 text-white shadow-lg shadow-purple-600/30'
-                      : feedStale
+                      : (!actionable || p2State.action !== 'BET NOW')
                       ? 'bg-slate-900 border-slate-800 text-slate-600 cursor-not-allowed'
                       : 'bg-purple-950/80 hover:bg-purple-900 border-purple-500/80 text-purple-300 hover:shadow-lg hover:shadow-purple-500/20'
                   }`}
                 >
-                  <CheckCircle2 className={`w-4 h-4 ${ackPlaced ? 'text-white' : 'text-purple-400'}`} />
-                  <span>{ackPlaced ? 'PANEL 2 BET LOGGED TO LEDGER' : 'I PLACED PANEL 2 BET'}</span>
+                  <CheckCircle2 className={`w-4 h-4 ${p2Ack.status === 'confirmed' ? 'text-white' : 'text-purple-400'}`} />
+                  <span>
+                    {p2Ack.status === 'saving'
+                      ? 'SAVING OPERATOR ACK...'
+                      : p2Ack.status === 'confirmed'
+                      ? 'PANEL 2 ACK RECORDED (UNVERIFIED)'
+                      : 'ACK PANEL 2 MANUAL PLACEMENT'}
+                  </span>
                 </button>
+                {p2Ack.message && (
+                  <p className={`text-[10px] font-mono ${p2Ack.status === 'error' ? 'text-rose-400' : 'text-emerald-300'}`}>
+                    {p2Ack.message}
+                  </p>
+                )}
               </div>
             </div>
           </section>
         </div>
+
+        {/* ── Authoritative Decision Evidence Panel (Real Engine Outputs Only) ── */}
+        <section className="bg-[#0b0d18] border border-cyan-900/50 rounded-xl p-3.5 font-mono text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2 mb-2.5">
+            <div className="flex items-center gap-2">
+              <Info className="w-4 h-4 text-cyan-400" />
+              <span className="font-bold uppercase tracking-wider text-slate-200">Decision Evidence & Safety Audit</span>
+              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                evidence.integrityConsistent
+                  ? 'bg-emerald-950/80 text-emerald-300 border-emerald-800'
+                  : 'bg-amber-950/80 text-amber-300 border-amber-800'
+              }`}>
+                {evidence.integrityHash ? `HASH ${evidence.integrityHash} · ${evidence.integrityConsistent ? 'OK' : 'CHECK'}` : 'NO SNAPSHOT'}
+              </span>
+            </div>
+            <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-3">
+              <span>STAGE: <strong className="text-cyan-300">{evidence.authStage}</strong></span>
+              <span>MODE: <strong className="text-amber-300">{evidence.executionMode}</strong></span>
+              <span>AUTO-BET: <strong className={evidence.autoBetEnabled ? 'text-emerald-300' : 'text-slate-300'}>{evidence.autoBetEnabled ? 'ENABLED' : 'OFF'}</strong></span>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-[11px]">
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <span className="block text-[9px] text-slate-500 uppercase font-bold">Strategy</span>
+              <span className="text-slate-200 font-bold truncate block">{evidence.strategyName}</span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <span className="block text-[9px] text-slate-500 uppercase font-bold">T / M Policy</span>
+              <span className="text-cyan-300 font-bold block">{evidence.tmSummary}</span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <span className="block text-[9px] text-slate-500 uppercase font-bold">NRO Status</span>
+              <span className="text-slate-200 font-bold block">{evidence.nroSummary}</span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <span className="block text-[9px] text-slate-500 uppercase font-bold">Fusion Engine</span>
+              <span className="text-purple-300 font-bold block">
+                {evidence.fusionScore !== null ? evidence.fusionScore.toFixed(2) : '—'} {evidence.fusionShadow ? '(SHADOW)' : ''}
+              </span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <span className="block text-[9px] text-slate-500 uppercase font-bold">P2 Authority</span>
+              <span className="text-slate-200 font-bold block">{evidence.p2Authority}</span>
+            </div>
+            <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+              <span className="block text-[9px] text-slate-500 uppercase font-bold">Safety Blocks</span>
+              <span className={`font-bold block truncate ${evidence.restrictions.length > 0 || sgFrozen ? 'text-rose-400' : 'text-emerald-400'}`}>
+                {sgFrozen ? 'SG_FROZEN' : (evidence.restrictions.length > 0 ? evidence.restrictions.join(', ') : 'NONE')}
+              </span>
+            </div>
+          </div>
+          {(evidence.disagreements.length > 0 || warnings.length > 0) && (
+            <div className="mt-2 pt-2 border-t border-slate-800/70 flex flex-wrap gap-3 text-[10px]">
+              {evidence.disagreements.length > 0 && (
+                <span className="text-amber-300">Disagreements: {evidence.disagreements.join(' | ')}</span>
+              )}
+              {warnings.length > 0 && (
+                <span className="text-slate-400">Warnings: {warnings.join(' | ')}</span>
+              )}
+            </div>
+          )}
+        </section>
 
         {/* ── Lower Cockpit Instrument Cluster (6 Analog-Style Tactical Gauges) ── */}
         <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
@@ -1216,46 +1595,60 @@ export function F35CockpitDashboard() {
           </div>
         </section>
 
-        {/* ── Manual Action & Test Injection Bar (For Observers & Projection) ── */}
-        <section className="bg-[#0a0a14] border border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
-          <div className="flex items-center gap-2">
-            <span className="text-slate-400 font-bold uppercase text-[10px]">COCKPIT TESTING CONTROLS:</span>
+        {/* ── Gated Local Dev / Test Controls (hidden by default on live operator cockpit) ── */}
+        <section className="bg-[#0a0a14] border border-slate-800 rounded-xl p-3 text-xs font-mono">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10px] font-bold uppercase text-slate-500">
+              Developer Simulation Controls {showTestControls ? '— LOCAL UI ONLY (NO ENGINE EFFECT)' : ''}
+            </span>
             <button
-              onClick={() => processSignalEvent({ panel: 1, action: 'BET', stake: p1State.stake, targetMultiplier: 2.0, step: p1State.step, timestamp: new Date().toISOString() })}
-              className="px-2.5 py-1 bg-amber-950 hover:bg-amber-900 border border-amber-600 text-amber-300 font-bold rounded"
+              onClick={() => setShowTestControls(prev => !prev)}
+              className="px-2.5 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 text-[10px] font-bold"
             >
-              TRIGGER BET NOW
-            </button>
-            <button
-              onClick={() => processSignalEvent({ panel: 1, action: 'WIN', stake: p1State.stake, targetMultiplier: p1State.target, step: p1State.step, timestamp: new Date().toISOString() })}
-              className="px-2.5 py-1 bg-emerald-950 hover:bg-emerald-900 border border-emerald-600 text-emerald-300 font-bold rounded"
-            >
-              SIMULATE WIN
-            </button>
-            <button
-              onClick={() => processSignalEvent({ panel: 1, action: 'LOSS', stake: p1State.stake, targetMultiplier: p1State.target, step: p1State.step, timestamp: new Date().toISOString() })}
-              className="px-2.5 py-1 bg-rose-950 hover:bg-rose-900 border border-rose-600 text-rose-300 font-bold rounded"
-            >
-              SIMULATE LOSS
+              {showTestControls ? 'Hide Dev / Test Controls' : 'Show Dev / Test Controls'}
             </button>
           </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => {
-                setSimBalance(SIMULATED_DEFAULT_BALANCE);
-                setSessionProfit(0.0);
-                setSessionWins(0);
-                setSessionLosses(0);
-                setP1State(prev => ({ ...prev, step: 1, stake: 2.0, status: 'LOCKED', action: 'BET NOW' }));
-                localStorage.setItem('f35_sim_balance', SIMULATED_DEFAULT_BALANCE.toString());
-              }}
-              className="flex items-center gap-1 px-3 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded"
-            >
-              <RefreshCw className="w-3 h-3" />
-              RESET 12,500 BAL
-            </button>
-          </div>
+          {showTestControls && (
+            <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-amber-950/80 border border-amber-700 text-amber-300 text-[10px] font-bold">
+                  SIMULATION ONLY
+                </span>
+                <button
+                  onClick={() => processSignalEvent({ panel: 1, action: 'BET', stake: Math.max(1, p1State.stake), targetMultiplier: 2.0, step: p1State.step || 1, timestamp: new Date().toISOString() }, true)}
+                  className="px-2.5 py-1 bg-amber-950 hover:bg-amber-900 border border-amber-600 text-amber-300 font-bold rounded"
+                >
+                  SIM BET ALERT
+                </button>
+                <button
+                  onClick={() => processSignalEvent({ panel: 1, action: 'WIN', stake: Math.max(1, p1State.stake), targetMultiplier: p1State.target, step: p1State.step || 1, timestamp: new Date().toISOString() }, true)}
+                  className="px-2.5 py-1 bg-emerald-950 hover:bg-emerald-900 border border-emerald-600 text-emerald-300 font-bold rounded"
+                >
+                  SIMULATE WIN
+                </button>
+                <button
+                  onClick={() => processSignalEvent({ panel: 1, action: 'LOSS', stake: Math.max(1, p1State.stake), targetMultiplier: p1State.target, step: p1State.step || 1, timestamp: new Date().toISOString() }, true)}
+                  className="px-2.5 py-1 bg-rose-950 hover:bg-rose-900 border border-rose-600 text-rose-300 font-bold rounded"
+                >
+                  SIMULATE LOSS
+                </button>
+              </div>
+              <button
+                onClick={() => {
+                  setSimBalance(SIMULATED_DEFAULT_BALANCE);
+                  setSessionProfit(0.0);
+                  setSessionWins(0);
+                  setSessionLosses(0);
+                  setP1State(prev => ({ ...prev, step: 0, stake: 0.0, status: 'STANDBY', action: 'WAIT', message: '[SIM] Reset local display state.' }));
+                  localStorage.setItem('f35_sim_balance', SIMULATED_DEFAULT_BALANCE.toString());
+                }}
+                className="flex items-center gap-1 px-3 py-1 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 rounded"
+              >
+                <RefreshCw className="w-3 h-3" />
+                RESET SIM 12,500 BAL
+              </button>
+            </div>
+          )}
         </section>
       </main>
 

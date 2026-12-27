@@ -47,6 +47,14 @@ from heavy_tail_engine import HeavyTailEngine
 from pbdrm_shadow_engine import PBDRMShadowEngine
 from system_health_monitor import DiagnosticSeverity, SystemHealthMonitor
 try:
+    from decision_contract import (
+        DEFAULT_DECISION_TTL_SECONDS,
+        build_authoritative_decision_snapshot as _build_decision_snapshot,
+    )
+except ImportError:
+    DEFAULT_DECISION_TTL_SECONDS = 20.0
+    _build_decision_snapshot = None
+try:
     import yaml
 except ImportError:
     class _SimpleYamlFallback:
@@ -745,10 +753,59 @@ def publish_signal(action: str, panel: int = 1, **kwargs):
         if not reasons and isinstance(existing.get("reasons"), list):
             reasons = list(existing.get("reasons") or [])[:32]
 
+        decision_data = (
+            kwargs.get("decision")
+            if isinstance(kwargs.get("decision"), dict)
+            else existing.get("decision")
+        )
+        if isinstance(decision_data, dict):
+            d_p1 = decision_data.get("panel1")
+            d_p2 = decision_data.get("panel2")
+            d_h = decision_data.get("hunter")
+            if isinstance(d_p1, dict):
+                p1 = {
+                    "action": str(d_p1.get("action") or "WAIT"),
+                    "stake": float(d_p1.get("approved_stake", 0.0) or 0.0),
+                    "next_stake": float(p1.get("next_stake", d_p1.get("proposed_stake", 0.0)) or 0.0),
+                    "target": float(d_p1.get("target_multiplier", 2.0) or 2.0),
+                    "step": int(d_p1.get("step", 0) or 0),
+                    "profit": float(p1.get("profit", 0.0) or 0.0),
+                    "round_number": int(decision_data.get("target_round_number", 0) or 0),
+                }
+            if isinstance(d_p2, dict):
+                p2 = {
+                    "action": str(d_p2.get("action") or "WAIT"),
+                    "stake": float(d_p2.get("approved_stake", 0.0) or 0.0),
+                    "next_stake": float(p2.get("next_stake", d_p2.get("proposed_stake", 0.0)) or 0.0),
+                    "target": float(d_p2.get("target_multiplier", 2.0) or 2.0),
+                    "step": int(d_p2.get("step", 0) or 0),
+                    "profit": float(p2.get("profit", 0.0) or 0.0),
+                    "round_number": int(decision_data.get("target_round_number", 0) or 0),
+                }
+            if isinstance(d_h, dict):
+                hunter = {
+                    "action": str(d_h.get("action") or "WAIT"),
+                    "stake": float(d_h.get("stake", 0.0) or 0.0),
+                    "target": float(d_h.get("target_multiplier", 10.0) or 10.0),
+                    "step": int(hunter.get("step", 0) or 0),
+                    "tier": str(d_h.get("tier") or "A"),
+                    "score": float(d_h.get("score", 0.0) or 0.0),
+                    "state": str(d_h.get("state") or "IDLE"),
+                    "profit": float(hunter.get("profit", 0.0) or 0.0),
+                    "transition": str(hunter.get("transition") or ""),
+                    "clock": str(hunter.get("clock") or ""),
+                    "shadow": bool(d_h.get("shadow_only", True)),
+                }
+        now_iso = datetime.now(timezone.utc).isoformat()
         payload = {
             "schema_version": 2,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": now_iso,
+            "published_at_utc": now_iso,
             "round_number": int(kwargs.get("round_number", p1.get("round_number", 0))),
+            "completed_round_number": int(kwargs.get("completed_round_number", (decision_data or {}).get("completed_round_number", existing.get("completed_round_number", 0)) or 0)),
+            "target_round_number": int(kwargs.get("target_round_number", (decision_data or {}).get("target_round_number", kwargs.get("round_number", p1.get("round_number", 0))) or 0)),
+            "lifecycle_state": str(kwargs.get("lifecycle_state", (decision_data or {}).get("lifecycle_state", "DECISION_READY"))),
+            "authorization_stage": str(kwargs.get("authorization_stage", (decision_data or {}).get("authorization_stage", "FINAL_MANUAL_DIRECTIVE"))),
             "panel": effective_panel,
             "action": effective_action,
             "stake": effective_stake,
@@ -759,11 +816,12 @@ def publish_signal(action: str, panel: int = 1, **kwargs):
             "panel1": p1,
             "panel2": p2,
             "hunter": hunter,
-            "source": "betting_manager",
+            "source": str(kwargs.get("source", "betting_manager")),
             "reasons": reasons,
             "fusion": fusion_data if isinstance(fusion_data, dict) else None,
             "intelligence": intel_data if isinstance(intel_data, dict) else None,
             "tail_lock": tail_lock_data,
+            "decision": decision_data if isinstance(decision_data, dict) else None,
         }
         safe_atomic_write(F35_SIGNAL_PATH, payload, is_json=True)
         # Mirror next to status file so dashboard path search finds the newest copy
@@ -2199,6 +2257,136 @@ class BettingManager:
                 "arm_reason": str(getattr(self, "hunter_arm_reason", "") or ""),
             }
             tail_lock_status = getattr(self, "_last_tail_lock_pub", None)
+            r_num = int(getattr(getattr(self, "scraper", None), "round_number", 0) or 0)
+            comp_r = int(getattr(self, "_last_completed_round_number", r_num) or 0)
+            targ_r = comp_r + 1 if comp_r > 0 else (r_num + 1 if r_num > 0 else 0)
+            p1_raw_sig = str(getattr(self, "last_signal", "WAIT") or "WAIT").upper()
+            p1_act = "BET" if p1_raw_sig == "BET" else ("STOP" if p1_raw_sig == "STOP" else ("UNKNOWN_RECONCILE" if p1_raw_sig == "UNKNOWN_RECONCILE" else ("FAILED_CLICK" if p1_raw_sig == "FAILED_CLICK" else "WAIT")))
+            p1_stk = float(getattr(self, "last_stake", 0.0) or 0.0) if p1_act == "BET" else 0.0
+            p1_step = int(getattr(self.engine, "martingale_step", 0))
+            p1_max_step = int(getattr(self.engine, "current_M", getattr(self.engine, "base_M", 0)) or 0)
+            p2_state_str = str(getattr(self, "sec_state", "IDLE") or "IDLE")
+            p2_act = "BET" if p2_state_str in ("WAITING_BET_1", "BET_1_PENDING", "COMPOUNDING", "COMPOUNDING_PENDING") and bool(getattr(self, "panel2_enabled", True)) else "WAIT"
+            p2_stk = float(getattr(self, "sec_current_stake", 0.0) or 0.0) if p2_act == "BET" else 0.0
+            p2_tgt = float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
+            p2_step = int(getattr(self, "sec_compound_step", 0) or 0)
+            p2_max_step = int(getattr(self, "sec_target_rounds", 0) or 0)
+            cra_dict = self.last_capital_risk_decision.to_dict() if getattr(self, "last_capital_risk_decision", None) is not None else None
+            restrictions = []
+            if bool(self.dry_run):
+                restrictions.append("dry_run_virtual_mode")
+            if sg_frozen:
+                restrictions.append("settlement_guard_frozen")
+            if bool(getattr(self, "_p1_unknown_order", False)):
+                restrictions.append("p1_unknown_order_lock")
+            if bool(getattr(self, "_p2_unknown_order", False)):
+                restrictions.append("p2_unknown_order_lock")
+            if isinstance(tail_lock_status, dict) and tail_lock_status.get("active"):
+                restrictions.append("tail_lock_active")
+            if bool(getattr(self, "is_profit_target_locked", False)):
+                restrictions.append("profit_target_locked")
+            if bool(getattr(self, "is_stop_loss_locked", False)):
+                restrictions.append("stop_loss_locked")
+            fusion_snap = getattr(self, "_last_fusion", None)
+            disagreements = []
+            if isinstance(fusion_snap, dict) and fusion_snap.get("decision_eligible") is False:
+                disagreements.append("fusion_not_decision_eligible")
+            if isinstance(cra_dict, dict) and str(cra_dict.get("action") or "").upper() in ("BLOCK", "DENY", "HOLD") and p1_raw_sig == "BET":
+                disagreements.append(f"cra_blocked_strategy_bet:{cra_dict.get('reason', '')}")
+            p1_authorized = bool(
+                p1_act == "BET"
+                and p1_stk > 0
+                and not sg_frozen
+                and not bool(getattr(self, "_p1_unknown_order", False))
+                and not (isinstance(cra_dict, dict) and str(cra_dict.get("action") or "").upper() in ("BLOCK", "DENY", "HOLD"))
+            )
+            p2_authorized = bool(
+                p2_act == "BET"
+                and p2_stk > 0
+                and not sg_frozen
+                and not bool(getattr(self, "_p2_unknown_order", False))
+                and bool(getattr(self, "panel2_enabled", True))
+            )
+            lc_state = "DECISION_READY" if (p1_authorized or p2_authorized) else "WAIT_BLOCKED"
+            auth_stage = "AUTO_EXECUTION" if bool(self.auto_bet_enabled) else ("FINAL_MANUAL_DIRECTIVE" if (p1_authorized or p2_authorized) else "BLOCKED")
+            authoritative_decision = None
+            if _build_decision_snapshot is not None:
+                authoritative_decision = _build_decision_snapshot(
+                    completed_round_number=comp_r,
+                    target_round_number=targ_r,
+                    last_crash_multiplier=getattr(self, "_last_crash_multiplier", None),
+                    completed_at_utc=getattr(self, "_last_completed_at_utc", None),
+                    crash_detected_epoch=getattr(self, "_last_crash_detected_epoch", None),
+                    dry_run=bool(self.dry_run),
+                    auto_bet_enabled=bool(self.auto_bet_enabled),
+                    lifecycle_state=lc_state,
+                    authorization_stage=auth_stage,
+                    panel1={
+                        "action": p1_act,
+                        "approved_stake": p1_stk if p1_authorized else 0.0,
+                        "proposed_stake": float(getattr(self, "last_stake", 0.0) or 0.0),
+                        "target_multiplier": 2.00,
+                        "step": p1_step,
+                        "max_step": p1_max_step,
+                        "state": p1_raw_sig,
+                        "authorized": p1_authorized,
+                        "shadow_only": False,
+                        "reason": str(getattr(self, "last_reason", "") or ""),
+                    },
+                    panel2={
+                        "action": p2_act,
+                        "approved_stake": p2_stk if p2_authorized else 0.0,
+                        "proposed_stake": float(getattr(self, "sec_current_stake", 0.0) or 0.0),
+                        "target_multiplier": p2_tgt,
+                        "step": p2_step,
+                        "max_step": p2_max_step,
+                        "state": p2_state_str,
+                        "authorized": p2_authorized,
+                        "shadow_only": False,
+                        "reason": f"sec_state={p2_state_str}",
+                    },
+                    hunter=hunter_status,
+                    tm_policy={
+                        "current_T": int(getattr(self.engine, "current_T", 0) or 0),
+                        "current_M": int(getattr(self.engine, "current_M", 0) or 0),
+                        "base_T": int(getattr(self.engine, "base_T", 0) or 0),
+                        "base_M": int(getattr(self.engine, "base_M", 0) or 0),
+                        "current_streak": int(getattr(self.engine, "current_streak", 0) or 0),
+                        "sequence_contract_T": getattr(self, "_sequence_T_contract", None),
+                        "sequence_contract_M": getattr(self, "_sequence_M_contract", None),
+                    },
+                    strategy_recommendation={
+                        "raw_signal": p1_raw_sig,
+                        "reason": str(getattr(self, "last_reason", "") or ""),
+                        "reason_code": str(getattr(self, "_last_reason_code", getattr(self, "last_reason_code", "")) or ""),
+                        "last_gate": str(getattr(self, "_last_gate", "") or ""),
+                    },
+                    capital_authorization=cra_dict or {"available": False, "action": "UNKNOWN", "risk_level": "UNKNOWN", "max_stake": None},
+                    risk_restrictions=restrictions,
+                    decision_evidence={
+                        "primary_strategy": str(getattr(self.engine, "strategy_name", "AGM_MARTINGALE")),
+                        "nro": (intel_snap.get("nro") if isinstance(intel_snap, dict) else None),
+                        "fusion": fusion_snap if isinstance(fusion_snap, dict) else None,
+                        "precision_intelligence": intel_snap if isinstance(intel_snap, dict) else None,
+                        "cra": cra_dict,
+                        "safety_blocks": restrictions,
+                        "p2_authority": {
+                            "enabled": bool(getattr(self, "panel2_enabled", True)),
+                            "state": p2_state_str,
+                            "authorized": p2_authorized,
+                            "shadow_only": False,
+                        },
+                        "disagreements": disagreements,
+                    },
+                    shadow_status={
+                        "fusion_shadow_only": bool(not isinstance(fusion_snap, dict) or fusion_snap.get("operating_mode", "SHADOW") != "LIVE"),
+                        "hunter_shadow_only": bool(hunter_status.get("shadow", True)),
+                        "p2_shadow_only": False,
+                    },
+                    final_reason=str(getattr(self, "last_reason", "") or ""),
+                    source="betting_manager.save_status",
+                    ttl_seconds=DEFAULT_DECISION_TTL_SECONDS,
+                )
 
             status_data = {
                 "last_updated": datetime.now(timezone.utc).isoformat(),
@@ -2222,6 +2410,7 @@ class BettingManager:
                 "last_signal": self.last_signal,
                 "last_stake": float(self.last_stake),
                 "last_reason": self.last_reason,
+                "decision": authoritative_decision,
                 "control": {
                     "recovery_enabled": bool(self.recovery_enabled),
                     "panel1_enabled": bool(self.panel1_enabled),
@@ -2261,14 +2450,14 @@ class BettingManager:
                     "p2_generation_budget": float(getattr(self, "p2_generation_budget", 0.0) or 0.0),
                     "wagerable_balance": float(self.get_wagerable_balance()) if hasattr(self, "get_wagerable_balance") else 0.0,
                 },
-                "capital_risk_authority": self.last_capital_risk_decision.to_dict() if getattr(self, "last_capital_risk_decision", None) is not None else None,
+                "capital_risk_authority": cra_dict,
                 "sequence_contract": {
                     "M_contract": self._sequence_M_contract,
                     "T_contract": self._sequence_T_contract,
                     "round_locked": self._sequence_contract_round,
                 },
                 "injector": self.injector.get_status_dict() if getattr(self, "injector", None) is not None else None,
-                "fusion": getattr(self, "_last_fusion", None),
+                "fusion": fusion_snap,
                 "intelligence": intel_snap,
                 "hunter": hunter_status,
                 "tail_lock": tail_lock_status,
@@ -2298,36 +2487,25 @@ class BettingManager:
             except RuntimeError:
                 safe_atomic_write(BETTING_STATUS_PATH, status_data, is_json=True)
 
-            # Publish updated signal snapshot to F-35 Cockpit Observer & 3rd Telegram Broadcaster
+            # Publish unified atomic signal snapshot synchronized with the exact same decision_id
             try:
-                r_num = self.scraper.round_number if getattr(self, "scraper", None) else 0
-                p1_act = "BET" if getattr(self, "last_signal", "") == "BET" else "STANDBY"
-                p1_stk = float(getattr(self, "last_stake", 0.0) or getattr(self.engine, "last_stake", 1.0) or 1.0)
-                p1_step = int(getattr(self.engine, "martingale_step", 0))
                 publish_signal(
-                    action=p1_act,
+                    action="BET" if p1_authorized else "STANDBY",
                     panel=1,
-                    stake=p1_stk,
+                    stake=p1_stk if p1_authorized else 0.0,
                     target=2.00,
                     step=p1_step,
-                    round_number=r_num,
-                    fusion=getattr(self, "_last_fusion", None),
+                    round_number=targ_r or r_num,
+                    completed_round_number=comp_r,
+                    target_round_number=targ_r or r_num,
+                    lifecycle_state=lc_state,
+                    authorization_stage=auth_stage,
+                    reason=str(getattr(self, "last_reason", "") or ""),
+                    fusion=fusion_snap,
                     intelligence=intel_snap,
                     tail_lock=tail_lock_status,
+                    decision=authoritative_decision,
                 )
-
-                p2_act = "BET" if getattr(self, "sec_state", "") in ("BET_1_PENDING", "COMPOUNDING_PENDING") else "STANDBY"
-                p2_stk = float(getattr(self, "sec_current_stake", 1.0))
-                p2_tgt = float(getattr(self, "sec_target_multiplier", 2.0))
-                p2_step = int(getattr(self, "sec_compound_step", 0))
-                publish_signal(action=p2_act, panel=2, stake=p2_stk, target=p2_tgt, step=p2_step, round_number=r_num)
-                try:
-                    self._publish_hunter_signal(
-                        "STANDBY" if str(getattr(self, "hunter_state", "IDLE")) == "IDLE" else str(getattr(self, "hunter_state", "IDLE")),
-                        int(r_num or 0),
-                    )
-                except Exception:
-                    pass
             except Exception:
                 pass
         except Exception as e:
@@ -7993,6 +8171,10 @@ class BettingManager:
         assume settle/decision work has finished when await handle_round_end(...) returns.
         Failures surface via _task_done_callback / logs, not via the await.
         """
+        self._last_completed_round_number = int(round_no or 0)
+        self._last_crash_multiplier = float(crash_val or 0.0)
+        self._last_crash_detected_epoch = time.time()
+        self._last_completed_at_utc = str(round_timestamp or datetime.now(timezone.utc).isoformat())
         t = self._safe_create_task(
             self._handle_round_end_background(
                 crash_val, round_no, player_count, total_win, round_event_id, round_timestamp
@@ -10370,13 +10552,20 @@ class BettingManager:
                     _reasons.append(_hb)
             except Exception:
                 pass
+            # Mark pre-execution directive explicitly as EVALUATING_NEXT_ROUND when auto-bet
+            # still has to pass balance protection & final execution gate below.
+            _pre_exec_evaluating = bool(getattr(self, "auto_bet_enabled", False))
             publish_signal(
-                action="BET" if (sig == "BET" and stake > 0) else "STANDBY",
+                action="STANDBY" if _pre_exec_evaluating else ("BET" if (sig == "BET" and stake > 0) else "STANDBY"),
                 panel=1,
-                stake=float(stake if (sig == "BET" and stake > 0) else float(getattr(self.engine, "base_unit", 1.0))),
+                stake=float(stake if (sig == "BET" and stake > 0) else 0.0),
                 target=2.00,
                 step=int(getattr(self.engine, "martingale_step", 0)),
                 round_number=int(round_no + 1),
+                completed_round_number=int(round_no),
+                target_round_number=int(round_no + 1),
+                lifecycle_state="EVALUATING_NEXT_ROUND" if _pre_exec_evaluating else ("DECISION_READY" if (sig == "BET" and stake > 0) else "WAIT_BLOCKED"),
+                authorization_stage="CAPITAL_AUTHORIZED" if _pre_exec_evaluating else ("FINAL_MANUAL_DIRECTIVE" if (sig == "BET" and stake > 0) else "BLOCKED"),
                 reasons=_reasons,
                 reason=str(reason or ""),
                 fusion=getattr(self, "_last_fusion", None),
@@ -11912,6 +12101,13 @@ class BettingManager:
         if _rp_eid_done:
             self.round_processor.commit(_rp_eid_done)
             self._current_rp_event_id = None
+
+        # Emit final post-gate, post-execution authoritative decision snapshot
+        # (syncing betting_status.json and signal_state.json under one decision_id).
+        try:
+            self.save_status()
+        except Exception as _ss_err:
+            logger.debug(f"Post-round authoritative status publish note: {_ss_err}")
 
         # Update Live Telemetry for UI Monitor asynchronously
         asyncio.create_task(self.monitor_ui_state())

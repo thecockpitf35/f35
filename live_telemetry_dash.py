@@ -13,6 +13,7 @@ from dash import Dash, Input, Output, State, dcc, html
 
 from dashboard_focus import mark_active, recommended_poll_interval
 from dashboard_server import build_state, read_rounds
+from decision_contract import evaluate_dashboard_freshness
 from feed_reliability import local_tz_label, utc_naive_to_local
 from runtime_paths import PROJECT_ROOT
 from security_manager import install_auth, loopback_host
@@ -210,15 +211,43 @@ def refresh_live_view(_n: int, vis_state: dict[str, Any] | None = None):
         game = state.get("game") or {}
         betting_status = state.get("betting_status") or {}
         strategy = betting_status.get("strategy") or {}
-        signal_current = bool(state.get("signal_fresh")) and not bool(state.get("signal_stale"))
-        observed = str(game.get("last_signal") or account.get("last_signal") or "WAIT").upper()
-        action = observed if signal_current else "WAIT · STALE"
-        action_color = COLORS["green"] if action == "BET" else COLORS["amber"] if signal_current else COLORS["red"]
+        decision = state.get("decision") if isinstance(state.get("decision"), dict) else {}
+        freshness = state.get("freshness") if isinstance(state.get("freshness"), dict) else evaluate_dashboard_freshness(
+            data_source=str(state.get("data_source") or "unknown"),
+            status_age_seconds=state.get("status_age_seconds"),
+            signal_age_seconds=state.get("signal_age_seconds"),
+            signal_stale_flag=bool(state.get("signal_stale", True)),
+            status_stale_flag=bool(state.get("status_stale", True)),
+            cache_stale=bool(state.get("cache_stale", False)),
+            data_integrity=state.get("data_integrity") if isinstance(state.get("data_integrity"), dict) else {},
+            decision=decision or None,
+            status_data=betting_status,
+            raw_p1_action=str(account.get("p1_action") or game.get("last_signal") or "WAIT"),
+            raw_p2_action=str(account.get("p2_action") or "WAIT"),
+        )
+        health_state = str(freshness.get("health_state") or "OFFLINE")
+        lifecycle_state = str(freshness.get("lifecycle_state") or "WAIT_BLOCKED")
+        is_actionable = bool(freshness.get("actionable", False))
+        dec_p1 = decision.get("panel1") if isinstance(decision.get("panel1"), dict) else {}
+        dec_p2 = decision.get("panel2") if isinstance(decision.get("panel2"), dict) else {}
+        action = str(freshness.get("effective_p1_action") or "WAIT").upper() if is_actionable else "WAIT"
+        p2_action = str(freshness.get("effective_p2_action") or "WAIT").upper() if is_actionable else "WAIT"
+        display_action = action if is_actionable else f"WAIT · {health_state}"
+        action_color = COLORS["green"] if (is_actionable and action == "BET") else (COLORS["amber"] if health_state == "LIVE" else COLORS["red"])
         signal_age = state.get("signal_age_seconds")
         age_text = f"{float(signal_age):.1f}s old" if signal_age is not None else "age unavailable"
         age_bucket = int(float(signal_age) // 5) if signal_age is not None else -1
-        signal_reason = account.get("last_reason") or "No current engine explanation."
-        signal_stake = float(account.get("last_stake") or 0.0) if signal_current and action == "BET" else 0.0
+        blocking = list(freshness.get("blocking_reasons") or [])
+        signal_reason = (
+            str(decision.get("final_reason") or account.get("last_reason") or "Authoritative directive ready.")
+            if is_actionable
+            else ("; ".join(blocking[:2]) or f"Feed is {health_state} ({age_text}); BET directive suppressed.")
+        )
+        signal_stake = float(dec_p1.get("approved_stake") or account.get("p1_stake") or 0.0) if (is_actionable and action == "BET") else 0.0
+        signal_target = float(dec_p1.get("target_multiplier") or account.get("p1_target") or 2.0)
+        dec_id = str(decision.get("decision_id") or "—")
+        comp_round = state.get("completed_round_number") or (state.get("last_round") or {}).get("round_number") or "—"
+        targ_round = state.get("target_round_number") or decision.get("target_round_number") or "—"
 
         equity = float(account.get("total_equity", account.get("balance", 0.0)) or 0.0)
         banked = float(account.get("reserved_profits_banked", 0.0) or 0.0)
@@ -229,16 +258,23 @@ def refresh_live_view(_n: int, vis_state: dict[str, Any] | None = None):
         age = state.get("status_age_seconds")
         status_age_text = f"{float(age):.1f}s" if age is not None else "unknown"
         warning = state.get("accounting_warning")
-        status_text = f"{state.get('data_source', 'unknown')} · status {status_age_text} · refreshed {datetime.now().strftime('%H:%M:%S')}"
+        status_text = f"{health_state} · {lifecycle_state} · status {status_age_text} · refreshed {datetime.now().strftime('%H:%M:%S')}"
         if warning:
             status_text += f" · ACCOUNTING CHECK: {warning}"
 
         # Skip rebuilding heavy Plotly figure + table DOM when nothing changed.
         render_key = (
-            action,
+            display_action,
+            p2_action,
+            health_state,
+            lifecycle_state,
+            dec_id,
+            comp_round,
+            targ_round,
             round(signal_stake, 2),
+            round(signal_target, 2),
             signal_reason,
-            age_bucket if not signal_current else 0,
+            age_bucket if not is_actionable else 0,
             round(equity, 2),
             round(banked, 2),
             round(wagerable, 2),
@@ -260,15 +296,25 @@ def refresh_live_view(_n: int, vis_state: dict[str, Any] | None = None):
 
         signal_panel = html.Div(
             [
-                html.Div("CURRENT ENGINE DIRECTIVE", style={"fontSize": "11px", "letterSpacing": ".1em", "fontWeight": "700", "color": COLORS["muted"]}),
+                html.Div(
+                    f"AUTHORITATIVE DECISION · ID {dec_id} · COMPLETED #{comp_round} → TARGET #{targ_round}",
+                    style={"fontSize": "11px", "letterSpacing": ".08em", "fontWeight": "700", "color": COLORS["muted"]},
+                ),
                 html.Div(
                     [
-                        html.Span(action, style={"fontSize": "30px", "fontWeight": "900", "color": action_color}),
-                        html.Span(f"  ·  stake {signal_stake:.2f} KES" if action == "BET" else f"  ·  {age_text}", style={"fontSize": "14px", "color": "#cbd5e1"}),
+                        html.Span(f"P1: {display_action}", style={"fontSize": "28px", "fontWeight": "900", "color": action_color}),
+                        html.Span(
+                            f"  ·  stake {signal_stake:.2f} KES @ {signal_target:.2f}x" if (is_actionable and action == "BET") else f"  ·  {age_text}",
+                            style={"fontSize": "14px", "color": "#cbd5e1"},
+                        ),
+                        html.Span(
+                            f"  |  P2: {p2_action}" + (f" ({float(dec_p2.get('approved_stake') or 0):.2f} KES)" if (is_actionable and p2_action == "BET") else ""),
+                            style={"fontSize": "13px", "color": "#c084fc", "fontWeight": "700"},
+                        ),
                     ],
                     style={"marginTop": "7px"},
                 ),
-                html.Div(signal_reason if signal_current else f"Last signal is not current ({age_text}); no bet directive is presented.", style={"fontSize": "12px", "color": COLORS["muted"], "marginTop": "7px"}),
+                html.Div(signal_reason, style={"fontSize": "12px", "color": COLORS["muted"], "marginTop": "7px"}),
             ],
             style={"background": COLORS["panel"], "border": f"1px solid {COLORS['border']}", "borderRadius": "12px", "padding": "16px 18px"},
         )

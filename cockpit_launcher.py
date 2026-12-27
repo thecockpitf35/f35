@@ -258,6 +258,9 @@ def main() -> int:
         print("F-35 local services are ready:")
         for url in urls:
             print(f"  {url}")
+        print(f"Health checks: http://{host}:{dashboard_port}/healthz" + (f" | http://{host}:{chart_pro_port}/healthz" if not args.no_charts else ""))
+        allow_live = os.environ.get("F35_ALLOW_LIVE_MODE", "false").lower() == "true"
+        print(f"Execution posture: {'LIVE OPT-IN ENABLED' if allow_live else 'DRY-RUN LOCKED (F35_ALLOW_LIVE_MODE!=true)'}")
         print("Stop with Ctrl+C or run `python cockpit_launcher.py --stop` and authenticate. Live mode remains locked unless explicitly enabled in the local .env.")
         if args.open:
             for url in urls:

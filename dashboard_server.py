@@ -25,6 +25,16 @@ from collections import OrderedDict, deque
 from typing import Dict, Any, Generator, List, Optional, Tuple
 
 from dashboard_focus import get_focus_snapshot, mark_active, recommended_poll_interval
+from decision_contract import (
+    DEFAULT_DECISION_TTL_SECONDS,
+    DEFAULT_ROUND_FEED_STALE_SECONDS,
+    DEFAULT_SIGNAL_STALE_SECONDS,
+    DEFAULT_STATUS_STALE_SECONDS,
+    evaluate_dashboard_freshness,
+    parse_ts_epoch as _dc_parse_ts_epoch,
+    validate_and_build_ack_record,
+    validate_decision_consistency,
+)
 from round_data_store import ROUND_DATA_STORE
 from runtime_paths import PROJECT_ROOT, config_path, rounds_path, status_path
 from security_manager import (
@@ -108,8 +118,11 @@ ROUNDS_REL = os.path.join("round_data", "all_rounds.jsonl")
 SESSIONS_LEDGER_PATH = str(status_path("dashboard_sessions.jsonl"))
 ACKS_LEDGER_PATH = str(status_path("dashboard_acks.jsonl"))
 BLACKBOX_BUFFER_SIZE = 200
-SIGNAL_STALE_SECONDS = 20.0
-SIGNAL_FRESH_SECONDS = 120.0
+SIGNAL_STALE_SECONDS = DEFAULT_SIGNAL_STALE_SECONDS
+SIGNAL_FRESH_SECONDS = DEFAULT_SIGNAL_STALE_SECONDS
+STATUS_STALE_SECONDS = DEFAULT_STATUS_STALE_SECONDS
+ROUND_FEED_STALE_SECONDS = DEFAULT_ROUND_FEED_STALE_SECONDS
+DECISION_TTL_SECONDS = DEFAULT_DECISION_TTL_SECONDS
 PORT = int(os.getenv("F35_DASH_PORT", "5000"))
 
 if sys.platform == "win32":
@@ -517,9 +530,9 @@ def _refresh_cached_ages(state: Dict[str, Any], state_path: Optional[str], signa
     if not sig_fresh and not sig_stale and effective_sig_ts is None:
         sig_fresh = bool(out.get("signal_fresh"))
 
-    status_stale = bool(status_age is not None and status_age > 45.0)
+    status_stale = bool(status_age is not None and status_age > STATUS_STALE_SECONDS)
     out["signal_stale"] = sig_stale
-    out["signal_fresh"] = sig_fresh
+    out["signal_fresh"] = bool(sig_fresh and not sig_stale)
     out["signal_age_seconds"] = signal_age
     out["status_age_seconds"] = status_age
     out["status_stale"] = status_stale
@@ -528,7 +541,7 @@ def _refresh_cached_ages(state: Dict[str, Any], state_path: Optional[str], signa
     acct = out.get("account")
     if isinstance(acct, dict):
         acct = dict(acct)
-        acct["signal_fresh"] = sig_fresh
+        acct["signal_fresh"] = bool(sig_fresh and not sig_stale)
         if status_stale and out.get("data_source") == "live":
             out["data_source"] = "live_stale"
             acct["source"] = "live_stale"
@@ -536,8 +549,40 @@ def _refresh_cached_ages(state: Dict[str, Any], state_path: Optional[str], signa
     game = out.get("game")
     if isinstance(game, dict):
         game = dict(game)
-        game["signal_fresh"] = sig_fresh
+        game["signal_fresh"] = bool(sig_fresh and not sig_stale)
         out["game"] = game
+
+    last_r = out.get("last_round") if isinstance(out.get("last_round"), dict) else {}
+    rf_ts = _dc_parse_ts_epoch(last_r.get("round_end_time") or last_r.get("timestamp"))
+    rf_age = round(max(0.0, now_ts - rf_ts), 2) if rf_ts is not None else None
+    dec = out.get("decision") if isinstance(out.get("decision"), dict) else None
+    freshness = evaluate_dashboard_freshness(
+        data_source=str(out.get("data_source") or "unknown"),
+        status_age_seconds=status_age,
+        signal_age_seconds=signal_age,
+        signal_stale_flag=bool(sig_stale),
+        status_stale_flag=bool(status_stale),
+        cache_stale=bool(out.get("cache_stale", False)),
+        stale_reason=str(out.get("stale_reason") or ""),
+        build_in_progress=bool(out.get("build_in_progress", False)),
+        data_integrity=out.get("data_integrity") if isinstance(out.get("data_integrity"), dict) else {},
+        decision=dec,
+        status_data=out.get("betting_status") if isinstance(out.get("betting_status"), dict) else {},
+        raw_p1_action=str((acct or {}).get("p1_action") or (game or {}).get("p1_action") or "WAIT"),
+        raw_p2_action=str((acct or {}).get("p2_action") or (game or {}).get("p2_action") or "WAIT"),
+        round_feed_age_seconds=rf_age,
+        signal_stale_threshold=SIGNAL_STALE_SECONDS,
+        status_stale_threshold=STATUS_STALE_SECONDS,
+        round_feed_stale_threshold=ROUND_FEED_STALE_SECONDS,
+        decision_ttl_seconds=DECISION_TTL_SECONDS,
+        now_ts=now_ts,
+    )
+    out["freshness"] = freshness
+    out["health_state"] = freshness["health_state"]
+    out["lifecycle_state"] = freshness["lifecycle_state"]
+    out["actionable"] = freshness["actionable"]
+    out["effective_p1_action"] = freshness["effective_p1_action"]
+    out["effective_p2_action"] = freshness["effective_p2_action"]
     return out
 
 
@@ -774,13 +819,21 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
     if signal and not sig_err:
         file_action = _normalize_action(sig_action_raw or panel1.get("action"))
         file_stake = _f(signal.get("stake"), _f(panel1.get("stake"), 0.0))
+        sig_is_test = str(signal.get("source") or "").strip().lower() == "manual_test_ingest"
+        # NEVER allow a stale or synthetic test signal_state.json BET to override live status WAIT.
+        sig_newer_than_status = bool(
+            effective_sig_ts and status_ts and effective_sig_ts >= status_ts
+        ) or bool(effective_sig_ts and not status_ts)
         should_prefer = (
-            file_action in ("BET", "WIN", "LOSS", "STOP")
-            or (signal_fresh and bool(file_action))
-            or bool(effective_sig_ts and status_ts and effective_sig_ts >= status_ts)
-            or bool(effective_sig_ts and not status_ts)
+            not sig_is_test
+            and signal_fresh
+            and bool(file_action)
+            and (
+                sig_newer_than_status
+                or (file_action in ("WIN", "LOSS", "STOP") and sig_newer_than_status)
+            )
         )
-        if should_prefer and file_action:
+        if should_prefer:
             last_signal = file_action
             if file_stake > 0 or file_action == "BET":
                 last_stake = file_stake if file_stake > 0 else last_stake
@@ -952,7 +1005,7 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
     if signal_age is None:
         signal_age = sig_parsed_age
 
-    status_stale = bool(status_age is not None and status_age > 45.0)
+    status_stale = bool(status_age is not None and status_age > STATUS_STALE_SECONDS)
     if status_stale and data_source == "live":
         data_source = "live_stale"
         account["source"] = data_source
@@ -964,6 +1017,51 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         if int(data_integrity.get("canonical_rounds") or 0) > 0
         else ("jsonl_fallback" if rounds else "empty")
     )
+    # Prefer authoritative decision snapshot from status if newer/matching; otherwise signal.
+    status_dec = status.get("decision") if isinstance(status.get("decision"), dict) else None
+    signal_dec = signal.get("decision") if isinstance(signal.get("decision"), dict) else None
+    authoritative_decision = None
+    if status_dec and signal_dec:
+        st_dec_ts = _dc_parse_ts_epoch(status_dec.get("created_at_utc")) or 0.0
+        sg_dec_ts = _dc_parse_ts_epoch(signal_dec.get("created_at_utc")) or 0.0
+        authoritative_decision = status_dec if st_dec_ts >= sg_dec_ts else signal_dec
+    else:
+        authoritative_decision = status_dec or signal_dec
+
+    last_round_obj = rounds[-1] if rounds else None
+    rf_ts = _dc_parse_ts_epoch((last_round_obj or {}).get("round_end_time") or (last_round_obj or {}).get("timestamp"))
+    rf_age = round(max(0.0, time.time() - rf_ts), 2) if rf_ts is not None else None
+    dec_validation = validate_decision_consistency(
+        authoritative_decision,
+        status_data=live_status,
+        max_decision_age_seconds=DECISION_TTL_SECONDS,
+    )
+    freshness = evaluate_dashboard_freshness(
+        data_source=data_source,
+        status_age_seconds=status_age,
+        signal_age_seconds=signal_age,
+        signal_stale_flag=bool(sig_stale),
+        status_stale_flag=bool(status_stale),
+        cache_stale=False,
+        data_integrity=data_integrity,
+        decision=authoritative_decision,
+        status_data=live_status,
+        raw_p1_action=p1_action,
+        raw_p2_action=p2_action,
+        round_feed_age_seconds=rf_age,
+        signal_stale_threshold=SIGNAL_STALE_SECONDS,
+        status_stale_threshold=STATUS_STALE_SECONDS,
+        round_feed_stale_threshold=ROUND_FEED_STALE_SECONDS,
+        decision_ttl_seconds=DECISION_TTL_SECONDS,
+    )
+    completed_round_no = _i(
+        (authoritative_decision or {}).get("completed_round_number"),
+        _i((last_round_obj or {}).get("round_number"), 0),
+    )
+    target_round_no = _i(
+        (authoritative_decision or {}).get("target_round_number"),
+        0,
+    )
     return {
         "ok": True,
         "account": account,
@@ -973,12 +1071,23 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         "round_feed_source": round_feed_source,
         "data_integrity": data_integrity,
         "signal_source": signal_source,
-        "signal_fresh": signal_fresh,
+        "signal_fresh": bool(signal_fresh and not sig_stale),
         "signal_stale": sig_stale,
         "status_age_seconds": status_age,
         "signal_age_seconds": signal_age,
+        "round_feed_age_seconds": rf_age,
         "status_mtime": status_mtime_iso,
         "status_stale": status_stale,
+        "health_state": freshness["health_state"],
+        "lifecycle_state": freshness["lifecycle_state"],
+        "actionable": freshness["actionable"],
+        "effective_p1_action": freshness["effective_p1_action"],
+        "effective_p2_action": freshness["effective_p2_action"],
+        "freshness": freshness,
+        "decision": authoritative_decision,
+        "decision_validation": dec_validation,
+        "completed_round_number": completed_round_no,
+        "target_round_number": target_round_no,
         "betting_status": live_status,
         "status": live_status,
         "signal": signal,
@@ -987,7 +1096,7 @@ def _build_state_uncached(state_path: Optional[str], signal_path: Optional[str])
         "fusion": fusion_block,
         "intelligence": intelligence_block,
         "settlement_guard": settlement_guard_block,
-        "last_round": rounds[-1] if rounds else None,
+        "last_round": last_round_obj,
         "total_rounds": total_rounds_count,
         "total_rounds_recorded": total_rounds_count,
         "dry_run": dry_run,
@@ -1022,8 +1131,12 @@ def create_app():
         feed_path = resolve_path(ROUNDS_REL)
         feed_status = round_data_status(feed_path)
         data_integrity = _get_data_integrity_snapshot(feed_path)
+        snap = build_state()
         return jsonify({
             "status": "ok" if data_integrity.get("status") != "unavailable" else "degraded",
+            "health_state": snap.get("health_state", "UNKNOWN"),
+            "lifecycle_state": snap.get("lifecycle_state", "UNKNOWN"),
+            "actionable": bool(snap.get("actionable", False)),
             "round_feed_available": bool((data_integrity.get("canonical_rounds") or 0) > 0 or (feed_path and os.path.isfile(feed_path))),
             "round_indexing": bool(feed_status.get("counting")),
             "round_total_known": bool(feed_status.get("total_known")),
@@ -1206,20 +1319,24 @@ def create_app():
                 else:
                     return jsonify({"error": "db_manager unavailable; refusing unvalidated JSONL write."}), 503
 
-                sig_path = resolve_path(SIGNAL_BASENAME) or os.path.join(_SCRIPT_DIR, SIGNAL_BASENAME)
+                # Never overwrite live engine signal_state.json with synthetic test data;
+                # persist synthetic preview separately so manual operator mode stays isolated.
+                test_sig_path = str(status_path("test_signal_state.json"))
                 sig_data = {
                     "action": "WIN" if crash >= 2.0 else "LOSS",
                     "panel": 1,
                     "round_number": next_r,
                     "multiplier": crash,
-                    "stake": 2.0,
+                    "stake": 0.0,
                     "target": 2.0,
+                    "source": "manual_test_ingest",
+                    "simulated": True,
                     "timestamp": _utc_now_iso(),
                 }
-                with open(sig_path, "w", encoding="utf-8") as f:
+                with open(test_sig_path, "w", encoding="utf-8") as f:
                     json.dump(sig_data, f, indent=2)
 
-                return jsonify({"success": True, "round": new_round})
+                return jsonify({"success": True, "simulated": True, "round": new_round})
             except Exception as e:
                 return jsonify({"error": str(e)}), 400
 
@@ -1306,19 +1423,55 @@ def create_app():
     def ack_signal():
         try:
             data = request.get_json(force=True) or {}
-            round_no = data.get("round_number", 0)
-            panel = data.get("panel", 1)
-            ack_record = {
-                "round_number": round_no,
-                "panel": panel,
-                "ack_timestamp": _utc_now_iso(),
-                "observer_ip": request.remote_addr,
-            }
+            identity = current_user() or {}
+            live_state = build_state()
+            ok, result, http_status = validate_and_build_ack_record(
+                data,
+                current_decision=live_state.get("decision") if isinstance(live_state.get("decision"), dict) else None,
+                freshness=live_state.get("freshness") if isinstance(live_state.get("freshness"), dict) else None,
+                operator=str(identity.get("username") or "anonymous"),
+                operator_role=str(identity.get("role") or "user"),
+                observer_ip=str(getattr(request, "remote_addr", "") or ""),
+                require_actionable=True,
+            )
+            if not ok:
+                return jsonify(result), http_status
+            os.makedirs(os.path.dirname(ACKS_LEDGER_PATH) or ".", exist_ok=True)
             with open(ACKS_LEDGER_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps(ack_record) + "\n")
-            return jsonify({"status": "acknowledged", "round_number": round_no})
+                f.write(json.dumps(result) + "\n")
+                f.flush()
+            audit_event(identity.get("username"), identity.get("role"), "operator_ack_reported", {
+                "ack_id": result["ack_id"],
+                "decision_id": result["decision_id"],
+                "panel": result["panel"],
+                "target_round": result["target_round"],
+                "approved_stake": result["approved_stake"],
+                "actual_stake": result["actual_stake"],
+            })
+            return jsonify(result), 200
         except Exception as e:
-            return jsonify({"status": "error", "message": str(e)}), 400
+            return jsonify({"status": "error", "error": str(e)}), 400
+
+    @app.get("/api/acks")
+    def list_acks():
+        try:
+            limit = max(1, min(200, int(request.args.get("limit", 50))))
+        except Exception:
+            limit = 50
+        records: List[Dict[str, Any]] = []
+        if os.path.isfile(ACKS_LEDGER_PATH):
+            try:
+                with open(ACKS_LEDGER_PATH, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                records.append(json.loads(line))
+                            except Exception:
+                                continue
+            except Exception:
+                pass
+        return jsonify({"acks": records[-limit:], "total": len(records)})
 
     @app.route("/api/blackbox")
     def get_blackbox():
@@ -1375,6 +1528,12 @@ def create_app():
                         sig_raw = raw_state.get("signal") or {}
                         push_key = (
                             raw_state.get("data_source"),
+                            raw_state.get("health_state"),
+                            raw_state.get("lifecycle_state"),
+                            raw_state.get("actionable"),
+                            (raw_state.get("decision") or {}).get("decision_id"),
+                            raw_state.get("effective_p1_action"),
+                            raw_state.get("effective_p2_action"),
                             raw_state.get("signal_fresh"),
                             raw_state.get("signal_stale"),
                             raw_state.get("status_stale"),

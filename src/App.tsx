@@ -79,9 +79,12 @@ export default function App() {
   const [isLiveFeedActive, setIsLiveFeedActive] = useState<boolean>(true);
   const [liveConnected, setLiveConnected] = useState<boolean>(false);
   const [signalFresh, setSignalFresh] = useState<boolean>(false);
+  const [healthState, setHealthState] = useState<string>('CONNECTING');
   const [hasBackendStatus, setHasBackendStatus] = useState<boolean>(false);
   const [totalRoundsOnDisk, setTotalRoundsOnDisk] = useState<number>(0);
   const [lastLivePoll, setLastLivePoll] = useState<string>('Just now');
+  const [showSimBar, setShowSimBar] = useState<boolean>(false);
+  const [modeError, setModeError] = useState<string | null>(null);
   const [quickCrashInput, setQuickCrashInput] = useState<string>('2.20');
   const [quickInjectMsg, setQuickInjectMsg] = useState<string | null>(null);
 
@@ -275,12 +278,13 @@ export default function App() {
       if (requestInFlight) return;
       requestInFlight = true;
       try {
-        // The round and live-state snapshots are independent; fetch together.
+        // Avoid duplicating /api/rounds?limit=250 while F35CockpitDashboard streams SSE directly.
+        const shouldFetchRounds = activeTab !== 'f35';
         const [roundsRes, stateRes] = await Promise.all([
-          fetch('/api/rounds?limit=250'),
+          shouldFetchRounds ? fetch('/api/rounds?limit=250') : Promise.resolve(null),
           fetch('/api/state'),
         ]);
-        if (roundsRes.ok) {
+        if (roundsRes && roundsRes.ok) {
           const rData = await roundsRes.json();
           if (isMounted && rData.rounds && Array.isArray(rData.rounds)) {
             setTotalRoundsOnDisk(Number(rData.total ?? rData.rounds.length));
@@ -302,13 +306,20 @@ export default function App() {
           }
         }
 
-        // Live state comes from the authoritative status and signal snapshots.
+        // Live state comes from the authoritative status and decision snapshots.
         if (stateRes.ok) {
           const sData = await stateRes.json();
           if (isMounted) {
             setLiveConnected(true);
-            const isSignalCurrent = Boolean(sData.signal_fresh) && !Boolean(sData.signal_stale);
+            if (sData.total_rounds_recorded !== undefined || sData.total_rounds !== undefined) {
+              setTotalRoundsOnDisk(Number(sData.total_rounds_recorded ?? sData.total_rounds ?? 0));
+            }
+            const fr = sData.freshness;
+            const isSignalCurrent = fr && typeof fr === 'object'
+              ? Boolean(fr.actionable)
+              : (Boolean(sData.signal_fresh) && !Boolean(sData.signal_stale) && !Boolean(sData.status_stale) && !Boolean(sData.cache_stale));
             setSignalFresh(isSignalCurrent);
+            setHealthState(String(fr?.health_state || (isSignalCurrent ? 'LIVE' : 'STALE')));
             const bs = sData.betting_status;
             const hasBs = Boolean(bs && typeof bs === 'object' && Object.keys(bs).length > 0);
             setHasBackendStatus(hasBs);
@@ -407,7 +418,7 @@ export default function App() {
       }
     };
 
-    const pollMs = activeTab === 'f35' ? 5000 : 1500;
+    const pollMs = activeTab === 'f35' ? 10000 : 2500;
     const pingFocus = (visible: boolean, focused: boolean, force = false) => {
       fetch('/api/focus', {
         method: 'POST',
@@ -445,6 +456,7 @@ export default function App() {
   }, [isLiveFeedActive, activeTab]);
 
   const handleToggleDryRun = async () => {
+    setModeError(null);
     try {
       const nextDryRun = !config.dryRun;
       const res = await fetch('/api/toggle_mode', {
@@ -452,11 +464,14 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ dry_run: nextDryRun })
       });
+      const body = await res.json().catch(() => ({}));
       if (res.ok) {
         setConfig(prev => ({ ...prev, dryRun: nextDryRun }));
+      } else {
+        setModeError(body?.error || `Mode switch rejected by server (HTTP ${res.status}).`);
       }
     } catch {
-      setConfig(prev => ({ ...prev, dryRun: !prev.dryRun }));
+      setModeError('Unable to reach server to switch mode. Operating mode was NOT changed.');
     }
   };
 
@@ -574,11 +589,11 @@ export default function App() {
         break;
       case '/toggle':
         setConfig(prev => ({ ...prev, autoBetEnabled: !prev.autoBetEnabled }));
-        reply = `🔄 Auto-Betting toggled to: ${!config.autoBetEnabled ? '🟢 ENABLED' : '🔴 DISABLED'}`;
+        reply = `[LOCAL SIMULATOR — NOT SENT TO BOT]\n🔄 Local UI Auto-Bet display toggled to: ${!config.autoBetEnabled ? '🟢 ENABLED' : '🔴 DISABLED'}`;
         break;
       case '/dryrun':
         setConfig(prev => ({ ...prev, dryRun: !prev.dryRun }));
-        reply = `🔄 Operating Mode switched to: ${!config.dryRun ? '🧪 DRY RUN (Virtual)' : '⚡ LIVE MONEY'}`;
+        reply = `[LOCAL SIMULATOR — NOT SENT TO BOT]\n🔄 Local UI Mode display switched to: ${!config.dryRun ? '🧪 DRY RUN (Virtual)' : '⚡ LIVE MONEY'}`;
         break;
       case '/recalibrate':
         setEngine(prev => ({ ...prev, profit: 0, martingaleStep: 0, activeBetSequence: false }));
@@ -655,8 +670,12 @@ export default function App() {
                   <span className={`w-1.5 h-1.5 rounded-full ${isLiveFeedActive && liveConnected ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`}></span>
                   {isLiveFeedActive && liveConnected ? `LIVE BOT FEED (${totalRoundsOnDisk} Rds)` : 'SIMULATION MODE'}
                 </button>
-                <span className={`ml-1 px-2 py-0.5 rounded text-[10px] font-bold border ${signalFresh ? 'text-emerald-300 border-emerald-800 bg-emerald-950/60' : 'text-amber-300 border-amber-800 bg-amber-950/60'}`}>
-                  {signalFresh ? 'SIGNAL CURRENT' : 'SIGNAL STALE · WAIT'}
+                <span className={`ml-1 px-2 py-0.5 rounded text-[10px] font-bold border ${
+                  healthState === 'LIVE' && signalFresh
+                    ? 'text-emerald-300 border-emerald-800 bg-emerald-950/60'
+                    : 'text-amber-300 border-amber-800 bg-amber-950/60'
+                }`}>
+                  {healthState === 'LIVE' && signalFresh ? 'LIVE · ACTIONABLE' : `${healthState} · WAIT`}
                 </span>
               </div>
               <p className="text-xs text-slate-400">Autonomous Aviator Telemetry & AGM Strategy Terminal</p>
@@ -690,18 +709,33 @@ export default function App() {
               </div>
             </div>
 
-            {/* Quick Controls */}
-            <button
-              onClick={() => setConfig(prev => ({ ...prev, autoBetEnabled: !prev.autoBetEnabled }))}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 border ${
-                config.autoBetEnabled
-                  ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white shadow-lg shadow-emerald-600/20'
-                  : 'bg-rose-950 hover:bg-rose-900 border-rose-800 text-rose-300'
-              }`}
-            >
-              {config.autoBetEnabled ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-              {config.autoBetEnabled ? 'AUTO-BET ACTIVE' : 'AUTO-BET MUTED'}
-            </button>
+            {/* Quick Controls — AUTO-BET is read-only when live backend is connected */}
+            {isLiveFeedActive && liveConnected && hasBackendStatus ? (
+              <div
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 border ${
+                  config.autoBetEnabled
+                    ? 'bg-emerald-950/80 border-emerald-600 text-emerald-300'
+                    : 'bg-rose-950/80 border-rose-800 text-rose-300'
+                }`}
+                title="Read-only backend engine state. Change auto-bet only in the protected local runtime / Telegram bot."
+              >
+                {config.autoBetEnabled ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                {config.autoBetEnabled ? 'ENGINE AUTO-BET: ON' : 'ENGINE AUTO-BET: OFF'}
+              </div>
+            ) : (
+              <button
+                onClick={() => setConfig(prev => ({ ...prev, autoBetEnabled: !prev.autoBetEnabled }))}
+                title="Local simulation toggle (disconnected from live backend)"
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 border ${
+                  config.autoBetEnabled
+                    ? 'bg-emerald-600 hover:bg-emerald-500 border-emerald-400 text-white shadow-lg shadow-emerald-600/20'
+                    : 'bg-rose-950 hover:bg-rose-900 border-rose-800 text-rose-300'
+                }`}
+              >
+                {config.autoBetEnabled ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                {config.autoBetEnabled ? 'SIM AUTO-BET ON' : 'SIM AUTO-BET OFF'}
+              </button>
+            )}
 
             <button
               onClick={handleToggleDryRun}
@@ -752,7 +786,15 @@ export default function App() {
         </div>
       </header>
 
-      {/* ── Quick Round Ingestion Bar (Real-Time Simulator) ── */}
+      {/* Mode Switch Error Banner */}
+      {modeError && (
+        <div className="bg-rose-950/90 border-b border-rose-700 px-4 py-1.5 text-xs text-rose-200 flex items-center justify-between">
+          <span>{modeError}</span>
+          <button onClick={() => setModeError(null)} className="text-rose-300 hover:text-white font-bold px-2">Dismiss</button>
+        </div>
+      )}
+
+      {/* ── Quick Round Ingestion Bar (Gated Dev / Simulation Control) ── */}
       <section className="bg-slate-900/60 border-b border-slate-800 px-4 py-2">
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-center gap-2 overflow-x-auto py-1">
@@ -773,35 +815,48 @@ export default function App() {
             ))}
           </div>
 
-          <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
-            <span className="text-slate-400 font-medium">Inject Multiplier:</span>
-            <input
-              type="number"
-              step="0.01"
-              min="1.00"
-              placeholder="e.g. 2.45"
-              value={manualInput}
-              onChange={e => setManualInput(e.target.value)}
-              className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-white font-mono w-24 focus:outline-none focus:border-cyan-500 text-xs"
-            />
-            <button
-              type="submit"
-              className="bg-cyan-600 hover:bg-cyan-500 text-white font-bold px-3 py-1 rounded transition text-xs"
-            >
-              Add
-            </button>
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setAutoSimulate(!autoSimulate)}
-              className={`px-2.5 py-1 rounded font-bold border transition text-xs ${
-                autoSimulate
-                  ? 'bg-amber-600 text-white border-amber-400 animate-pulse'
-                  : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
-              }`}
+              onClick={() => setShowSimBar(prev => !prev)}
+              className="px-2.5 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[10px] uppercase"
             >
-              {autoSimulate ? 'Simulating...' : 'Auto-Simulate'}
+              {showSimBar ? 'Hide Test / Sim Bar' : 'Test / Sim Bar'}
             </button>
-          </form>
+            {showSimBar && (
+              <form onSubmit={handleManualSubmit} className="flex items-center gap-2">
+                <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-700 text-amber-300 text-[10px] font-bold">
+                  SIM ONLY
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="1.00"
+                  placeholder="e.g. 2.45"
+                  value={manualInput}
+                  onChange={e => setManualInput(e.target.value)}
+                  className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-white font-mono w-24 focus:outline-none focus:border-cyan-500 text-xs"
+                />
+                <button
+                  type="submit"
+                  className="bg-cyan-600 hover:bg-cyan-500 text-white font-bold px-3 py-1 rounded transition text-xs"
+                >
+                  Inject
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAutoSimulate(!autoSimulate)}
+                  className={`px-2.5 py-1 rounded font-bold border transition text-xs ${
+                    autoSimulate
+                      ? 'bg-amber-600 text-white border-amber-400 animate-pulse'
+                      : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                  }`}
+                >
+                  {autoSimulate ? 'Simulating...' : 'Auto-Simulate'}
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       </section>
 

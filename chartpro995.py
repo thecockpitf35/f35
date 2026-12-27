@@ -6944,9 +6944,18 @@ def render_guide_tabs_content(tab_name, theme):
             },
             "panels": []
         }
-        if os.path.exists("betting_status.json"):
+        _status_file = "betting_status.json"
+        try:
+            from runtime_paths import status_path as _rp_status_path
+            _status_file = str(_rp_status_path("betting_status.json", env_names=("F35_STATUS_FILE", "F35_STATUS_PATH")))
+        except Exception:
+            pass
+        _status_stale = True
+        if os.path.exists(_status_file):
             try:
-                with open("betting_status.json", "r", encoding="utf-8") as f:
+                _st_age = max(0.0, time.time() - os.path.getmtime(_status_file))
+                _status_stale = _st_age > 45.0
+                with open(_status_file, "r", encoding="utf-8") as f:
                     status_data = json.load(f)
             except Exception:
                 pass
@@ -6965,7 +6974,7 @@ def render_guide_tabs_content(tab_name, theme):
 
         # Build Status Metrics Cards
         auto_enabled = status_data.get("auto_bet_enabled", False)
-        dry_run = status_data.get("dry_run", False)
+        dry_run = status_data.get("dry_run", True)
         status_badge_text = "🟢 ACTIVE AUTO-BET" if auto_enabled else "🔴 INACTIVE/OFF"
         status_badge_color = up_color if auto_enabled else down_color
         
@@ -6973,6 +6982,10 @@ def render_guide_tabs_content(tab_name, theme):
         mode_badge_color = "#ff9800" if dry_run else "#f44336" if auto_enabled else subtext_color
 
         strategy_info = status_data.get("strategy", {})
+        _raw_sig = str(status_data.get("last_signal", "WAIT")).upper()
+        _dec = status_data.get("decision") if isinstance(status_data.get("decision"), dict) else {}
+        _dec_id = str(_dec.get("decision_id") or "")
+        _sig_disp = "WAIT (STALE)" if _status_stale else f"{_raw_sig} ({status_data.get('last_stake', 0.0):.2f} KES)"
 
         metrics_grid = html.Div([
             html.Div([
@@ -6986,10 +6999,11 @@ def render_guide_tabs_content(tab_name, theme):
             ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
 
             html.Div([
-                html.Span("🎯 Next Signal / Stake", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
-                html.Span(f"{status_data.get('last_signal', 'WAIT')} ({status_data.get('last_stake', 0.0):.2f} KES)", 
-                          style={"fontSize": "15px", "fontWeight": "800", "color": up_color if status_data.get('last_signal') == "BET" else accent_color})
-            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "140px"}),
+                html.Span("📊 Analytical Preview (Not a Wager Directive)", style={"fontSize": "11px", "color": subtext_color, "display": "block"}),
+                html.Span(_sig_disp,
+                          style={"fontSize": "15px", "fontWeight": "800", "color": ("#fbbf24" if _status_stale else (up_color if _raw_sig == "BET" else accent_color))}),
+                html.Span(f"Auth: Cockpit{' · ' + _dec_id if _dec_id else ''}", style={"fontSize": "10px", "color": subtext_color, "display": "block"})
+            ], style={"background": card_bg, "padding": "10px 14px", "borderRadius": "6px", "border": f"1px solid {border_color}", "flex": "1", "minWidth": "160px"}),
 
             html.Div([
                 html.Span("🔄 Martingale Step / Limit M", style={"fontSize": "12px", "color": subtext_color, "display": "block"}),
@@ -9888,6 +9902,11 @@ def _update_hunter_banner(n):
     }
     try:
         path = os.path.join(os.getcwd(), "signal_state.json")
+        try:
+            from runtime_paths import status_path as _rp_status_path
+            path = str(_rp_status_path("signal_state.json", env_names=("F35_SIGNAL_FILE", "F35_SIGNAL_PATH")))
+        except Exception:
+            pass
         if not os.path.isfile(path):
             h_missing_key = ("missing",)
             with _cache_lock:
@@ -9896,7 +9915,9 @@ def _update_hunter_banner(n):
                 _callback_cache["hunter_banner"] = {"key": h_missing_key}
             return base_style, "—", "no signal_state.json"
         st_sig = os.stat(path)
-        h_sig_key = (int(st_sig.st_mtime_ns), int(st_sig.st_size))
+        sig_age_s = max(0.0, time.time() - st_sig.st_mtime)
+        sig_is_stale = sig_age_s > 20.0
+        h_sig_key = (int(st_sig.st_mtime_ns), int(st_sig.st_size), bool(sig_is_stale))
         with _cache_lock:
             if "hunter_banner" in _callback_cache and _callback_cache["hunter_banner"].get("key") == h_sig_key and n and n > 0:
                 return dash.no_update, dash.no_update, dash.no_update
@@ -9918,6 +9939,11 @@ def _update_hunter_banner(n):
         trans = str(h.get("transition") or "")
         clock = str(h.get("clock") or "")
         reason = str(h.get("arm_reason") or h.get("reason") or "")[:120]
+        # Never show an active Hunter BET banner when the signal file is stale (>20s).
+        if sig_is_stale:
+            with _cache_lock:
+                _callback_cache["hunter_banner"] = {"key": h_sig_key}
+            return base_style, f"STALE ({sig_age_s:.0f}s) · ANALYTICAL PREVIEW", "Signal stale — alert suppressed"
         hot = act in ("ARMED", "BET", "HUNTER_BET", "SHADOW_BET") or state in ("ARMED", "BET_PENDING")
         style = dict(base_style)
         style["display"] = "block" if hot or act not in ("STANDBY", "WAIT", "IDLE", "") else "none"
@@ -9925,9 +9951,9 @@ def _update_hunter_banner(n):
             style["border"] = "2px solid #ff2d55"
         else:
             style["border"] = "2px solid #00e5cc"
-        mode = "SHADOW" if shadow else "LIVE"
+        mode = "SHADOW PREVIEW" if shadow else "ADVISORY"
         line1 = f"{mode} {tier} · {state}/{act} · {stake:.2f} → {target:.2f}x · score {score:.3f}"
-        line2 = f"trans={trans or '—'} · {clock or '—'} · {reason}"
+        line2 = f"NOT A DIRECTIVE · trans={trans or '—'} · {clock or '—'} · {reason}"
         with _cache_lock:
             _callback_cache["hunter_banner"] = {"key": h_sig_key}
         if not hot and style["display"] == "none":
