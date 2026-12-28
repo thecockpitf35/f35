@@ -180,3 +180,89 @@ def threshold_scorecard(
             "mean_pred": round(sum(ps) / len(ps), 6) if ps else None,
         }
     return out
+
+
+def residual_remaining_skill_report(
+    records: Sequence[Dict[str, Any]],
+    *,
+    min_samples: int = 100,
+    min_mse_lift: float = 0.02,
+) -> Dict[str, Any]:
+    """
+    Audit out-of-sample predictions against the exact capped Geometric_0 null (0.0)
+    and check whether a predictor is merely echoing curr_streak (features[0]).
+
+    Each record requires keys: 'predicted', 'target', and optionally 'curr_streak'.
+    """
+    preds: List[float] = []
+    targets: List[float] = []
+    streaks: List[float] = []
+    for rec in records:
+        try:
+            yp = float(rec["predicted"])
+            yt = float(rec["target"])
+            if not (math.isfinite(yp) and math.isfinite(yt)):
+                continue
+            preds.append(yp)
+            targets.append(yt)
+            if "curr_streak" in rec and rec["curr_streak"] is not None:
+                cs = float(rec["curr_streak"])
+                if math.isfinite(cs):
+                    streaks.append(cs)
+        except Exception:
+            continue
+
+    n = len(targets)
+    if n == 0:
+        return {"ok": False, "reason": "no_valid_records", "n": 0}
+
+    zeros = [0.0] * n
+    model_mae = mae(targets, preds)
+    null_mae = mae(targets, zeros)
+    model_mse = sum((preds[i] - targets[i]) ** 2 for i in range(n)) / n
+    null_mse = sum(targets[i] ** 2 for i in range(n)) / n
+    mse_lift = ((null_mse - model_mse) / null_mse) if null_mse > 1e-12 else 0.0
+
+    def _corr(a: Sequence[float], b: Sequence[float]) -> Optional[float]:
+        m = min(len(a), len(b))
+        if m < 10:
+            return None
+        ma = sum(a[:m]) / m
+        mb = sum(b[:m]) / m
+        cov = sum((a[i] - ma) * (b[i] - mb) for i in range(m))
+        va = sum((a[i] - ma) ** 2 for i in range(m))
+        vb = sum((b[i] - mb) ** 2 for i in range(m))
+        den = math.sqrt(va * vb)
+        return (cov / den) if den > 1e-12 else 0.0
+
+    pred_streak_corr = _corr(streaks, preds) if len(streaks) == n else None
+    target_streak_corr = _corr(streaks, targets) if len(streaks) == n else None
+    verified = bool(n >= min_samples and mse_lift >= min_mse_lift)
+    if n < min_samples:
+        verdict = "INSUFFICIENT_SAMPLES"
+    elif verified:
+        verdict = "VERIFIED_OUT_OF_SAMPLE_LIFT"
+    elif (
+        pred_streak_corr is not None
+        and abs(pred_streak_corr) > 0.35
+        and (target_streak_corr is None or abs(target_streak_corr) < 0.15)
+        and mse_lift <= 0.0
+    ):
+        verdict = "MISLEADING_STREAK_ECHO"
+    else:
+        verdict = "NO_SKILL_VS_IID_NULL"
+
+    return {
+        "ok": True,
+        "n": n,
+        "model_mae": round(model_mae, 6),
+        "null_mae": round(null_mae, 6),
+        "mae_lift": round(null_mae - model_mae, 6),
+        "model_mse": round(model_mse, 6),
+        "null_mse": round(null_mse, 6),
+        "mse_lift_pct": round(mse_lift, 6),
+        "pred_streak_corr": round(pred_streak_corr, 4) if pred_streak_corr is not None else None,
+        "target_streak_corr": round(target_streak_corr, 4) if target_streak_corr is not None else None,
+        "verified": verified,
+        "verdict": verdict,
+    }

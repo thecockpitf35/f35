@@ -1672,7 +1672,7 @@ class AGMEngine:
         ):
             try:
                 _dps_cfg = DualPanelSniperConfig(
-                    initial_bankroll=max(100.0, float(initial_balance)),
+                    initial_bankroll=max(100.0, float(init_bal_hint)),
                     p1_allocation_pct=float(getattr(live_cfg, "p1_allocation_pct", 0.80)) if live_cfg is not None else 0.80,
                     p2_allocation_pct=float(getattr(live_cfg, "p2_allocation_pct", 0.20)) if live_cfg is not None else 0.20,
                     m_base=int(getattr(live_cfg, "p1_m_base", 9)) if live_cfg is not None else 9,
@@ -1699,7 +1699,8 @@ class AGMEngine:
                     max_24h_drawdown_pct=float(getattr(live_cfg, "max_24h_drawdown_pct", 0.25)) if live_cfg is not None else 0.25,
                 )
                 self.dual_panel_sniper = DualPanelExecutionEngine(cfg=_dps_cfg)
-            except Exception:
+            except Exception as exc:
+                logger.warning(f"⚠️ Failed to initialize DualPanelExecutionEngine: {exc}")
                 self.dual_panel_sniper = None
 
         # Dampen-only & post-deep cold T-floor config bindings
@@ -2067,10 +2068,18 @@ class AGMEngine:
                     self.last_occurrence[cls] = i
                     self.streak_history.append(self.current_streak)
 
-                    # Retrospectively train the neural network for all the rounds in this cold streak
-                    median_gap = self.median_gap(self.current_T)
+                    # Retrospectively train on non-leaking remaining cold rounds (end - r),
+                    # weighted by 1/(cls+1) so long streaks do not dominate updates.
+                    _nro_w = 1.0 / float(cls + 1)
                     for r in range(i - cls, i + 1):
-                        self.neural_optimizer.process_outcome(r, cls, median_gap)
+                        self.neural_optimizer.process_outcome(
+                            r,
+                            cls,
+                            remaining_cold=float(i - r),
+                            streak_end_round=i,
+                            p_hit=getattr(self, "p_hit", None),
+                            weight=_nro_w,
+                        )
 
                     self.current_streak = 0
                     self.current_hot_streak += 1
@@ -2821,7 +2830,8 @@ class AGMEngine:
                     reasons.append(f"Class-5 signal held at anchor ({rej})")
 
         # --- C. HOT / EXPLOIT REGIME (soft lower) ---
-        elif action in ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD") or disparity > 0.35 or eti_val < -15.0:
+        # Negative remaining-cold residual (< 0) = fewer cold rounds remaining than IID baseline (HOT)
+        elif action in ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD") or disparity < -0.35 or eti_val < -15.0:
             # R2: prefer T=4 (one step from anchor) over T=2 unless low-T capital OK
             try:
                 _pol = self._load_t_regime_policy()
@@ -2838,7 +2848,7 @@ class AGMEngine:
             _post_ban = int(getattr(self, "_post_deep_t_floor_left", 0) or 0) > 0
             _cap_ok = bool(getattr(self, "_low_t_unit_ok", False))
             if (not _post_ban) and _cap_ok and (
-                action in ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD") or disparity > 0.50 or eti_val < -20.0
+                action in ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD") or disparity < -0.50 or eti_val < -20.0
             ):
                 candidates.append(_floor)
             candidates.append(max(min_t, neutral - _step))
@@ -2868,7 +2878,8 @@ class AGMEngine:
                 reasons.append(f"exploit blocked ({last_rej})")
 
         # --- D. MILD DEFENSE from disparity only if already seeing depth ---
-        elif (action == "DEFEND" or disparity < -0.50) and deep8 >= 1:
+        # Positive remaining-cold residual (> 0) = more cold rounds remaining than IID baseline (COLD)
+        elif (action == "DEFEND" or disparity > 0.50) and deep8 >= 1:
             T = min(max_t, neutral + 1)
             reasons.append(f"defend+depth → T={T}")
 
@@ -3234,10 +3245,18 @@ class AGMEngine:
             self.last_occurrence[cls] = round_no
             self.streak_history.append(self.current_streak)
 
-            # Retrospectively train the neural network for all the rounds in this cold streak
-            median_gap = self.median_gap(self.current_T)
+            # Retrospectively train on non-leaking remaining cold rounds (end - r),
+            # weighted by 1/(cls+1) so long streaks do not dominate updates.
+            _nro_w = 1.0 / float(cls + 1)
             for r in range(round_no - cls, round_no + 1):
-                self.neural_optimizer.process_outcome(r, cls, median_gap)
+                self.neural_optimizer.process_outcome(
+                    r,
+                    cls,
+                    remaining_cold=float(round_no - r),
+                    streak_end_round=round_no,
+                    p_hit=getattr(self, "p_hit", None),
+                    weight=_nro_w,
+                )
 
             self.current_streak = 0
 
@@ -9366,16 +9385,23 @@ def _update_nro_dashboard_impl(n, theme):
         t_min, t_max = nro.t_min, nro.t_max
         m_min, m_max = nro.m_min, nro.m_max
 
+        try:
+            skill_diag = nro.get_skill_diagnostics() if hasattr(nro, "get_skill_diagnostics") else {}
+        except Exception:
+            skill_diag = {}
     disp_color = t["flat"]
     if predicted_disparity > 0.4:
-        disp_color = t["down"] # Cold risk
+        disp_color = t["down"] # Cold risk (more cold rounds remaining vs IID)
     elif predicted_disparity < -0.4:
-        disp_color = t["up"] # Hot advantage
+        disp_color = t["up"] # Hot advantage (fewer cold rounds remaining vs IID)
 
+    skill_verdict = skill_diag.get("verdict", "UNVERIFIED")
+    mse_lift_val = skill_diag.get("mse_lift_pct")
+    lift_str = f"{mse_lift_val * 100:+.1f}% MSE vs IID" if isinstance(mse_lift_val, (int, float)) else "warming up"
     disp_children = [
-        html.H5("Regime Disparity Prediction", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
+        html.H5("Remaining Cold Residual", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
         html.Div(f"{predicted_disparity:+.3f}", style={"fontSize": "24px", "fontWeight": "800", "color": disp_color}),
-        html.Span("Predicted gap discrepancy", style={"fontSize": "10px", "opacity": "0.7"})
+        html.Span(f"Rounds remaining vs IID ({lift_str})", style={"fontSize": "10px", "opacity": "0.7"})
     ]
 
     # 2. Recommended Adjustments
@@ -9386,17 +9412,23 @@ def _update_nro_dashboard_impl(n, theme):
     adj_children = [
         html.H5("Dynamic Adjustments" + active_status_str, style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
         html.Div(f"{t_adj_str} | {m_adj_str}", style={"fontSize": "20px", "fontWeight": "800", "color": adj_color}),
-        html.Span("Real-time strategy shifts" if is_active else "NRO de-activated (Fixed T/M)", style={"fontSize": "10px", "opacity": "0.7"})
+        html.Span(f"Skill gate: {skill_verdict}" if is_active else "NRO de-activated (Fixed T/M)", style={"fontSize": "10px", "opacity": "0.7"})
     ]
 
     # 3. Network MAE
     mae_val = 0.0
     if mae_hist_copy:
         mae_val = sum(mae_hist_copy) / len(mae_hist_copy)
+    base_mae_val = skill_diag.get("baseline_mae")
+    mae_sub = (
+        f"OOS vs IID null {base_mae_val:.3f} ({len(mae_hist_copy)} rounds)"
+        if isinstance(base_mae_val, (int, float))
+        else f"Over {len(mae_hist_copy)} historical rounds"
+    )
     mae_children = [
-        html.H5("Network MAE Loss", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
-        html.Div(f"{mae_val:.4f}", style={"fontSize": "24px", "fontWeight": "800", "color": t["up"] if mae_val < 0.5 else t["text"]}),
-        html.Span(f"Over {len(mae_hist_copy)} historical rounds", style={"fontSize": "10px", "opacity": "0.7"})
+        html.H5("Network MAE (Residual Cold)", style={"fontSize": "12px", "color": t["subtext"], "margin": "0"}),
+        html.Div(f"{mae_val:.4f}", style={"fontSize": "24px", "fontWeight": "800", "color": t["up"] if (isinstance(base_mae_val, (int, float)) and mae_val < base_mae_val) else t["text"]}),
+        html.Span(mae_sub, style={"fontSize": "10px", "opacity": "0.7"})
     ]
 
     # 4. Movement Bounds
@@ -9414,11 +9446,11 @@ def _update_nro_dashboard_impl(n, theme):
         actual = [h["actual"] for h in history]
         
         fig_transitions.add_trace(go.Scatter(
-            x=rounds, y=actual, mode="markers", name="Actual Disparity",
+            x=rounds, y=actual, mode="markers", name="Actual Residual Cold",
             marker=dict(color=t["flat"], size=6, opacity=0.6)
         ))
         fig_transitions.add_trace(go.Scatter(
-            x=rounds, y=predicted, mode="lines+markers", name="Predicted Regime",
+            x=rounds, y=predicted, mode="lines+markers", name="Predicted Residual",
             line=dict(color=t["accent"], width=2),
             marker=dict(size=4)
         ))
@@ -9426,9 +9458,9 @@ def _update_nro_dashboard_impl(n, theme):
         fig_transitions.add_annotation(text="Neural network warming up...", showarrow=False, font=dict(color=t["subtext"]))
         
     fig_transitions.update_layout(
-        title=dict(text="🔄 Regime Transitions (Predicted vs Actual Disparity)", font=dict(size=13, color=t["text"])),
+        title=dict(text="🔄 Remaining Cold Rounds Residual (Predicted vs Actual)", font=dict(size=13, color=t["text"])),
         xaxis=dict(title=dict(text="Round Number", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
-        yaxis=dict(title=dict(text="Regime Disparity", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
+        yaxis=dict(title=dict(text="Remaining Cold vs IID", font=dict(color=t["text"])), gridcolor=t["grid"], tickfont=dict(color=t["subtext"])),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         margin=dict(l=40, r=20, t=40, b=30), height=300,
         legend=dict(font=dict(color=t["text"], size=10), bgcolor="rgba(0,0,0,0)"),

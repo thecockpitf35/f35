@@ -949,8 +949,8 @@ class AGMEngine:
             return False, f"Rejection: Markov chain predicts cold transition risk (P={p_to_cold:.2f})."
             
         nn_t_adj, _, disparity = self.neural_optimizer.get_optimal_adjustment(self)
-        if disparity < 0.0:
-            return False, f"Rejection: MLP Neural Network predicts negative regime disparity ({disparity:+.3f})."
+        if disparity > 0.0:
+            return False, f"Rejection: NRO predicts positive remaining-cold residual ({disparity:+.3f})."
             
         return True, "Verified: Market conditions and neural MLP justify negative T adjustment."
 
@@ -1007,10 +1007,17 @@ class AGMEngine:
                     self.last_occurrence[cls] = i
                     self.streak_history.append(self.current_streak)
 
-                    # Retrospectively train the neural network for all the rounds in this cold streak
-                    median_gap = self.median_gap(self.current_T)
+                    # Retrospectively train on non-leaking remaining cold rounds (end - r)
+                    _nro_w = 1.0 / float(cls + 1)
                     for r in range(i - cls, i + 1):
-                        self.neural_optimizer.process_outcome(r, cls, median_gap)
+                        self.neural_optimizer.process_outcome(
+                            r,
+                            cls,
+                            remaining_cold=float(i - r),
+                            streak_end_round=i,
+                            p_hit=getattr(self, "p_hit", None),
+                            weight=_nro_w,
+                        )
 
                     self.current_streak = 0
                     self.current_hot_streak += 1
@@ -1695,13 +1702,13 @@ class AGMEngine:
         if (
             action == "DEFEND"
             or (eti_val > 25.0 and p_val < 0.05)
-            or disparity < -0.35
+            or disparity > 0.35
             or max_c7_plus_ratio >= 1.25
             or p_to_cold >= 0.45
             or long_streaks_count >= 2
             or depth_10_count >= 1
         ):
-            t_bump = 2 if (disparity < -0.50 or max_c7_plus_ratio >= 1.45 or depth_10_count >= 1 or p_val < 0.02) else 1
+            t_bump = 2 if (disparity > 0.50 or max_c7_plus_ratio >= 1.45 or depth_10_count >= 1 or p_val < 0.02) else 1
             T = self.base_T + t_bump
             self.intelligent_layer_active = True
             self.intelligent_layer_reason = (
@@ -1713,7 +1720,7 @@ class AGMEngine:
         elif (
             action in ("EXPLOIT_AGGRESSIVE", "EXPLOIT_MILD")
             or (eti_val < -20.0 and p_val < 0.05)
-            or disparity > 0.40
+            or disparity < -0.40
             or p_to_hot >= 0.45
         ):
             # Cap t_drop strictly to 1 so T never drops below 2, preventing premature hot regime entries
@@ -1811,15 +1818,17 @@ class AGMEngine:
             self.cooldown_factor = cf_default
 
     def observe(self, crash: float, round_no: int, player_count=None, total_win=None):
-        # Update moving averages in the neural optimizer
-        self.neural_optimizer.update_moving_averages(player_count, total_win, crash)
-
-        # 1. Record state for the round *before* the crash updates the state
+        # 1. Record strictly causal (t-1) state BEFORE the current crash updates moving averages
         self.neural_optimizer.record_state(round_no, self)
 
-        # Extract normalized state feature vector for sequence mining
-        feat_vec = self.neural_optimizer.build_features(self)
+        # Extract normalized state feature vector for sequence mining (still strictly pre-outcome)
+        feat_vec = self.neural_optimizer.unsettled_rounds.get(int(round_no))
+        if feat_vec is None:
+            feat_vec = self.neural_optimizer.build_features(self)
         self.feature_history.append(feat_vec)
+
+        # Now update moving averages / threshold neurons / GARCH with the observed outcome
+        self.neural_optimizer.update_moving_averages(player_count, total_win, crash, round_no=int(round_no))
 
         # If a qualifying crash multiplier occurred and we have enough preceding history, record trajectory
         if crash >= 2.0 and len(self.feature_history) > 10:
@@ -1847,10 +1856,17 @@ class AGMEngine:
             self.last_occurrence[cls] = round_no
             self.streak_history.append(self.current_streak)
 
-            # Retrospectively train the neural network for all the rounds in this cold streak
-            median_gap = self.median_gap(self.current_T)
+            # Retrospectively train on non-leaking remaining cold rounds (end - r)
+            _nro_w = 1.0 / float(cls + 1)
             for r in range(round_no - cls, round_no + 1):
-                self.neural_optimizer.process_outcome(r, cls, median_gap)
+                self.neural_optimizer.process_outcome(
+                    r,
+                    cls,
+                    remaining_cold=float(round_no - r),
+                    streak_end_round=round_no,
+                    p_hit=getattr(self, "p_hit", None),
+                    weight=_nro_w,
+                )
 
             self.current_streak = 0
 

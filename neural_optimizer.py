@@ -37,7 +37,12 @@ from model_prediction import ModelPrediction, soft_panel2_eligibility
 logger = logging.getLogger("neural_optimizer")
 
 # ─── Schema / precision policy ───────────────────────────────────────────────
-SCHEMA_VERSION = "aviator-nro-v4-tier4"
+SCHEMA_VERSION = "aviator-nro-v5-remcold"
+TARGET_MODE = "remaining_cold_residual_capped"
+MAX_REMAINING_COLD_CAP = 5.0       # cap R at 5 so E[min(R, cap)] is exact & bounded
+DEFAULT_BASE_P_HIT = 0.485         # theoretical P(crash >= 2.0) at 3% house edge
+SKILL_GATE_MIN_SAMPLES = 100       # min OOS samples before NRO may adjust live T
+SKILL_GATE_MIN_MSE_LIFT = 0.02     # require >=2% MSE lift vs IID geometric null
 # Expected feature width once class multi-window block is active (~284).
 # First successful build locks the live schema_dim; mismatches fail closed.
 DEFAULT_EXPECTED_DIM = 284
@@ -47,6 +52,36 @@ ALLOW_NETWORK_REINIT_ON_DIM_CHANGE = False  # do not silently rebuild MLP mid-se
 DAMPEN_CALENDAR_FEATURES = True   # Neutralize wall-clock / dawn-night influence until OOS-proven
 DIAGNOSTICS_PATH = "logs/nro_training_diagnostics.jsonl"
 SNAPSHOT_PATH = "logs/nro_decision_snapshots.jsonl"
+
+
+def expected_capped_remaining_cold(p_hit: float, cap: float = MAX_REMAINING_COLD_CAP) -> float:
+    """
+    Exact E[min(R, cap)] for IID Geometric_0(p_hit), where R in {0, 1, 2, ...}
+    is the number of cold rounds STILL remaining before the next hit (>= 2.0).
+
+    Unlike total streak length L = curr_streak + R, R is strictly independent
+    of curr_streak under IID rounds, so predicting min(R, cap) - E[min(R, cap)]
+    cannot appear skillful by merely echoing curr_streak (features[0]).
+    """
+    p = min(0.999, max(0.001, float(p_hit)))
+    q = 1.0 - p
+    k_max = max(1, int(round(cap)))
+    return sum(q ** k for k in range(1, k_max + 1))
+
+
+def _pearson_corr(xs: List[float], ys: List[float]) -> Optional[float]:
+    n = min(len(xs), len(ys))
+    if n < 10:
+        return None
+    mx = sum(xs[:n]) / n
+    my = sum(ys[:n]) / n
+    cov = sum((xs[i] - mx) * (ys[i] - my) for i in range(n))
+    vx = sum((xs[i] - mx) ** 2 for i in range(n))
+    vy = sum((ys[i] - my) ** 2 for i in range(n))
+    denom = math.sqrt(vx * vy)
+    if denom <= 1e-12:
+        return 0.0
+    return max(-1.0, min(1.0, cov / denom))
 
 # Fixed prefix feature names (indices 0..28). Class multi-window block follows.
 PREFIX_FEATURE_NAMES = [
@@ -232,15 +267,27 @@ class MLPNetwork:
         activations, _ = self.forward(x_in)
         return activations[-1][0]
 
-    def backward(self, activations, net_inputs, target):
+    def backward(self, activations, net_inputs, target, *, loss_mode: str = "huber", huber_delta: float = 1.5, sample_weight: float = 1.0):
         y_pred = activations[-1][0]
         error = y_pred - target
-        if error > 0:
-            grad_out = 1.0
-        elif error < 0:
-            grad_out = -1.0
+        w_scale = max(0.0, float(sample_weight))
+        if loss_mode == "mae":
+            if error > 0:
+                grad_out = 1.0
+            elif error < 0:
+                grad_out = -1.0
+            else:
+                grad_out = 0.0
         else:
-            grad_out = 0.0
+            # Huber loss: smooth quadratic around 0 so E[y_pred | X] = 0.0 exactly
+            # under zero-mean IID residuals (avoids median jump when p_hit crosses 0.5),
+            # with linear tail cap for outlier stability.
+            delta = max(1e-6, float(huber_delta))
+            if abs(error) <= delta:
+                grad_out = error
+            else:
+                grad_out = delta if error > 0 else -delta
+        grad_out *= w_scale
 
         deltas = [[grad_out]]
         for i in range(len(self.weights) - 2, -1, -1):
@@ -428,7 +475,18 @@ class RealTimeNeuralOptimizer:
         self.unsettled_rounds = {}
 
         self.mae_history = deque(maxlen=500)
+        self.baseline_mae_history = deque(maxlen=500)
+        self.mse_history = deque(maxlen=500)
+        self.baseline_mse_history = deque(maxlen=500)
+        self.echo_pairs = deque(maxlen=500)  # (curr_streak, y_pred, target)
         self.disparity_history = deque(maxlen=500)
+        self.target_mode = TARGET_MODE
+        self.remaining_cold_cap = MAX_REMAINING_COLD_CAP
+        self.base_p_hit = DEFAULT_BASE_P_HIT
+        self.enforce_skill_gate = True
+        self.skill_gate_min_samples = SKILL_GATE_MIN_SAMPLES
+        self.skill_gate_min_mse_lift = SKILL_GATE_MIN_MSE_LIFT
+        self.loss_mode = "huber"
 
         self.t_min = -2
         self.t_max = 2
@@ -935,7 +993,115 @@ class RealTimeNeuralOptimizer:
         self._ensure_threshold_heads(len(feat_copy))
         self._update_running_stats(feat_copy)
 
-    def process_outcome(self, round_no, actual_streak, median_gap):
+    def _estimate_p_hit(self, explicit_p_hit: Optional[float] = None) -> float:
+        """Bayesian-smoothed P(crash >= 2.0) anchored at theoretical 0.485."""
+        if explicit_p_hit is not None:
+            try:
+                p = float(explicit_p_hit)
+                if math.isfinite(p) and 0.05 <= p <= 0.95:
+                    return p
+            except Exception:
+                pass
+        prior_n = 100.0
+        prior_p = float(getattr(self, "base_p_hit", DEFAULT_BASE_P_HIT))
+        hits = sum(1 for c in self.crash_history if float(c) >= 2.0)
+        n = len(self.crash_history)
+        return (hits + prior_n * prior_p) / (n + prior_n)
+
+    def get_skill_diagnostics(self, n: int = 200) -> Dict[str, Any]:
+        """
+        Honest out-of-sample skill report against the exact IID geometric null (0.0).
+        Detects models that echo curr_streak without improving remaining-cold-round forecasts.
+        """
+        m_mae = list(self.mae_history)[-n:]
+        b_mae = list(self.baseline_mae_history)[-n:]
+        m_mse = list(self.mse_history)[-n:]
+        b_mse = list(self.baseline_mse_history)[-n:]
+        ep = list(self.echo_pairs)[-n:]
+        n_oos = min(len(m_mse), len(b_mse))
+        if n_oos == 0:
+            return {
+                "target_mode": self.target_mode,
+                "n_oos": 0,
+                "model_mae": None,
+                "baseline_mae": None,
+                "mae_lift": None,
+                "model_mse": None,
+                "baseline_mse": None,
+                "mse_lift_pct": None,
+                "pred_streak_corr": None,
+                "target_streak_corr": None,
+                "skill_gate_verified": False,
+                "verdict": "INSUFFICIENT_SAMPLES",
+            }
+        mean_m_mae = sum(m_mae[-n_oos:]) / n_oos if m_mae else 0.0
+        mean_b_mae = sum(b_mae[-n_oos:]) / n_oos if b_mae else 0.0
+        mean_m_mse = sum(m_mse[-n_oos:]) / n_oos
+        mean_b_mse = sum(b_mse[-n_oos:]) / n_oos
+        mse_lift_pct = ((mean_b_mse - mean_m_mse) / mean_b_mse) if mean_b_mse > 1e-12 else 0.0
+        streaks = [p[0] for p in ep]
+        preds = [p[1] for p in ep]
+        targets = [p[2] for p in ep]
+        pred_corr = _pearson_corr(streaks, preds)
+        target_corr = _pearson_corr(streaks, targets)
+        min_n = int(getattr(self, "skill_gate_min_samples", SKILL_GATE_MIN_SAMPLES))
+        min_lift = float(getattr(self, "skill_gate_min_mse_lift", SKILL_GATE_MIN_MSE_LIFT))
+        verified = bool(n_oos >= min_n and mse_lift_pct >= min_lift)
+        if n_oos < min_n:
+            verdict = "INSUFFICIENT_SAMPLES"
+        elif verified:
+            verdict = "VERIFIED_LIFT"
+        elif (
+            pred_corr is not None
+            and abs(pred_corr) > 0.35
+            and (target_corr is None or abs(target_corr) < 0.15)
+            and mse_lift_pct <= 0.0
+        ):
+            verdict = "SUSPECTED_STREAK_ECHO"
+        else:
+            verdict = "NO_VERIFIED_SKILL"
+        return {
+            "target_mode": self.target_mode,
+            "n_oos": n_oos,
+            "model_mae": round(mean_m_mae, 6),
+            "baseline_mae": round(mean_b_mae, 6),
+            "mae_lift": round(mean_b_mae - mean_m_mae, 6),
+            "model_mse": round(mean_m_mse, 6),
+            "baseline_mse": round(mean_b_mse, 6),
+            "mse_lift_pct": round(mse_lift_pct, 6),
+            "pred_streak_corr": round(pred_corr, 4) if pred_corr is not None else None,
+            "target_streak_corr": round(target_corr, 4) if target_corr is not None else None,
+            "skill_gate_verified": verified,
+            "verdict": verdict,
+        }
+
+    def process_outcome(
+        self,
+        round_no,
+        actual_streak,
+        median_gap=None,
+        *,
+        remaining_cold: Optional[float] = None,
+        expected_remaining: Optional[float] = None,
+        streak_end_round: Optional[int] = None,
+        p_hit: Optional[float] = None,
+        weight: float = 1.0,
+    ):
+        """
+        Train on the strictly non-leaking residual remaining cold rounds:
+
+            target = min(remaining_cold, cap) - E[min(R, cap) | IID p_hit]
+
+        Sign convention (consistent across NRO, dashboard, and dynamic T):
+          • target > 0  ⇒ more cold rounds remained than IID expectation (COLD risk → raise T)
+          • target < 0  ⇒ fewer cold rounds remained than IID expectation (HOT → lower T)
+          • target == 0 ⇒ indistinguishable from IID geometric null (hold T)
+
+        Even legacy callers passing (round_no, actual_streak, median_gap) are protected:
+        we subtract the recorded curr_streak (features[0]) from actual_streak to recover
+        remaining_cold, and replace bogus recurrence-gap baselines (median_gap(T)) with
+        the exact capped Geometric_0 expectation.
+        """
         if self.quarantined:
             logger.debug(f"🧠 [NRO] process_outcome skipped (quarantined: {self.quarantine_reason})")
             return
@@ -953,48 +1119,87 @@ class RealTimeNeuralOptimizer:
         # Save last known-good snapshot before mutating weights (Issue #23)
         self._capture_last_good_checkpoint()
 
-        target_disparity = actual_streak - median_gap
-        target_disparity = max(-4.0, min(4.0, target_disparity))
+        curr_streak_at_r = max(0.0, float(features[0])) if len(features) > 0 else 0.0
+        if remaining_cold is not None:
+            rem_val = max(0.0, float(remaining_cold))
+        elif streak_end_round is not None:
+            rem_val = max(0.0, float(streak_end_round) - float(round_no))
+        else:
+            # Legacy fallback: strip already-observed curr_streak (features[0])
+            # so the model cannot cheat by echoing total streak length.
+            rem_val = max(0.0, float(actual_streak) - curr_streak_at_r)
+
+        cap = float(getattr(self, "remaining_cold_cap", MAX_REMAINING_COLD_CAP))
+        if expected_remaining is not None and math.isfinite(float(expected_remaining)):
+            base_rem = max(0.0, min(cap, float(expected_remaining)))
+        else:
+            base_rem = expected_capped_remaining_cold(self._estimate_p_hit(p_hit), cap=cap)
+
+        rem_capped = min(rem_val, cap)
+        target_disparity = rem_capped - base_rem
 
         norm_features = self.normalize(features)
         if not all(math.isfinite(v) for v in norm_features):
             self._quarantine("non_finite_normalized_features")
             return
-        self.training_buffer.append((norm_features, target_disparity))
 
+        # Strict out-of-sample (pre-update) prediction & baseline comparison
         activations, net_inputs = self.net.forward(norm_features)
-        y_pred = activations[-1][0]
+        y_pred = float(activations[-1][0])
 
         abs_err = abs(y_pred - target_disparity)
+        base_abs_err = abs(target_disparity)
+        sq_err = (y_pred - target_disparity) ** 2
+        base_sq_err = target_disparity ** 2
+
         self.mae_history.append(abs_err)
+        self.baseline_mae_history.append(base_abs_err)
+        self.mse_history.append(sq_err)
+        self.baseline_mse_history.append(base_sq_err)
+        self.echo_pairs.append((curr_streak_at_r, y_pred, target_disparity))
         self.disparity_history.append({
             "round_no": round_no,
             "predicted": y_pred,
             "actual": target_disparity,
+            "remaining_cold": rem_val,
+            "baseline_remaining": round(base_rem, 4),
+            "curr_streak": curr_streak_at_r,
+            "baseline_abs_err": base_abs_err,
         })
+
+        sample_w = max(0.05, min(1.0, float(weight)))
+        loss_mode = str(getattr(self, "loss_mode", "huber"))
+        self.training_buffer.append((norm_features, target_disparity))
 
         # Tier-1: soft LR boost (cap 1.25 default)
         base_lr = getattr(self, "base_lr", 0.008)
         error_boost = min(float(self.max_lr_error_boost), 1.0 + abs_err)
         self.net.lr = base_lr * error_boost
 
-        self.net.backward(activations, net_inputs, target_disparity)
+        self.net.backward(activations, net_inputs, target_disparity, loss_mode=loss_mode, sample_weight=sample_w)
 
         if len(self.training_buffer) >= 10:
+            rehearsal_k = 2 if sample_w < 0.99 else 5
             rehearsal_batch = random.sample(
-                list(self.training_buffer), min(5, len(self.training_buffer))
+                list(self.training_buffer), min(rehearsal_k, len(self.training_buffer))
             )
             for rb_norm, rb_target in rehearsal_batch:
                 rb_act, rb_net_in = self.net.forward(rb_norm)
-                self.net.backward(rb_act, rb_net_in, rb_target)
+                self.net.backward(rb_act, rb_net_in, rb_target, loss_mode=loss_mode, sample_weight=sample_w)
 
         finite = self.net.weights_finite() if self.net else False
         diag = {
             "ts": time.time(),
             "round_no": round_no,
+            "target_mode": self.target_mode,
+            "curr_streak": curr_streak_at_r,
+            "remaining_cold": rem_val,
+            "baseline_remaining": round(base_rem, 4),
             "abs_err": abs_err,
+            "baseline_abs_err": base_abs_err,
             "target": target_disparity,
             "y_pred": y_pred,
+            "weight": sample_w,
             "lr": self.net.lr,
             "finite_weights": finite,
             "buffer": len(self.training_buffer),
@@ -1131,11 +1336,24 @@ class RealTimeNeuralOptimizer:
         except Exception:
             thr_audit = None
 
+        # Fail-closed skill gate: never allow live T adjustments unless the model
+        # demonstrates out-of-sample MSE lift over the exact IID geometric null.
+        skill = self.get_skill_diagnostics()
+        enforce_gate = bool(getattr(self, "enforce_skill_gate", True))
+        authorized = True
+        reason = "ok"
+        if enforce_gate and not skill.get("skill_gate_verified", False):
+            t_adj = 0
+            m_adj = 0
+            authorized = False
+            reason = f"skill_gate_unverified:{skill.get('verdict', 'NO_VERIFIED_SKILL')}"
+
         snap = {
             "timestamp": time.time(),
             "schema_version": self.schema_version,
             "schema_hash": self.schema_hash,
             "schema_dim": self.schema_dim,
+            "target_mode": self.target_mode,
             "predicted_disparity": round(predicted_disparity, 6),
             "adjusted_disparity": round(adjusted_disparity, 6),
             "t_adj": int(t_adj),
@@ -1143,9 +1361,10 @@ class RealTimeNeuralOptimizer:
             "sensitivity": sensitivity,
             "composite_weight": composite_weight,
             "action_regime": str(action),
-            "reason": "ok",
+            "reason": reason,
             "t_only": self.t_only_authority,
-            "authorized": True,
+            "authorized": authorized,
+            "skill_diagnostics": skill,
             "threshold_probs": thr_audit,
         }
         self.last_decision_snapshot = snap
@@ -1153,11 +1372,16 @@ class RealTimeNeuralOptimizer:
             "round_no": round_id,
             "fresh": True,
             "quarantined": False,
+            "target_mode": self.target_mode,
             "predicted_disparity": snap["predicted_disparity"],
             "t_adj": int(t_adj),
             "m_adj": int(m_adj),
+            "authorized": authorized,
+            "skill_verdict": skill.get("verdict"),
+            "mse_lift_pct": skill.get("mse_lift_pct"),
             "p_ge_2x": (thr_audit or {}).get("p_ge_2x") if thr_audit else None,
             "mae": self.rolling_mae(50),
+            "baseline_mae": skill.get("baseline_mae"),
             "schema_hash": self.schema_hash,
             "model_version": self.schema_version,
             "class": str(action),
