@@ -61,12 +61,18 @@ class PreCursorPatternTracker:
         self,
         feature_dim: Optional[int] = None,
         window_size: int = 10,
-        storage_path: str = "patterns.json",
+        storage_path: Optional[str] = None,
         classes: Optional[List[float]] = None,
         min_occurrences: int = 10,
     ):
         self.feature_dim = feature_dim
         self.window_size = window_size
+        if storage_path is None:
+            try:
+                from runtime_paths import patterns_path as _rp_patterns_path
+                storage_path = str(_rp_patterns_path())
+            except Exception:
+                storage_path = "patterns.json"
         self.storage_path = storage_path
         self.classes = sorted(classes or [2.0, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0])
         self.min_occurrences = min_occurrences
@@ -177,6 +183,9 @@ class PreCursorPatternTracker:
                         "convergence_histogram": self.convergence_histograms[cls]
                     }
 
+                parent_dir = os.path.dirname(os.path.abspath(self.storage_path))
+                if parent_dir:
+                    os.makedirs(parent_dir, exist_ok=True)
                 tmp_path = f"{self.storage_path}.tmp"
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2)

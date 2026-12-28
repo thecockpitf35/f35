@@ -90,6 +90,16 @@ def status_path(name: str, *, env_names: tuple[str, ...] = ()) -> Path:
     return resolve_path(name, base=resolve_path(status_root) if status_root else PROJECT_ROOT)
 
 
+def patterns_path() -> Path:
+    configured = os.environ.get("F35_PATTERNS_FILE", "").strip()
+    return resolve_path(configured) if configured else PROJECT_ROOT / "patterns.json"
+
+
+def nro_checkpoint_path() -> Path:
+    configured = os.environ.get("F35_NRO_CHECKPOINT_FILE", "").strip()
+    return resolve_path(configured) if configured else PROJECT_ROOT / "logs" / "nro_checkpoint.json"
+
+
 def load_runtime_config(*, refresh: bool = False) -> dict[str, Any]:
     """Load and validate the authoritative YAML config; never silently default it."""
     path = config_path()

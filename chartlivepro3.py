@@ -888,7 +888,7 @@ class AGMEngine:
         self.pattern_tracker = PreCursorPatternTracker(
             feature_dim=None,
             window_size=10,
-            storage_path="patterns.json",
+            storage_path=None,
             classes=[1.5, 2.0, 2.5, 3.0, 5.0, 10.0, 20.0, 50.0, 100.0],
             min_occurrences=10
         )
@@ -971,9 +971,10 @@ class AGMEngine:
             self.last_occurrence = {k: None for k in range(30)}
             self.last_hot_occurrence = {k: None for k in range(30)}
             self.last_crash_threshold_rounds = {2: 0, 3: 0, 5: 0, 10: 0, 20: 0, 50: 0, 100: 0}
-            for k in range(30):
-                self.class_gaps[k].clear()
-                self.hot_class_gaps[k].clear()
+            for d in self.class_gaps.values():
+                d.clear()
+            for d in self.hot_class_gaps.values():
+                d.clear()
 
             # Feed crashes sequentially
             for i, crash in enumerate(crashes, start=1):
@@ -1003,7 +1004,7 @@ class AGMEngine:
                     cls = self.current_streak
                     prev = self.last_occurrence.get(cls)
                     if prev is not None:
-                        self.class_gaps[cls].append(i - prev)
+                        self.class_gaps.setdefault(cls, deque(maxlen=30)).append(i - prev)
                     self.last_occurrence[cls] = i
                     self.streak_history.append(self.current_streak)
 
@@ -1026,7 +1027,7 @@ class AGMEngine:
                     hls = self.current_hot_streak
                     prev_hot = self.last_hot_occurrence.get(hls)
                     if prev_hot is not None:
-                        self.hot_class_gaps[hls].append(i - prev_hot)
+                        self.hot_class_gaps.setdefault(hls, deque(maxlen=30)).append(i - prev_hot)
                     self.last_hot_occurrence[hls] = i
                     self.hot_streak_history.append(self.current_hot_streak)
                     self.current_hot_streak = 0
@@ -1817,7 +1818,7 @@ class AGMEngine:
         else:
             self.cooldown_factor = cf_default
 
-    def observe(self, crash: float, round_no: int, player_count=None, total_win=None):
+    def observe(self, crash: float, round_no: int, player_count=None, total_win=None, total_bets=None):
         # 1. Record strictly causal (t-1) state BEFORE the current crash updates moving averages
         self.neural_optimizer.record_state(round_no, self)
 
@@ -1852,7 +1853,7 @@ class AGMEngine:
             cls = self.current_streak
             prev = self.last_occurrence.get(cls)
             if prev is not None:
-                self.class_gaps[cls].append(round_no - prev)
+                self.class_gaps.setdefault(cls, deque(maxlen=30)).append(round_no - prev)
             self.last_occurrence[cls] = round_no
             self.streak_history.append(self.current_streak)
 
@@ -1877,7 +1878,7 @@ class AGMEngine:
             hls = self.current_hot_streak
             prev_hot = self.last_hot_occurrence.get(hls)
             if prev_hot is not None:
-                self.hot_class_gaps[hls].append(round_no - prev_hot)
+                self.hot_class_gaps.setdefault(hls, deque(maxlen=30)).append(round_no - prev_hot)
             self.last_hot_occurrence[hls] = round_no
             self.hot_streak_history.append(self.current_hot_streak)
             self.current_hot_streak = 0

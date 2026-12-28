@@ -113,6 +113,13 @@ class TestSystemUpgrades(unittest.TestCase):
             yaml.safe_dump(initial_cfg, tf)
             temp_path = tf.name
 
+        prev_cfg_env = os.environ.get("F35_CONFIG_FILE")
+        prev_pat_env = os.environ.get("F35_PATTERNS_FILE")
+        prev_ckpt_env = os.environ.get("F35_DISABLE_NRO_CHECKPOINT")
+        temp_pat_path = temp_path + ".patterns.json"
+        os.environ["F35_CONFIG_FILE"] = temp_path
+        os.environ["F35_PATTERNS_FILE"] = temp_pat_path
+        os.environ["F35_DISABLE_NRO_CHECKPOINT"] = "true"
         try:
             bm = BettingManager(config=initial_cfg)
             bm.config_file_path = temp_path
@@ -147,8 +154,18 @@ class TestSystemUpgrades(unittest.TestCase):
             self.assertFalse(bm._config_drift_detected)
 
         finally:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
+            for key, prev in (
+                ("F35_CONFIG_FILE", prev_cfg_env),
+                ("F35_PATTERNS_FILE", prev_pat_env),
+                ("F35_DISABLE_NRO_CHECKPOINT", prev_ckpt_env),
+            ):
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
+            for p in (temp_path, temp_pat_path):
+                if os.path.exists(p):
+                    os.remove(p)
 
     def test_secondary_early_step_concurrency(self):
         """Test that secondary panel can activate when primary is in Step 1 or 2."""

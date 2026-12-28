@@ -16,7 +16,7 @@ import urllib.request
 import urllib.parse
 import re
 import random
-from runtime_paths import config_path, data_dir, effective_config_hash, load_runtime_config, resolve_path, rounds_path
+from runtime_paths import config_path, data_dir, effective_config_hash, load_runtime_config, nro_checkpoint_path, resolve_path, rounds_path
 
 from governor_state import (
     ObservationState,
@@ -3088,6 +3088,22 @@ class BettingManager:
                 logger.info(f"🔄 Warm-starting AGMEngine with {len(crashes_subset)} recent rounds (limit={warm_start_limit}, from {jsonl_path})...")
                 self.engine.warm_start(crashes_subset)
                 logger.info(f"✅ AGMEngine warm-started in {time.perf_counter() - warm_started_at:.1f}s. Current Streak: {self.engine.current_streak}, T: {self.engine.current_T}, M: {self.engine.current_M}")
+                # Restore persisted NRO weights + verified skill history (fail-closed if missing/mismatched)
+                if os.environ.get("F35_DISABLE_NRO_CHECKPOINT", "").lower() != "true":
+                    _nro = getattr(self.engine, "neural_optimizer", None)
+                    _ckpt = str(nro_checkpoint_path())
+                    if _nro is not None and os.path.isfile(_ckpt):
+                        try:
+                            if _nro.load_checkpoint(_ckpt):
+                                _sk = _nro.get_skill_diagnostics()
+                                logger.info(
+                                    f"🧠 [NRO] Restored checkpoint from {_ckpt} "
+                                    f"(skill_gate_verified={_sk.get('skill_gate_verified')}, "
+                                    f"n_oos={_sk.get('n_oos')}, n_streaks={_sk.get('n_streaks')}, "
+                                    f"verdict={_sk.get('verdict')})"
+                                )
+                        except Exception as _ckpt_err:
+                            logger.warning(f"🧠 [NRO] Checkpoint restore skipped: {_ckpt_err}")
                 
                 # Calibrate pattern tracker immediately on session start
                 if hasattr(self.engine, "pattern_tracker") and self.engine.pattern_tracker:
@@ -8532,6 +8548,7 @@ class BettingManager:
     async def handle_round_end(
         self, crash_val: float, round_no: int, player_count=None, total_win=None,
         round_event_id: Optional[str] = None, round_timestamp: Optional[str] = None,
+        total_bets=None,
     ):
         """
         Triggered when a round crashes.
@@ -8548,14 +8565,14 @@ class BettingManager:
         self._last_completed_at_utc = str(round_timestamp or datetime.now(timezone.utc).isoformat())
         t = self._safe_create_task(
             self._handle_round_end_background(
-                crash_val, round_no, player_count, total_win, round_event_id, round_timestamp
+                crash_val, round_no, player_count, total_win, round_event_id, round_timestamp, total_bets=total_bets
             )
         )
         if t is None:
             # No running loop (shouldn't happen in production) — process inline as last resort
             try:
                 await self._handle_round_end_background(
-                    crash_val, round_no, player_count, total_win, round_event_id, round_timestamp
+                    crash_val, round_no, player_count, total_win, round_event_id, round_timestamp, total_bets=total_bets
                 )
             except Exception as inline_err:
                 logger.error(
@@ -8575,6 +8592,7 @@ class BettingManager:
     async def _handle_round_end_background(
         self, crash_val: float, round_no: int, player_count=None, total_win=None,
         round_event_id: Optional[str] = None, round_timestamp: Optional[str] = None,
+        total_bets=None,
     ):
         """
         Serialized round-end worker. Lock ensures one martingale/observe pipeline at a time.
@@ -8584,7 +8602,7 @@ class BettingManager:
         async with self._round_end_lock:
             try:
                 await self._process_round_end(
-                    crash_val, round_no, player_count, total_win, round_event_id, round_timestamp
+                    crash_val, round_no, player_count, total_win, round_event_id, round_timestamp, total_bets=total_bets
                 )
             except Exception as proc_err:
                 _ev_key = str(round_event_id or "").strip()
@@ -8620,6 +8638,7 @@ class BettingManager:
     async def _process_round_end(
         self, crash_val: float, round_no: int, player_count=None, total_win=None,
         round_event_id: Optional[str] = None, round_timestamp: Optional[str] = None,
+        total_bets=None,
     ):
         self._ensure_p0_authorities()
         # Prefer a stable event identity because provider round numbers can repeat.
@@ -9653,7 +9672,25 @@ class BettingManager:
 
         self.engine.current_balance = getattr(self, "current_balance", None) or 10000.0
         stake_floor = getattr(self, "min_stake", 1.0)
-        sig, stake, reason = self.engine.observe(crash_val, round_no, player_count=player_count, total_win=total_win)
+        try:
+            sig, stake, reason = self.engine.observe(
+                crash_val, round_no, player_count=player_count, total_win=total_win, total_bets=total_bets
+            )
+        except TypeError:
+            sig, stake, reason = self.engine.observe(crash_val, round_no, player_count=player_count, total_win=total_win)
+        # Periodically persist NRO checkpoint (weights + skill history) during live runs
+        if (
+            int(round_no or 0) > 0
+            and int(round_no) % 50 == 0
+            and not getattr(self.engine, "_is_backtesting", False)
+            and os.environ.get("F35_DISABLE_NRO_CHECKPOINT", "").lower() != "true"
+        ):
+            _nro_save = getattr(self.engine, "neural_optimizer", None)
+            if _nro_save is not None:
+                try:
+                    _nro_save.save_checkpoint(str(nro_checkpoint_path()))
+                except Exception:
+                    pass
 
         # --- FORCE_ACTIVE_SEQUENCE_CONTINUATION ---
         # Live bugfix: mid-sequence WAIT / gate overrides aborted martingale steps.

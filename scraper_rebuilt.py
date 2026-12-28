@@ -1257,6 +1257,7 @@ class AviatorScraper:
                         rnum,
                         player_count=final_pc,
                         total_win=float(snap["total_win_peak_kes"] or 0.0),
+                        total_bets=calculated_total_bets,
                         round_event_id=round_event_id,
                         round_timestamp=record["round_end_time"],
                     )
@@ -1878,6 +1879,7 @@ class AviatorScraper:
                         assigned_rnum,
                         player_count=final_pc,
                         total_win=total_win_peak,
+                        total_bets=total_bets,
                         round_event_id=canonical.get("round_event_id") or round_event_id,
                         round_timestamp=canonical.get("round_end_time"),
                     )

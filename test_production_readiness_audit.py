@@ -157,40 +157,51 @@ def test_end_to_end_simulation():
     logger.info("=== Test 5: End-to-End Simulation with Auto-Calibration ===")
     from chartpro995 import AGMEngine
     import random
-    
-    engine = AGMEngine(base_unit=1.0, base_T=6, base_M=8)
-    engine.current_balance = 2500.0 # Bulletproof starting balance
-    
-    random.seed(42)
-    
-    # Simulate 120 rounds
-    wins = 0
-    losses = 0
-    for r in range(1, 121):
-        # Generate realistic crash with heavy tails
-        u = random.random()
-        mult = max(1.0, round(0.97 / (1.0 - u), 2)) if u < 0.95 else round(random.uniform(5.0, 50.0), 2)
-        
-        sig, stake, reason = engine.observe(
-            crash=mult,
-            round_no=r,
-            player_count=random.randint(40, 120),
-            total_win=random.uniform(2000.0, 15000.0)
-        )
-        
-        if sig == "BET" and stake > 0:
-            won = mult >= 2.0
-            if won:
-                wins += 1
-                engine.current_balance += stake * 0.95
+    import tempfile
+
+    prev_pat = os.environ.get("F35_PATTERNS_FILE")
+    with tempfile.TemporaryDirectory() as td:
+        os.environ["F35_PATTERNS_FILE"] = os.path.join(td, "patterns.json")
+        try:
+            engine = AGMEngine(base_unit=1.0, base_T=6, base_M=8)
+            engine.current_balance = 2500.0 # Bulletproof starting balance
+
+            random.seed(42)
+
+            # Simulate 120 rounds
+            wins = 0
+            losses = 0
+            for r in range(1, 121):
+                # Generate realistic crash with heavy tails
+                u = random.random()
+                mult = max(1.0, round(0.97 / (1.0 - u), 2)) if u < 0.95 else round(random.uniform(5.0, 50.0), 2)
+
+                sig, stake, reason = engine.observe(
+                    crash=mult,
+                    round_no=r,
+                    player_count=random.randint(40, 120),
+                    total_win=random.uniform(2000.0, 15000.0),
+                    total_bets=random.randint(100, 400),
+                )
+
+                if sig == "BET" and stake > 0:
+                    won = mult >= 2.0
+                    if won:
+                        wins += 1
+                        engine.current_balance += stake * 0.95
+                    else:
+                        losses += 1
+                        engine.current_balance -= stake
+                    engine.settle(won=won, stake=stake, round_no=r)
+
+            logger.info(f"Simulation completed 120 rounds: Balance={engine.current_balance:.2f} KES, PnL={engine.profit:+.2f} KES, Bets placed: {wins + losses}")
+            assert engine.current_balance > 0
+            logger.info("✅ Test 5 Passed: End-to-End Multi-Round Simulation Succeeded.")
+        finally:
+            if prev_pat is None:
+                os.environ.pop("F35_PATTERNS_FILE", None)
             else:
-                losses += 1
-                engine.current_balance -= stake
-            engine.settle(won=won, stake=stake, round_no=r)
-            
-    logger.info(f"Simulation completed 120 rounds: Balance={engine.current_balance:.2f} KES, PnL={engine.profit:+.2f} KES, Bets placed: {wins + losses}")
-    assert engine.current_balance > 0
-    logger.info("✅ Test 5 Passed: End-to-End Multi-Round Simulation Succeeded.")
+                os.environ["F35_PATTERNS_FILE"] = prev_pat
 
 if __name__ == "__main__":
     logger.info("Starting Full Production Readiness & Solvency Verification...")

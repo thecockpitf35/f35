@@ -9,6 +9,11 @@ from betting_manager import BettingManager
 
 class TestProfitRetentionAndLocking(unittest.TestCase):
     def setUp(self):
+        self._tmp_dir = tempfile.TemporaryDirectory()
+        self._prev_patterns_env = os.environ.get("F35_PATTERNS_FILE")
+        self._prev_ckpt_env = os.environ.get("F35_DISABLE_NRO_CHECKPOINT")
+        os.environ["F35_PATTERNS_FILE"] = os.path.join(self._tmp_dir.name, "patterns.json")
+        os.environ["F35_DISABLE_NRO_CHECKPOINT"] = "true"
         self.config = {
             "strategy": {
                 "T": 5,
@@ -53,6 +58,19 @@ class TestProfitRetentionAndLocking(unittest.TestCase):
         self.manager.dry_run_balance = 1000.0
         self.manager.dry_run_opening_balance = 1000.0
         self.manager.reserved_profits_banked = 0.0
+        self.manager.config_file_path = os.path.join(self._tmp_dir.name, "config_enhanced.yaml")
+        self.manager.save_config_file = lambda *a, **k: True
+
+    def tearDown(self):
+        if self._prev_patterns_env is None:
+            os.environ.pop("F35_PATTERNS_FILE", None)
+        else:
+            os.environ["F35_PATTERNS_FILE"] = self._prev_patterns_env
+        if self._prev_ckpt_env is None:
+            os.environ.pop("F35_DISABLE_NRO_CHECKPOINT", None)
+        else:
+            os.environ["F35_DISABLE_NRO_CHECKPOINT"] = self._prev_ckpt_env
+        self._tmp_dir.cleanup()
 
     def test_profit_target_hits_and_locks_with_50_pct_retention(self):
         """Verify 50% profit is banked and session locks when target is reached."""

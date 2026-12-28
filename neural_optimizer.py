@@ -1712,6 +1712,18 @@ class RealTimeNeuralOptimizer:
                 "pending_head_rounds": {str(k): v for k, v in self.pending_head_rounds.items()},
                 "settled_head_rounds": list(self._settled_head_order),
                 "unsettled_rounds": {str(k): v for k, v in self.unsettled_rounds.items()},
+                "skill_history": {
+                    "target_mode": str(self.target_mode),
+                    "remaining_cold_cap": float(getattr(self, "remaining_cold_cap", MAX_REMAINING_COLD_CAP)),
+                    "base_p_hit": float(getattr(self, "base_p_hit", DEFAULT_BASE_P_HIT)),
+                    "mae_history": [float(x) for x in self.mae_history],
+                    "baseline_mae_history": [float(x) for x in self.baseline_mae_history],
+                    "mse_history": [float(x) for x in self.mse_history],
+                    "baseline_mse_history": [float(x) for x in self.baseline_mse_history],
+                    "echo_pairs": [[float(s), float(p), float(t)] for (s, p, t) in self.echo_pairs],
+                    "gate_scores": [[e, float(d)] for (e, d) in self.gate_scores],
+                    "issued_predictions": {str(k): float(v) for k, v in self.issued_predictions.items()},
+                },
             }
             payload["checkpoint_checksum"] = self._checkpoint_checksum(payload)
             self._atomic_write_json(path, payload)
@@ -1826,6 +1838,86 @@ class RealTimeNeuralOptimizer:
                 cand_heads.load_state(heads_data)
                 new_heads = cand_heads
 
+            # Validate skill-gate history atomically before committing (fail-closed on corruption or target mismatch)
+            def _is_fin(val: Any) -> bool:
+                return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+            has_skill_history = "skill_history" in payload and payload.get("skill_history") is not None
+            new_mae: List[float] = []
+            new_b_mae: List[float] = []
+            new_mse: List[float] = []
+            new_b_mse: List[float] = []
+            new_echo: List[Tuple[float, float, float]] = []
+            new_gate: List[Tuple[Any, float]] = []
+            new_issued: Dict[int, float] = {}
+            if has_skill_history:
+                sh = payload.get("skill_history")
+                if not isinstance(sh, dict):
+                    logger.warning("🧠 [NRO] Checkpoint skill_history invalid — refusing load")
+                    return False
+                saved_mode = sh.get("target_mode")
+                saved_cap = sh.get("remaining_cold_cap")
+                live_cap = float(getattr(self, "remaining_cold_cap", MAX_REMAINING_COLD_CAP))
+                if saved_mode != self.target_mode:
+                    logger.warning(
+                        f"🧠 [NRO] Checkpoint skill_history target_mode mismatch (saved={saved_mode}, live={self.target_mode}) — refusing load"
+                    )
+                    return False
+                if not _is_fin(saved_cap) or abs(float(saved_cap) - live_cap) > 1e-9:
+                    logger.warning(
+                        f"🧠 [NRO] Checkpoint skill_history remaining_cold_cap mismatch (saved={saved_cap}, live={live_cap}) — refusing load"
+                    )
+                    return False
+                raw_mae = sh.get("mae_history", [])
+                raw_b_mae = sh.get("baseline_mae_history", [])
+                raw_mse = sh.get("mse_history", [])
+                raw_b_mse = sh.get("baseline_mse_history", [])
+                raw_echo = sh.get("echo_pairs", [])
+                raw_gate = sh.get("gate_scores", [])
+                raw_issued = sh.get("issued_predictions", {})
+                if not all(isinstance(seq, list) for seq in (raw_mae, raw_b_mae, raw_mse, raw_b_mse, raw_echo, raw_gate)):
+                    logger.warning("🧠 [NRO] Checkpoint skill_history list field malformed — refusing load")
+                    return False
+                if not isinstance(raw_issued, dict):
+                    logger.warning("🧠 [NRO] Checkpoint skill_history issued_predictions malformed — refusing load")
+                    return False
+                if not (all(_is_fin(x) and float(x) >= 0.0 for x in raw_mae)
+                        and all(_is_fin(x) and float(x) >= 0.0 for x in raw_b_mae)
+                        and all(_is_fin(x) and float(x) >= 0.0 for x in raw_mse)
+                        and all(_is_fin(x) and float(x) >= 0.0 for x in raw_b_mse)):
+                    logger.warning("🧠 [NRO] Checkpoint skill_history contains non-finite/negative errors — refusing load")
+                    return False
+                if len(raw_mae) != len(raw_b_mae) or len(raw_mse) != len(raw_b_mse) or len(raw_gate) != len(raw_mse):
+                    logger.warning("🧠 [NRO] Checkpoint skill_history length mismatch — refusing load")
+                    return False
+                for item in raw_echo:
+                    if not (isinstance(item, (list, tuple)) and len(item) == 3 and all(_is_fin(v) for v in item)):
+                        logger.warning("🧠 [NRO] Checkpoint skill_history echo_pairs malformed — refusing load")
+                        return False
+                    new_echo.append((float(item[0]), float(item[1]), float(item[2])))
+                for item in raw_gate:
+                    if not (isinstance(item, (list, tuple)) and len(item) == 2 and _is_fin(item[1])):
+                        logger.warning("🧠 [NRO] Checkpoint skill_history gate_scores malformed — refusing load")
+                        return False
+                    ek = item[0]
+                    if isinstance(ek, bool) or not isinstance(ek, (int, str)):
+                        logger.warning("🧠 [NRO] Checkpoint skill_history gate_scores key invalid — refusing load")
+                        return False
+                    new_gate.append((ek, float(item[1])))
+                for k, v in raw_issued.items():
+                    if not _is_fin(v):
+                        logger.warning("🧠 [NRO] Checkpoint skill_history issued_predictions non-finite — refusing load")
+                        return False
+                    try:
+                        new_issued[int(k)] = float(v)
+                    except (TypeError, ValueError):
+                        logger.warning("🧠 [NRO] Checkpoint skill_history issued_predictions key invalid — refusing load")
+                        return False
+                new_mae = [float(x) for x in raw_mae]
+                new_b_mae = [float(x) for x in raw_b_mae]
+                new_mse = [float(x) for x in raw_mse]
+                new_b_mse = [float(x) for x in raw_b_mse]
+
             # Commit atomically only after full validation succeeds
             if new_net is not None:
                 self.net = new_net
@@ -1842,6 +1934,14 @@ class RealTimeNeuralOptimizer:
             self._settled_head_order = deque(int(x) for x in (payload.get("settled_head_rounds") or []))
             self.settled_head_rounds = set(self._settled_head_order)
             self.unsettled_rounds = {int(k): list(v) for k, v in (payload.get("unsettled_rounds") or {}).items()}
+            # If an older checkpoint lacked skill_history, clear history so the gate stays closed safely.
+            self.mae_history = deque(new_mae[-1000:], maxlen=1000)
+            self.baseline_mae_history = deque(new_b_mae[-1000:], maxlen=1000)
+            self.mse_history = deque(new_mse[-1000:], maxlen=1000)
+            self.baseline_mse_history = deque(new_b_mse[-1000:], maxlen=1000)
+            self.echo_pairs = deque(new_echo[-1000:], maxlen=1000)
+            self.gate_scores = deque(new_gate[-1000:], maxlen=1000)
+            self.issued_predictions = dict(sorted(new_issued.items())[-512:])
             self.quarantined = bool(payload.get("quarantined", False))
             self.quarantine_reason = str(payload.get("quarantine_reason", ""))
             if not self.quarantined:
