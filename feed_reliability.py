@@ -688,6 +688,15 @@ class FeedReliabilityEngine:
         now = time.time()
         age = (now - self._last_ingest_epoch) if self._last_ingest_epoch > 0 else -1.0
         recs_len = len(self._records)
+        # Age of the data itself, not only of the read: an old file read at startup is not fresh.
+        # Record timestamps are naive UTC (see parse_jsonl_record).
+        if recs_len:
+            try:
+                last_ts = int(self._records[-1].get("ts_ns", 0) or 0) / 1e9
+                if last_ts > 0:
+                    age = max(age, max(0.0, now - last_ts))
+            except Exception:
+                pass
         if self._consecutive_errors > 0:
             state = "BACKOFF"
         elif recs_len == 0:
