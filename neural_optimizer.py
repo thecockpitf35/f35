@@ -474,11 +474,13 @@ class RealTimeNeuralOptimizer:
         self.training_buffer = deque(maxlen=1000)
         self.unsettled_rounds = {}
 
-        self.mae_history = deque(maxlen=500)
-        self.baseline_mae_history = deque(maxlen=500)
-        self.mse_history = deque(maxlen=500)
-        self.baseline_mse_history = deque(maxlen=500)
-        self.echo_pairs = deque(maxlen=500)  # (curr_streak, y_pred, target)
+        self.mae_history = deque(maxlen=1000)
+        self.baseline_mae_history = deque(maxlen=1000)
+        self.mse_history = deque(maxlen=1000)
+        self.baseline_mse_history = deque(maxlen=1000)
+        self.echo_pairs = deque(maxlen=1000)  # (curr_streak, y_pred, target)
+        self.gate_scores = deque(maxlen=1000)  # (streak_end_round, baseline_sq - model_sq)
+        self.issued_predictions = {}           # round_no -> forecast made before the outcome
         self.disparity_history = deque(maxlen=500)
         self.target_mode = TARGET_MODE
         self.remaining_cold_cap = MAX_REMAINING_COLD_CAP
@@ -983,6 +985,7 @@ class RealTimeNeuralOptimizer:
         rno = int(round_no)
         feat_copy = list(features)
         self.unsettled_rounds[rno] = feat_copy
+        self.issued_predictions.pop(rno, None)
         # Round-keyed threshold-head pending ledger (Issue #6)
         if rno not in self.settled_head_rounds and rno not in self.pending_head_rounds:
             self.pending_head_rounds[rno] = list(feat_copy)
@@ -992,6 +995,15 @@ class RealTimeNeuralOptimizer:
         self._last_feature_for_heads = feat_copy
         self._ensure_threshold_heads(len(feat_copy))
         self._update_running_stats(feat_copy)
+        # Freeze the forecast BEFORE the outcome exists; only this is scored by the skill gate.
+        if self.net is not None and len(feat_copy) == self.net.input_dim and self.net.weights_finite():
+            norm_issued = self.normalize(feat_copy)
+            if all(math.isfinite(v) for v in norm_issued):
+                y_issued = float(self.net.predict(norm_issued))
+                if math.isfinite(y_issued):
+                    self.issued_predictions[rno] = y_issued
+                    while len(self.issued_predictions) > 512:
+                        self.issued_predictions.pop(min(self.issued_predictions))
 
     def _estimate_p_hit(self, explicit_p_hit: Optional[float] = None) -> float:
         """Bayesian-smoothed P(crash >= 2.0) anchored at theoretical 0.485."""
@@ -1008,7 +1020,7 @@ class RealTimeNeuralOptimizer:
         n = len(self.crash_history)
         return (hits + prior_n * prior_p) / (n + prior_n)
 
-    def get_skill_diagnostics(self, n: int = 200) -> Dict[str, Any]:
+    def get_skill_diagnostics(self, n: int = 1000) -> Dict[str, Any]:
         """
         Honest out-of-sample skill report against the exact IID geometric null (0.0).
         Detects models that echo curr_streak without improving remaining-cold-round forecasts.
@@ -1023,6 +1035,8 @@ class RealTimeNeuralOptimizer:
             return {
                 "target_mode": self.target_mode,
                 "n_oos": 0,
+                "n_streaks": 0,
+                "lift_lower_bound": None,
                 "model_mae": None,
                 "baseline_mae": None,
                 "mae_lift": None,
@@ -1046,8 +1060,25 @@ class RealTimeNeuralOptimizer:
         target_corr = _pearson_corr(streaks, targets)
         min_n = int(getattr(self, "skill_gate_min_samples", SKILL_GATE_MIN_SAMPLES))
         min_lift = float(getattr(self, "skill_gate_min_mse_lift", SKILL_GATE_MIN_MSE_LIFT))
-        verified = bool(n_oos >= min_n and mse_lift_pct >= min_lift)
-        if n_oos < min_n:
+        # Rows from one streak share one outcome, so the evidence unit is the streak.
+        # Require the mean improvement to exceed 3 standard errors, not just 2% lift.
+        by_streak: Dict[Any, float] = {}
+        for end_round, diff in list(self.gate_scores)[-n:]:
+            by_streak[end_round] = by_streak.get(end_round, 0.0) + diff
+        k = len(by_streak)
+        lower_bound = None
+        if k >= 2:
+            mean_d = sum(by_streak.values()) / k
+            var_d = sum((d - mean_d) ** 2 for d in by_streak.values()) / (k - 1)
+            lower_bound = mean_d - 3.0 * math.sqrt(var_d / k)
+        verified = bool(
+            n_oos >= min_n
+            and k >= min_n
+            and mse_lift_pct >= min_lift
+            and lower_bound is not None
+            and lower_bound > 0.0
+        )
+        if n_oos < min_n or k < min_n:
             verdict = "INSUFFICIENT_SAMPLES"
         elif verified:
             verdict = "VERIFIED_LIFT"
@@ -1063,6 +1094,8 @@ class RealTimeNeuralOptimizer:
         return {
             "target_mode": self.target_mode,
             "n_oos": n_oos,
+            "n_streaks": k,
+            "lift_lower_bound": round(lower_bound, 6) if lower_bound is not None else None,
             "model_mae": round(mean_m_mae, 6),
             "baseline_mae": round(mean_b_mae, 6),
             "mae_lift": round(mean_b_mae - mean_m_mae, 6),
@@ -1147,19 +1180,25 @@ class RealTimeNeuralOptimizer:
         activations, net_inputs = self.net.forward(norm_features)
         y_pred = float(activations[-1][0])
 
-        abs_err = abs(y_pred - target_disparity)
+        abs_err = abs(y_pred - target_disparity)  # training error (learning-rate boost)
         base_abs_err = abs(target_disparity)
-        sq_err = (y_pred - target_disparity) ** 2
         base_sq_err = target_disparity ** 2
 
-        self.mae_history.append(abs_err)
-        self.baseline_mae_history.append(base_abs_err)
-        self.mse_history.append(sq_err)
-        self.baseline_mse_history.append(base_sq_err)
-        self.echo_pairs.append((curr_streak_at_r, y_pred, target_disparity))
+        # Skill is scored on the forecast issued before the round. The current weights have
+        # already seen this streak's outcome via earlier rows, so y_pred is not out-of-sample.
+        issued = self.issued_predictions.pop(int(round_no), None)
+        if issued is not None:
+            sq_err = (issued - target_disparity) ** 2
+            end_key = streak_end_round if streak_end_round is not None else int(round_no + rem_val)
+            self.mae_history.append(abs(issued - target_disparity))
+            self.baseline_mae_history.append(base_abs_err)
+            self.mse_history.append(sq_err)
+            self.baseline_mse_history.append(base_sq_err)
+            self.echo_pairs.append((curr_streak_at_r, issued, target_disparity))
+            self.gate_scores.append((end_key, base_sq_err - sq_err))
         self.disparity_history.append({
             "round_no": round_no,
-            "predicted": y_pred,
+            "predicted": issued if issued is not None else y_pred,
             "actual": target_disparity,
             "remaining_cold": rem_val,
             "baseline_remaining": round(base_rem, 4),
@@ -1347,6 +1386,9 @@ class RealTimeNeuralOptimizer:
             m_adj = 0
             authorized = False
             reason = f"skill_gate_unverified:{skill.get('verdict', 'NO_VERIFIED_SKILL')}"
+        # Callers (dynamic T, injector, cold monitor) act on the third return value,
+        # so it must be zero as well while unverified. The raw value stays in the snapshot.
+        usable_disparity = float(predicted_disparity) if authorized else 0.0
 
         snap = {
             "timestamp": time.time(),
@@ -1373,7 +1415,7 @@ class RealTimeNeuralOptimizer:
             "fresh": True,
             "quarantined": False,
             "target_mode": self.target_mode,
-            "predicted_disparity": snap["predicted_disparity"],
+            "predicted_disparity": round(usable_disparity, 6),
             "t_adj": int(t_adj),
             "m_adj": int(m_adj),
             "authorized": authorized,
@@ -1397,7 +1439,7 @@ class RealTimeNeuralOptimizer:
                 f"schema={self.schema_hash}"
             )
 
-        result = (int(t_adj), int(m_adj), float(predicted_disparity))
+        result = (int(t_adj), int(m_adj), usable_disparity)
         if round_id is not None:
             self._inference_cache[cache_key] = result
             if len(self._inference_cache) > 200:

@@ -1691,7 +1691,7 @@ class AGMEngine:
                     p2_vault_lock_share=float(getattr(live_cfg, "p2_vault_lock_share", 0.25)) if live_cfg is not None else 0.25,
                     p2_min_idle_rounds_between_shots=int(getattr(live_cfg, "p2_min_idle_rounds_between_shots", 0)) if live_cfg is not None else 0,
                     p2_allowed_signals=tuple(getattr(live_cfg, "p2_sniper_allowed_signals", ("ma_cross_macd_up", "ma_cross_macd_dn"))) if live_cfg is not None else ("ma_cross_macd_up", "ma_cross_macd_dn"),
-                    p2_shadow_mode=False,
+                    p2_shadow_mode=bool(getattr(live_cfg, "p2_sniper_shadow_mode", True)) if live_cfg is not None else True,
                     dynamic_target_enabled=bool(getattr(live_cfg, "dynamic_target_enabled", True)) if live_cfg is not None else True,
                     candidate_targets=tuple(getattr(live_cfg, "candidate_targets", (1.5, 1.75, 2.0, 2.25, 2.5, 3.0))) if live_cfg is not None else (1.5, 1.75, 2.0, 2.25, 2.5, 3.0),
                     lock_after_compound_step=int(getattr(live_cfg, "lock_after_compound_step", 5)) if live_cfg is not None else 5,
