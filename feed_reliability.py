@@ -20,8 +20,14 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+    _NAIROBI_TZ = ZoneInfo("Africa/Nairobi")
+except Exception:
+    _NAIROBI_TZ = timezone(timedelta(hours=3))
 
 import numpy as np
 import pandas as pd
@@ -257,7 +263,9 @@ def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
     if not isinstance(rec, dict):
         return None
 
-    ts_str = rec.get("round_end_time") or rec.get("timestamp")
+    raw_end_time = str(rec.get("round_end_time") or "").strip()
+    raw_legacy_ts = str(rec.get("timestamp") or "").strip()
+    ts_str = raw_end_time or raw_legacy_ts
     if not ts_str:
         return None
     try:
@@ -269,6 +277,10 @@ def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
             return None
     try:
         ts_obj = pd.Timestamp(dt)
+        # The legacy "timestamp" field is written by the scraper in Nairobi local time.
+        # Without this, those rows land 3h in the future and always look fresh.
+        if ts_obj.tzinfo is None and not raw_end_time:
+            ts_obj = ts_obj.tz_localize(_NAIROBI_TZ)
         if ts_obj.tzinfo is not None:
             ts_obj = ts_obj.tz_convert("UTC").tz_localize(None)
         dt = ts_obj

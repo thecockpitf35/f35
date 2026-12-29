@@ -437,6 +437,13 @@ class TestDashboardReliability(unittest.TestCase):
         snippet = (
             "import os, sys\n"
             "from typing import Any, Dict, List\n"
+            "class _BlockRenderDeps:\n"
+            "    _blocked = {'pandas', 'numpy', 'dash', 'plotly'}\n"
+            "    def find_spec(self, fullname, path, target=None):\n"
+            "        if fullname.split('.')[0] in self._blocked:\n"
+            "            raise ImportError(f'blocked {fullname} for DASH-006 test')\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _BlockRenderDeps())\n"
             + src[i0:i1]
             + "\nprint('SMOKE_OK', get_render_stack_status()['using_dummy_stubs'])\n"
         )

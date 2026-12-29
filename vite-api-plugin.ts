@@ -652,24 +652,52 @@ export function aviatorApiPlugin(projectRoot = process.cwd()): Plugin {
           res.setHeader('Connection', 'keep-alive');
 
           let isAlive = true;
-          req.on('close', () => { isAlive = false; });
 
           const sendUpdate = () => {
-            if (!isAlive) return;
+            if (!isAlive || res.writableEnded || res.destroyed) return;
             try {
               const payload = buildTelemetryPayload();
               res.write(`data: ${JSON.stringify(payload)}\n\n`);
             } catch {}
           };
 
+          // Push as soon as a source file changes; otherwise refresh every 2s for data ages.
+          const watched = [jsonlPath, statusPath, signalPath];
+          const fileKey = () =>
+            watched
+              .map((p) => {
+                try {
+                  const st = fs.statSync(p);
+                  return `${st.ino}:${st.mtimeMs}:${st.size}`;
+                } catch {
+                  return '-';
+                }
+              })
+              .join('|');
+
+          let lastKey = fileKey();
+          let lastSent = Date.now();
           sendUpdate();
           const timer = setInterval(() => {
-            if (!isAlive) {
+            if (!isAlive || res.writableEnded || res.destroyed) {
               clearInterval(timer);
               return;
             }
-            sendUpdate();
-          }, 1000);
+            const key = fileKey();
+            const now = Date.now();
+            if (key !== lastKey || now - lastSent >= 2000) {
+              lastKey = key;
+              lastSent = now;
+              sendUpdate();
+            }
+          }, 200);
+
+          const cleanup = () => {
+            isAlive = false;
+            clearInterval(timer);
+          };
+          req.on('close', cleanup);
+          res.on('close', cleanup);
 
           return;
         }
