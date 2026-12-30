@@ -28,8 +28,7 @@ import {
   speakTacticalCommand,
   prewarmSpeechEngine
 } from './audio';
-import cockpitBadge from './assets/images/f35_aviator_logo_1790611390286.jpg';
-const COCKPIT_BADGE_SRC = cockpitBadge;
+const COCKPIT_BADGE_SRC = '/assets/images/f35_aviator_logo_1790611390286.jpg';
 
 // Simulated default balance per specification
 const SIMULATED_DEFAULT_BALANCE = 12500.0;

@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import './securityFetch';
-import cockpitBadge from './assets/images/f35_aviator_logo_1790611390286.jpg';
 import {
   Activity,
   Shield,
@@ -648,7 +647,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             <div className="relative flex items-center justify-center w-11 h-11 rounded-full bg-slate-950 border-2 border-cyan-500/70 shadow-lg shadow-cyan-500/25 overflow-hidden shrink-0">
               <img
-                src={cockpitBadge}
+                src="/assets/images/f35_aviator_logo_1790611390286.jpg"
                 alt="The Cockpit Armageddon Trading Badge"
                 className="w-full h-full object-cover"
               />
