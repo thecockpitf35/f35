@@ -282,6 +282,142 @@ class TestScraperRebuiltMergeContracts(unittest.TestCase):
         self.assertIn("if self._recovery_in_progress:", self.src)
         self.assertIn("keep_backup=True", self.src)
 
+    def test_410_and_microsleep_and_skip_wiring(self):
+        self.assertIn('await self._graded_recovery(3, "http_410_document")', self.src)
+        self.assertIn("def _is_micro_sleeping(self) -> bool:", self.src)
+        self.assertIn("if self._is_micro_sleeping():", self.src)
+        self.assertIn("self._skip_next_round_action = True", self.src)
+        self.assertIn("if self.telemetry.session_id != self.session_id:", self.src)
+        # _ensure_game_ready must NOT wipe _load_error before reading it
+        ensure_fn = next(
+            n for n in ast.walk(self.tree)
+            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_ensure_game_ready"
+        )
+        first_stmts = ensure_fn.body[:4]
+        for stmt in first_stmts:
+            seg = ast.get_source_segment(self.src, stmt) or ""
+            self.assertNotIn("self._load_error = None", seg)
+
+    def test_idle_behavior_follows_replaced_page(self):
+        page1 = MagicMock()
+        page1.is_closed.return_value = False
+        page1.viewport_size = {"width": 1200, "height": 800}
+        page1.mouse = MagicMock()
+        page1.mouse.move = AsyncMock()
+        page1.mouse.wheel = AsyncMock()
+
+        page2 = MagicMock()
+        page2.is_closed.return_value = False
+        page2.viewport_size = {"width": 1200, "height": 800}
+        page2.mouse = MagicMock()
+        page2.mouse.move = AsyncMock()
+        page2.mouse.wheel = AsyncMock()
+
+        holder = {"page": page1}
+        idle = IdleBehavior(
+            page_provider=lambda: holder["page"],
+            is_busy_cb=lambda: False,
+            rng=random.Random(7),
+        )
+        holder["page"] = page2
+        ok = asyncio.run(idle._perform_once())
+        self.assertTrue(ok)
+        self.assertEqual(page1.mouse.move.await_count + page1.mouse.wheel.await_count, 0)
+        self.assertGreaterEqual(page2.mouse.move.await_count + page2.mouse.wheel.await_count, 1)
+
+
+class TestScraperMethodBehavior(unittest.IsolatedAsyncioTestCase):
+    """Execute the real AviatorScraper methods directly on lightweight stubs."""
+
+    @classmethod
+    def setUpClass(cls):
+        src = Path("scraper_rebuilt.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        cls_node = next(
+            n for n in tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "AviatorScraper"
+        )
+        wanted = {"_is_micro_sleeping", "_log_bad_response", "_ensure_game_ready"}
+        methods = [
+            n for n in cls_node.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
+        ]
+        mod_ns = {
+            "asyncio": asyncio,
+            "datetime": datetime,
+            "logger": MagicMock(),
+            "CFG": {"game_url": "https://ke.sportpesa.com/en/casino/aviator", "game_load_timeout": 5.0},
+            "_redact_url": redact_url,
+        }
+        wrapper = ast.Module(body=[ast.ClassDef(name="_Probe", bases=[], keywords=[], body=methods, decorator_list=[])], type_ignores=[])
+        ast.fix_missing_locations(wrapper)
+        exec(compile(wrapper, "scraper_rebuilt_probe", "exec"), mod_ns)
+        cls.Probe = mod_ns["_Probe"]
+
+    def _make_stub(self):
+        obj = self.Probe()
+        obj._load_error = None
+        obj._micro_sleep_until = None
+        obj.round_active = False
+        obj._bet_busy = lambda: False
+        obj._recovery_in_progress = False
+        obj._last_login_attempt = None
+        obj._can_auto_login = lambda: True
+        obj._is_login_in_progress = AsyncMock(return_value=False)
+        obj._ensure_game_launched = AsyncMock()
+        obj._graded_recovery = AsyncMock(return_value=True)
+        obj.page = MagicMock()
+        obj.page.is_closed.return_value = False
+        obj.page.query_selector = AsyncMock(return_value=None)
+        obj.ws_connected = False
+        obj._ensure_game_frame_and_observer = AsyncMock(return_value=False)
+        obj.telemetry = SessionTelemetry(os.path.join(tempfile.gettempdir(), f"f35_probe_{os.getpid()}.jsonl"))
+        return obj
+
+    def test_log_bad_response_prioritizes_410_over_429(self):
+        obj = self._make_stub()
+        r410 = MagicMock(status=410, url="https://launch.spribegaming.com/aviator?tok=SECRET")
+        r410.request = MagicMock(resource_type="document")
+        r429 = MagicMock(status=429, url="https://launch.spribegaming.com/aviator?tok=SECRET2")
+        r429.request = MagicMock(resource_type="document")
+        obj._log_bad_response(r410)
+        obj._log_bad_response(r429)
+        self.assertEqual(obj._load_error, 410)
+        self.assertEqual(obj.telemetry.get_counter("http_410"), 1)
+        self.assertEqual(obj.telemetry.get_counter("http_429"), 1)
+
+    async def test_ensure_game_ready_triggers_l3_on_410_document(self):
+        obj = self._make_stub()
+        obj._load_error = 410
+        ok = await obj._ensure_game_ready(timeout=5.0)
+        self.assertTrue(ok)
+        self.assertIsNone(obj._load_error)
+        obj._graded_recovery.assert_awaited_once_with(3, "http_410_document")
+
+    async def test_ensure_game_ready_skips_l3_when_recovery_already_in_progress(self):
+        obj = self._make_stub()
+        obj._load_error = 410
+        obj._recovery_in_progress = True
+        with unittest.mock.patch("asyncio.sleep", new=AsyncMock()):
+            ok = await obj._ensure_game_ready(timeout=5.0)
+        self.assertFalse(ok)
+        obj._graded_recovery.assert_not_awaited()
+
+    def test_is_micro_sleeping_guards(self):
+        import time as _time
+        obj = self._make_stub()
+        obj._micro_sleep_until = _time.time() + 60.0
+        self.assertTrue(obj._is_micro_sleeping())
+        obj.round_active = True
+        self.assertFalse(obj._is_micro_sleeping())
+        obj.round_active = False
+        obj._bet_busy = lambda: True
+        self.assertFalse(obj._is_micro_sleeping())
+        obj._bet_busy = lambda: False
+        obj._micro_sleep_until = _time.time() - 5.0
+        self.assertFalse(obj._is_micro_sleeping())
+        self.assertIsNone(obj._micro_sleep_until)
+
 
 if __name__ == "__main__":
     unittest.main()
