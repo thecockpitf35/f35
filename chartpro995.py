@@ -5167,12 +5167,14 @@ def _find_cockpit_badge_file() -> Optional[str]:
             os.path.join(base_dir, "assets", badge_name),
             os.path.join(base_dir, "src", "assets", "images", badge_name),
             os.path.join(base_dir, "public", "assets", "images", badge_name),
+            os.path.join(base_dir, "dist", "assets", "images", badge_name),
             os.path.join(base_dir, "public", "assets", "aistudio", badge_name),
             os.path.join(base_dir, "..", "assets", "aistudio", badge_name),
             os.path.join(os.getcwd(), badge_name),
             os.path.join(os.getcwd(), "assets", badge_name),
             os.path.join(os.getcwd(), "src", "assets", "images", badge_name),
             os.path.join(os.getcwd(), "public", "assets", "images", badge_name),
+            os.path.join(os.getcwd(), "dist", "assets", "images", badge_name),
             os.path.join(os.getcwd(), "public", "assets", "aistudio", badge_name),
         ]
         for p in candidates:
@@ -5189,9 +5191,15 @@ def _find_cockpit_backdrop_file() -> Optional[str]:
         candidates = [
             os.path.join(base_dir, name),
             os.path.join(base_dir, "assets", name),
+            os.path.join(base_dir, "src", "assets", "images", name),
+            os.path.join(base_dir, "public", "assets", "images", name),
+            os.path.join(base_dir, "dist", "assets", "images", name),
             os.path.join(base_dir, "..", "assets", "aistudio", name),
             os.path.join(os.getcwd(), name),
             os.path.join(os.getcwd(), "assets", name),
+            os.path.join(os.getcwd(), "src", "assets", "images", name),
+            os.path.join(os.getcwd(), "public", "assets", "images", name),
+            os.path.join(os.getcwd(), "dist", "assets", "images", name),
             os.path.join(os.getcwd(), "public", "assets", "aistudio", name),
         ]
         for p in candidates:
@@ -5391,6 +5399,26 @@ def _serve_cockpit_backdrop():
         mime = mimetypes.guess_type(path)[0] or "image/png"
         return send_file(path, mimetype=mime, max_age=86400)
     return Response(_BACKDROP_FALLBACK_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@server.route("/assets/images/<path:filename>")
+@server.route("/src/assets/images/<path:filename>")
+def _serve_chartpro_image(filename):
+    from flask import send_from_directory, abort
+    root_dir = os.path.dirname(os.path.abspath(__file__))
+    for candidate in (
+        os.path.join(root_dir, "src", "assets", "images"),
+        os.path.join(root_dir, "public", "assets", "images"),
+        os.path.join(root_dir, "dist", "assets", "images"),
+    ):
+        if os.path.isfile(os.path.join(candidate, filename)):
+            return send_from_directory(candidate, filename)
+    abort(404)
+
+
+@server.route("/favicon.ico")
+def _serve_chartpro_favicon():
+    return _serve_cockpit_badge()
 
 
 @server.route("/api/network-health")

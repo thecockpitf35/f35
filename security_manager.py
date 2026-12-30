@@ -349,7 +349,19 @@ def install_auth(app: Any, *, service_name: str, dashboard_port: int = 5000) -> 
 
     @app.before_request
     def require_local_identity():
-        if request.endpoint == "healthz" or request.path in ("/login", "/auth/login", "/auth/logout", "/auth/me"):
+        path = request.path or ""
+        is_public_brand_image = (
+            ".." not in path.split("/")
+            and (
+                path in ("/cockpit-badge.png", "/cockpit-backdrop.png", "/favicon.ico")
+                or path.startswith(("/assets/images/", "/src/assets/images/"))
+            )
+        )
+        if (
+            request.endpoint == "healthz"
+            or path in ("/login", "/auth/login", "/auth/logout", "/auth/me")
+            or is_public_brand_image
+        ):
             return None
         identity = current_user()
         if identity:

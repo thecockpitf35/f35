@@ -1400,13 +1400,14 @@ def create_app():
 
     images_dir = os.path.join(_SCRIPT_DIR, "src", "assets", "images")
     public_images_dir = os.path.join(_SCRIPT_DIR, "public", "assets", "images")
+    dist_images_dir = os.path.join(dist_dir, "assets", "images")
     dist_assets_dir = os.path.join(dist_dir, "assets")
     default_badge_name = "f35_aviator_logo_1790611390286.jpg"
 
     @app.route("/src/assets/images/<path:filename>")
     @app.route("/assets/images/<path:filename>")
     def serve_src_images(filename):
-        for candidate_dir in (images_dir, public_images_dir):
+        for candidate_dir in (images_dir, public_images_dir, dist_images_dir):
             if os.path.exists(candidate_dir) and os.path.isfile(os.path.join(candidate_dir, filename)):
                 return send_from_directory(candidate_dir, filename)
         if os.path.exists(dist_assets_dir):
@@ -1415,6 +1416,13 @@ def create_app():
                 if base_prefix in f:
                     return send_from_directory(dist_assets_dir, f)
         return jsonify({"error": "image not found"}), 404
+
+    @app.route("/favicon.ico")
+    def serve_favicon():
+        for candidate_dir in (public_images_dir, images_dir, dist_images_dir):
+            if os.path.isfile(os.path.join(candidate_dir, default_badge_name)):
+                return send_from_directory(candidate_dir, default_badge_name)
+        return "", 204
 
     aistudio_public_dir = os.path.join(_SCRIPT_DIR, "public", "assets", "aistudio")
     aistudio_dist_dir = os.path.join(dist_dir, "assets", "aistudio")

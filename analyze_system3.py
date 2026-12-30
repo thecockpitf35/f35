@@ -2224,9 +2224,19 @@ def _resolve_brand_assets(assets_dir: Path) -> dict[str, str]:
         return f"data:{mime or 'image/png'};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
 
     img_exts = {".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"}
-    if assets_dir.is_dir():
+    search_dirs = [assets_dir]
+    for fallback_dir in (
+        HERE / "public" / "assets" / "images",
+        HERE / "src" / "assets" / "images",
+        HERE / "dist" / "assets" / "images",
+    ):
+        if fallback_dir not in search_dirs:
+            search_dirs.append(fallback_dir)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
         for p in sorted(
-            [f for f in assets_dir.iterdir() if f.is_file() and f.suffix.lower() in img_exts],
+            [f for f in d.iterdir() if f.is_file() and f.suffix.lower() in img_exts],
             key=lambda f: f.name.lower(),
         ):
             low = p.stem.lower()
@@ -2234,6 +2244,8 @@ def _resolve_brand_assets(assets_dir: Path) -> dict[str, str]:
                 badge_uri = _to_uri(p)
             elif not bg_uri and any(k in low for k in ("bg", "background", "banner", "hero", "wallpaper")):
                 bg_uri = _to_uri(p)
+        if badge_uri and bg_uri:
+            break
     if not badge_uri:
         svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
