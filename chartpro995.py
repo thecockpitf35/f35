@@ -5153,10 +5153,11 @@ def save_backtest_results(results: list, path: str = "backtest_results.csv"):
 # Primary Badge, Full-Screen Backdrop & Eye-Friendly Theme System
 # =============================================================================
 def _find_cockpit_badge_file() -> Optional[str]:
-    """Locate The Cockpit Armageddon v15.3 primary badge PNG on disk."""
+    """Locate The Cockpit Armageddon v15.3 primary badge image on disk."""
     base_dir = os.path.dirname(os.path.abspath(__file__))
     names = [
         "The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png",
+        "f35_aviator_logo_1790611390286.jpg",
         "cockpit_badge.png",
         "The_Cockpit_Badge.png",
     ]
@@ -5164,9 +5165,14 @@ def _find_cockpit_badge_file() -> Optional[str]:
         candidates = [
             os.path.join(base_dir, badge_name),
             os.path.join(base_dir, "assets", badge_name),
+            os.path.join(base_dir, "src", "assets", "images", badge_name),
+            os.path.join(base_dir, "public", "assets", "images", badge_name),
+            os.path.join(base_dir, "public", "assets", "aistudio", badge_name),
             os.path.join(base_dir, "..", "assets", "aistudio", badge_name),
             os.path.join(os.getcwd(), badge_name),
             os.path.join(os.getcwd(), "assets", badge_name),
+            os.path.join(os.getcwd(), "src", "assets", "images", badge_name),
+            os.path.join(os.getcwd(), "public", "assets", "images", badge_name),
             os.path.join(os.getcwd(), "public", "assets", "aistudio", badge_name),
         ]
         for p in candidates:
@@ -5367,19 +5373,23 @@ def healthz():
 
 @server.route("/cockpit-badge.png")
 def _serve_cockpit_badge():
+    import mimetypes
     from flask import send_file, Response
     path = _find_cockpit_badge_file()
     if path:
-        return send_file(path, mimetype="image/png", max_age=86400)
+        mime = mimetypes.guess_type(path)[0] or "image/png"
+        return send_file(path, mimetype=mime, max_age=86400)
     return Response(_BADGE_FALLBACK_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
 
 
 @server.route("/cockpit-backdrop.png")
 def _serve_cockpit_backdrop():
+    import mimetypes
     from flask import send_file, Response
     path = _find_cockpit_backdrop_file()
     if path:
-        return send_file(path, mimetype="image/png", max_age=86400)
+        mime = mimetypes.guess_type(path)[0] or "image/png"
+        return send_file(path, mimetype=mime, max_age=86400)
     return Response(_BACKDROP_FALLBACK_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=3600"})
 
 

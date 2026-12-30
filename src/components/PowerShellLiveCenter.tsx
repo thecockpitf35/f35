@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import cockpitBadge from '../assets/images/f35_aviator_logo_1790611390286.jpg';
 import {
   Terminal,
   CheckCircle2,
@@ -106,7 +107,7 @@ Start-Process powershell -ArgumentList "-NoExit", "-Command", "python dashboard_
           <div className="space-y-1">
             <div className="flex items-center gap-3">
               <img
-                src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png"
+                src={cockpitBadge}
                 alt="The Cockpit Armageddon Trading Badge"
                 className="w-10 h-10 rounded-full border-2 border-cyan-500/70 object-cover shadow-md shadow-cyan-500/20 shrink-0"
               />

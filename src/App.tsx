@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import './securityFetch';
+import cockpitBadge from './assets/images/f35_aviator_logo_1790611390286.jpg';
 import {
   Activity,
   Shield,
@@ -635,7 +636,7 @@ export default function App() {
     <div
       className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black"
       style={{
-        backgroundImage: "linear-gradient(rgba(2, 6, 23, 0.94), rgba(2, 6, 23, 0.98)), url('/assets/aistudio/cockpit_backdrop.png')",
+        backgroundImage: "radial-gradient(circle at 50% 25%, rgba(14, 116, 144, 0.16), rgba(2, 6, 23, 0.96) 62%, rgba(2, 6, 23, 1) 100%)",
         backgroundSize: "cover",
         backgroundPosition: "center",
         backgroundAttachment: "fixed",
@@ -647,7 +648,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             <div className="relative flex items-center justify-center w-11 h-11 rounded-full bg-slate-950 border-2 border-cyan-500/70 shadow-lg shadow-cyan-500/25 overflow-hidden shrink-0">
               <img
-                src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png"
+                src={cockpitBadge}
                 alt="The Cockpit Armageddon Trading Badge"
                 className="w-full h-full object-cover"
               />

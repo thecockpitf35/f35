@@ -77,6 +77,40 @@ app.title = "The Cockpit | Live Operations"
 server = app.server
 install_auth(server, service_name="live-operations", dashboard_port=int(os.environ.get("F35_DASH_PORT", "5000")))
 
+if callable(getattr(server, "route", None)):
+    @server.route("/assets/images/<path:filename>")
+    @server.route("/src/assets/images/<path:filename>")
+    def _serve_live_image(filename):
+        from flask import send_from_directory, abort
+        root_dir = os.path.dirname(os.path.abspath(__file__))
+        for candidate in (
+            os.path.join(root_dir, "src", "assets", "images"),
+            os.path.join(root_dir, "public", "assets", "images"),
+            os.path.join(root_dir, "dist", "assets", "images"),
+        ):
+            if os.path.isfile(os.path.join(candidate, filename)):
+                return send_from_directory(candidate, filename)
+        abort(404)
+
+    @server.route("/assets/aistudio/<path:filename>")
+    def _serve_live_aistudio_asset(filename):
+        from flask import send_from_directory, abort
+        root_dir = os.path.dirname(os.path.abspath(__file__))
+        for candidate in (
+            os.path.join(root_dir, "public", "assets", "aistudio"),
+            os.path.join(root_dir, "dist", "assets", "aistudio"),
+        ):
+            if os.path.isfile(os.path.join(candidate, filename)):
+                return send_from_directory(candidate, filename)
+        if "badge" in filename.lower():
+            for candidate in (
+                os.path.join(root_dir, "src", "assets", "images"),
+                os.path.join(root_dir, "public", "assets", "images"),
+            ):
+                if os.path.isfile(os.path.join(candidate, "f35_aviator_logo_1790611390286.jpg")):
+                    return send_from_directory(candidate, "f35_aviator_logo_1790611390286.jpg")
+        abort(404)
+
 app.layout = html.Div(
     [
         dcc.Interval(id="live-refresh", interval=REFRESH_MS, n_intervals=0),
@@ -87,7 +121,7 @@ app.layout = html.Div(
                 html.Div(
                     [
                         html.Img(
-                            src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png",
+                            src="/assets/images/f35_aviator_logo_1790611390286.jpg",
                             alt="The Cockpit badge",
                             style={"height": "50px", "width": "50px", "objectFit": "cover", "borderRadius": "50%", "border": f"2px solid {COLORS['cyan']}"},
                         ),
@@ -136,7 +170,7 @@ app.layout = html.Div(
         "color": "#e2e8f0",
         "fontFamily": "Inter, Segoe UI, sans-serif",
         "backgroundColor": "#020617",
-        "backgroundImage": "linear-gradient(rgba(2, 6, 23, .92), rgba(2, 6, 23, .97)), url('/assets/aistudio/cockpit_backdrop.png')",
+        "backgroundImage": "radial-gradient(circle at 50% 25%, rgba(14, 116, 144, 0.16), rgba(2, 6, 23, 0.96) 62%, rgba(2, 6, 23, 1) 100%)",
         "backgroundSize": "cover",
         "backgroundPosition": "center",
         "backgroundAttachment": "fixed",

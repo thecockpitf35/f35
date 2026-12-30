@@ -2757,6 +2757,20 @@ app.title = "Streak Dashboard Pro"
 server = app.server
 
 if callable(getattr(server, "route", None)):
+    @server.route("/assets/images/<path:filename>")
+    @server.route("/src/assets/images/<path:filename>")
+    def _serve_src_image(filename):
+        from flask import send_from_directory, abort
+        root_dir = os.path.dirname(os.path.abspath(__file__))
+        for candidate in (
+            os.path.join(root_dir, "src", "assets", "images"),
+            os.path.join(root_dir, "public", "assets", "images"),
+            os.path.join(root_dir, "dist", "assets", "images"),
+        ):
+            if os.path.isfile(os.path.join(candidate, filename)):
+                return send_from_directory(candidate, filename)
+        abort(404)
+
     @server.route("/assets/aistudio/<path:filename>")
     def _serve_aistudio_asset(filename):
         from flask import send_from_directory, abort
@@ -2767,6 +2781,13 @@ if callable(getattr(server, "route", None)):
         ):
             if os.path.isfile(os.path.join(candidate, filename)):
                 return send_from_directory(candidate, filename)
+        if "badge" in filename.lower():
+            for candidate in (
+                os.path.join(root_dir, "src", "assets", "images"),
+                os.path.join(root_dir, "public", "assets", "images"),
+            ):
+                if os.path.isfile(os.path.join(candidate, "f35_aviator_logo_1790611390286.jpg")):
+                    return send_from_directory(candidate, "f35_aviator_logo_1790611390286.jpg")
         abort(404)
 
 threshold_options = [{"label": f"≥ {t}", "value": t} for t in THRESHOLDS]
@@ -2837,7 +2858,7 @@ app.layout = html.Div([
     html.Div([
         html.Div([
             html.Img(
-                src="/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png",
+                src="/assets/images/f35_aviator_logo_1790611390286.jpg",
                 alt="The Cockpit Armageddon Trading Badge",
                 style={
                     "width": "42px",

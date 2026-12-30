@@ -28,7 +28,8 @@ import {
   speakTacticalCommand,
   prewarmSpeechEngine
 } from './audio';
-const COCKPIT_BADGE_SRC = '/assets/aistudio/The_Cockpit_Armageddon_Trading_Badge_Updated_d97c5d81.png';
+import cockpitBadge from './assets/images/f35_aviator_logo_1790611390286.jpg';
+const COCKPIT_BADGE_SRC = cockpitBadge;
 
 // Simulated default balance per specification
 const SIMULATED_DEFAULT_BALANCE = 12500.0;
