@@ -29,6 +29,7 @@ from behavior_rhythm import BehaviorRhythm
 from fingerprint import (
     build_stealth_init_script,
     choose_non_correlated_fingerprint,
+    detect_host_platform,
     generate_fingerprint,
 )
 from idle_behavior import IdleBehavior
@@ -152,11 +153,22 @@ class TestFingerprint(unittest.TestCase):
         self.assertEqual(fp1["viewport"], fp1["screen"])
         if fp1["platform"] == "MacIntel":
             self.assertIn("Macintosh", fp1["user_agent"])
+        elif "Linux" in fp1["platform"]:
+            self.assertIn("Linux", fp1["user_agent"])
         else:
             self.assertIn("Windows", fp1["user_agent"])
         script = build_stealth_init_script(fp1)
         self.assertIn("hardwareConcurrency", script)
         self.assertIn(fp1["platform"], script)
+
+    def test_detect_host_platform_and_prefer_platform(self):
+        host = detect_host_platform()
+        self.assertIn(host, {"Win32", "MacIntel", "Linux x86_64"})
+        for target in ("Win32", "MacIntel", "Linux x86_64"):
+            fp = generate_fingerprint(seed=f"plat-{target}", prefer_platform=target)
+            self.assertEqual(fp["platform"], target)
+            chrome_major = int(fp["user_agent"].split("Chrome/")[1].split(".")[0])
+            self.assertGreaterEqual(chrome_major, 131)
 
 
 class TestBehaviorRhythm(unittest.TestCase):
@@ -220,8 +232,9 @@ class TestScraperRebuiltMergeContracts(unittest.TestCase):
 
     def test_syntax_and_security_preservations(self):
         # Security invariants from current scraper MUST remain intact
-        self.assertIn("ignore_https_errors=False", self.src)
+        self.assertIn('"ignore_https_errors": False', self.src)
         self.assertNotIn("ignore_https_errors=True", self.src)
+        self.assertNotIn('"ignore_https_errors": True', self.src)
         self.assertIn('os.getenv("SCRAPER_ALLOW_NO_SANDBOX", "").lower() == "true"', self.src)
         self.assertIn("RotatingFileHandler", self.src)
 
@@ -269,6 +282,10 @@ class TestScraperRebuiltMergeContracts(unittest.TestCase):
             '"fingerprint_enabled"',
             '"fingerprint_selfcheck"',
             '"fingerprint_drift_check"',
+            '"spoof_user_agent":    False',
+            '"fingerprint_js_override": False',
+            '"browser_channel":     "chrome"',
+            '"apply_playwright_stealth": True',
             '"rhythm_jitter_enabled"',
             '"micro_sleep_enabled"',
             '"skip_round_enabled":  False',
@@ -277,6 +294,18 @@ class TestScraperRebuiltMergeContracts(unittest.TestCase):
             '"session_warming"',
         ):
             self.assertIn(key, self.src, f"Missing config key/default: {key}")
+
+    def test_native_identity_tab_reuse_and_channel_fallback(self):
+        self.assertIn(
+            "self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()",
+            self.src,
+        )
+        self.assertIn("channel=browser_channel", self.src)
+        self.assertIn("falling back to Playwright bundled Chromium", self.src)
+        self.assertIn("prefer_platform=host_platform", self.src)
+        self.assertIn("if spoof_ua and fp.get(\"user_agent\"):", self.src)
+        self.assertIn("if use_fp and js_override:", self.src)
+        self.assertNotIn("Chrome/122.0.0.0", self.src)
 
     def test_reentrancy_and_backup_profile_guard(self):
         self.assertIn("if self._recovery_in_progress:", self.src)
@@ -337,7 +366,7 @@ class TestScraperMethodBehavior(unittest.IsolatedAsyncioTestCase):
             n for n in tree.body
             if isinstance(n, ast.ClassDef) and n.name == "AviatorScraper"
         )
-        wanted = {"_is_micro_sleeping", "_log_bad_response", "_ensure_game_ready"}
+        wanted = {"_is_micro_sleeping", "_log_bad_response", "_ensure_game_ready", "_ensure_game_launched"}
         methods = [
             n for n in cls_node.body
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted
@@ -364,11 +393,18 @@ class TestScraperMethodBehavior(unittest.IsolatedAsyncioTestCase):
         obj._last_login_attempt = None
         obj._can_auto_login = lambda: True
         obj._is_login_in_progress = AsyncMock(return_value=False)
-        obj._ensure_game_launched = AsyncMock()
+        async def _act(_label, fn):
+            return await fn()
+
+        obj._act = _act
         obj._graded_recovery = AsyncMock(return_value=True)
         obj.page = MagicMock()
         obj.page.is_closed.return_value = False
+        obj.page.url = "https://ke.sportpesa.com/en/casino/aviator"
+        obj.page.frames = []
+        obj.page.goto = AsyncMock()
         obj.page.query_selector = AsyncMock(return_value=None)
+        obj.game_frame = None
         obj.ws_connected = False
         obj._ensure_game_frame_and_observer = AsyncMock(return_value=False)
         obj.telemetry = SessionTelemetry(os.path.join(tempfile.gettempdir(), f"f35_probe_{os.getpid()}.jsonl"))
@@ -388,6 +424,7 @@ class TestScraperMethodBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_ensure_game_ready_triggers_l3_on_410_document(self):
         obj = self._make_stub()
+        obj._ensure_game_launched = AsyncMock()
         obj._load_error = 410
         ok = await obj._ensure_game_ready(timeout=5.0)
         self.assertTrue(ok)
@@ -396,12 +433,65 @@ class TestScraperMethodBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_ensure_game_ready_skips_l3_when_recovery_already_in_progress(self):
         obj = self._make_stub()
+        obj._ensure_game_launched = AsyncMock()
         obj._load_error = 410
         obj._recovery_in_progress = True
         with unittest.mock.patch("asyncio.sleep", new=AsyncMock()):
             ok = await obj._ensure_game_ready(timeout=5.0)
         self.assertFalse(ok)
         obj._graded_recovery.assert_not_awaited()
+
+    async def test_ensure_game_ready_host_410_stops_looping_at_retry_cap(self):
+        obj = self._make_stub()
+        obj._ensure_game_launched = AsyncMock()
+        obj._load_error = 410
+        obj._load_error_url = "https://ke.sportpesa.com/en/casino/aviator"
+        obj._recovery_retries = 3
+        with unittest.mock.patch("asyncio.sleep", new=AsyncMock()):
+            ok = await obj._ensure_game_ready(timeout=5.0)
+        self.assertFalse(ok)
+        self.assertIsNone(obj._load_error)
+        self.assertIsNone(obj._load_error_url)
+        obj._graded_recovery.assert_not_awaited()
+
+    async def test_ensure_game_launched_clicks_sportpesa_play_button(self):
+        obj = self._make_stub()
+        obj.page.url = "https://ke.sportpesa.com/en/casino/aviator"
+        play_btn = MagicMock()
+        play_btn.is_visible = AsyncMock(return_value=True)
+        play_btn.inner_text = AsyncMock(return_value="Play")
+        play_btn.click = AsyncMock()
+
+        async def _qs(sel):
+            if "aviator-play-btn" in sel:
+                return play_btn
+            return None
+
+        obj.page.query_selector = AsyncMock(side_effect=_qs)
+        with unittest.mock.patch("asyncio.sleep", new=AsyncMock()):
+            await obj._ensure_game_launched()
+        play_btn.click.assert_awaited_once()
+        obj.page.goto.assert_not_awaited()
+
+    async def test_ensure_game_launched_stays_on_casino_game_200(self):
+        obj = self._make_stub()
+        obj.page.url = "https://ke.sportpesa.com/casino/game/200"
+        await obj._ensure_game_launched()
+        obj.page.goto.assert_not_awaited()
+        obj.page.query_selector.assert_not_awaited()
+
+    def test_log_bad_response_tracks_casino_game_200(self):
+        obj = self._make_stub()
+        r410 = MagicMock(status=410, url="https://ke.sportpesa.com/casino/game/200")
+        r410.request = MagicMock(resource_type="document")
+        obj._log_bad_response(r410)
+        self.assertEqual(obj._load_error, 410)
+        self.assertEqual(obj._load_error_url, "https://ke.sportpesa.com/casino/game/200")
+
+    def test_attempt_form_login_guards_visible_password_input(self):
+        src = Path("scraper_rebuilt.py").read_text(encoding="utf-8")
+        self.assertIn("if not pwd_already_visible:", src)
+        self.assertIn('button[onclick*=\'openAviatorPlay\']', src)
 
     def test_is_micro_sleeping_guards(self):
         import time as _time

@@ -120,6 +120,7 @@ from session_manager import SessionManager
 from fingerprint import (
     build_stealth_init_script,
     choose_non_correlated_fingerprint,
+    detect_host_platform,
     generate_fingerprint,
 )
 from behavior_rhythm import BehaviorRhythm
@@ -243,9 +244,13 @@ def _load_config() -> dict:
         "session_max_rounds":  1500,      # Soft round cap per session identity
         "session_max_anomalies": 20,      # HTTP 4xx/5xx anomaly cap per session
         "recovery_max_retries": 3,
-        "fingerprint_enabled": True,      # Per-session coherent UA/viewport/platform/WebGL
+        "fingerprint_enabled": True,      # Per-session metadata tracking & self-check
         "fingerprint_selfcheck": True,
         "fingerprint_drift_check": True,
+        "spoof_user_agent":    False,     # Default False: let Chrome send its real UA matching Sec-CH-UA/TLS
+        "fingerprint_js_override": False, # Default False: avoid Object.defineProperty navigator/screen mismatches
+        "browser_channel":     "chrome",  # Prefer installed Google Chrome; falls back cleanly to bundled Chromium
+        "apply_playwright_stealth": True, # Set False to test clean native browser without playwright-stealth patches
         "rhythm_jitter_enabled": True,    # Human-like jitter on actions & post-crash delays
         "micro_sleep_enabled": True,      # Idle pause windows deferred during active betting
         "skip_round_enabled":  False,     # Opt-in only; never breaks StripTracker canonical history
@@ -292,6 +297,10 @@ def _load_config() -> dict:
     defaults["fingerprint_enabled"] = bool(raw.get("fingerprint_enabled", browser_cfg.get("fingerprint_enabled", defaults["fingerprint_enabled"])))
     defaults["fingerprint_selfcheck"] = bool(raw.get("fingerprint_selfcheck", browser_cfg.get("fingerprint_selfcheck", defaults["fingerprint_selfcheck"])))
     defaults["fingerprint_drift_check"] = bool(raw.get("fingerprint_drift_check", browser_cfg.get("fingerprint_drift_check", defaults["fingerprint_drift_check"])))
+    defaults["spoof_user_agent"] = bool(raw.get("spoof_user_agent", browser_cfg.get("spoof_user_agent", defaults["spoof_user_agent"])))
+    defaults["fingerprint_js_override"] = bool(raw.get("fingerprint_js_override", browser_cfg.get("fingerprint_js_override", defaults["fingerprint_js_override"])))
+    defaults["browser_channel"] = str(raw.get("browser_channel", browser_cfg.get("browser_channel", defaults["browser_channel"])) or "").strip()
+    defaults["apply_playwright_stealth"] = bool(raw.get("apply_playwright_stealth", browser_cfg.get("apply_playwright_stealth", defaults["apply_playwright_stealth"])))
     defaults["rhythm_jitter_enabled"] = bool(raw.get("rhythm_jitter_enabled", bot_cfg.get("rhythm_jitter_enabled", defaults["rhythm_jitter_enabled"])))
     defaults["micro_sleep_enabled"] = bool(raw.get("micro_sleep_enabled", bot_cfg.get("micro_sleep_enabled", defaults["micro_sleep_enabled"])))
     defaults["skip_round_enabled"] = bool(raw.get("skip_round_enabled", bot_cfg.get("skip_round_enabled", defaults["skip_round_enabled"])))
@@ -776,6 +785,7 @@ class AviatorScraper:
         self._failed_starts = 0
         self._last_login_attempt = None
         self._load_error = None
+        self._load_error_url: Optional[str] = None
         self._response_context_bound = False
         self._last_recovery_ts = 0.0
         self._recovery_retries = 0
@@ -1713,11 +1723,16 @@ class AviatorScraper:
             logger.error(f"HTTP {status} [{resource_type}] {safe_url}")
             if hasattr(self, "telemetry") and self.telemetry:
                 self.telemetry.record_response(status, safe_url, resource_type)
-            is_game = "spribegaming" in safe_url or safe_url.startswith(CFG["game_url"])
+            is_game = (
+                "spribegaming" in safe_url
+                or "/casino/game/" in safe_url.lower()
+                or safe_url.startswith(CFG["game_url"])
+            )
             if is_game and resource_type == "document" and status in (403, 410, 429):
                 # Preserve 410 (dead session) if a subsequent 429/403 arrives before consumption
                 if self._load_error != 410 or status == 410:
                     self._load_error = status
+                    self._load_error_url = safe_url
         except Exception as e:
             logger.debug("Response telemetry hook note: %s", e)
 
@@ -1841,7 +1856,8 @@ class AviatorScraper:
                 except Exception:
                     pass
             self.page = await self.context.new_page()
-            await Stealth().apply_stealth_async(self.context)
+            if CFG.get("apply_playwright_stealth", True):
+                await Stealth().apply_stealth_async(self.context)
             if not self._ws_context_bound:
                 try:
                     self.context.on("websocket", self._on_bluebox_ws)
@@ -1857,6 +1873,7 @@ class AviatorScraper:
             self.page.on("websocket", self._on_bluebox_ws)
             self.page.on("framenavigated", self._on_frame_navigated)
             self._load_error = None
+            self._load_error_url = None
             await self._act("page.goto", lambda: self.page.goto(CFG["game_url"], wait_until="domcontentloaded", timeout=60000))
             if verify_ready and not await self._ensure_game_ready(timeout=45.0):
                 logger.error("❌ _recreate_page: game stream not ready after navigation.")
@@ -2559,6 +2576,9 @@ class AviatorScraper:
                 return  # game is loading or loaded: leave it alone
 
             current_url = self.page.url.lower()
+            if "/casino/game/" in current_url or "spribegaming" in current_url:
+                return  # Already on the launched Aviator game page (/casino/game/200) or Spribe frame
+
             if "aviator" not in current_url and "spribegaming" not in current_url:
                 if not any(term in current_url for term in ["login", "signin", "auth", "register", "signup"]):
                     landing_paths = ["/sports", "/highlights", "/home", "/casino", "/games", "/live", "/jackpot", "/virtuals"]
@@ -2576,6 +2596,10 @@ class AviatorScraper:
 
             if ("aviator" in current_url or "casino" in current_url) and (not self.game_frame or self.game_frame.is_detached()):
                 play_selectors = [
+                    "#aviator-landing-page > section > div > nav > button.btn.btn-outlined.btn-large.aviator-play-btn",
+                    "button.aviator-play-btn",
+                    "button[onclick*='openAviatorPlay']",
+                    "button[aria-label='Play Aviator game']",
                     "button:has-text('Play Now')", "a:has-text('Play Now')",
                     "button:has-text('Play for Real')", "a:has-text('Play for Real')",
                     "button.play-now", "a.play-now",
@@ -2589,9 +2613,15 @@ class AviatorScraper:
                         try:
                             btn = await self.page.query_selector(sel)
                             if btn and await btn.is_visible():
+                                try:
+                                    label = ((await btn.inner_text()) or "").strip().lower()
+                                    if "demo" in label:
+                                        continue
+                                except Exception:
+                                    pass
                                 self._last_play_click_time = now
-                                logger.info(f"🎮 Found Aviator launch trigger '{sel}'. Auto-clicking to launch the game...")
-                                await self._act("btn.click", lambda: btn.click(timeout=2000))
+                                logger.info(f"🎮 Found Aviator Play button '{sel}'. Auto-clicking to launch the game...")
+                                await self._act("btn.click", lambda: btn.click(timeout=5000))
                                 await asyncio.sleep(2)
                                 break
                         except Exception:
@@ -2621,8 +2651,32 @@ class AviatorScraper:
 
             if self._load_error in (403, 410, 429):
                 err_status = int(self._load_error)
+                err_url = str(getattr(self, "_load_error_url", None) or "")
                 self._load_error = None
+                self._load_error_url = None
                 if err_status == 410:
+                    is_host_410 = bool(err_url) and "spribegaming" not in err_url
+                    if is_host_410:
+                        logger.error(
+                            "🚨 HTTP 410 Gone on host page (%s) — site/CDN rejected the browser request "
+                            "(not a Spribe game-token expiry). Check stale cookies in ./profile/, "
+                            "delete session_fingerprint.json, or set apply_playwright_stealth: false if testing.",
+                            err_url,
+                        )
+                        max_retries = int(CFG.get("recovery_max_retries", 3))
+                        retries = int(getattr(self, "_recovery_retries", 0) or 0)
+                        if (
+                            self._can_auto_login()
+                            and retries < max_retries
+                            and not self._recovery_in_progress
+                            and not self.round_active
+                            and not self._bet_busy()
+                        ):
+                            ok = await self._graded_recovery(3, "http_410_host_document")
+                            if ok:
+                                return True
+                        await asyncio.sleep(30.0)
+                        return False
                     logger.error("🚨 HTTP 410 on game document — session credentials likely expired.")
                     if self._can_auto_login() and not self._recovery_in_progress and not self.round_active and not self._bet_busy():
                         ok = await self._graded_recovery(3, "http_410_document")
@@ -2804,28 +2858,38 @@ class AviatorScraper:
         try:
             await asyncio.sleep(2.5)
 
-            login_trigger_selectors = [
-                "button:has-text('Login')", "button:has-text('LOG IN')", 
-                "a:has-text('Login')", "a:has-text('LOG IN')",
-                ".login-btn", ".btn-login", "#login-button", "[data-testid='login-button']"
-            ]
-            for selector in login_trigger_selectors:
-                try:
-                    el = await self.page.query_selector(selector)
-                    if el and await el.is_visible():
-                        text = await el.inner_text()
-                        if text and any(x in text.upper() for x in ["SUBMIT", "ENTER"]):
-                            continue
-                        logger.info(f"Clicking login trigger to open credentials panel: {selector}")
-                        await self._act("el.click", lambda: el.click())
-                        await asyncio.sleep(1.5)
-                        break
-                except Exception:
-                    pass
+            # Only click a modal/page login trigger if the credential inputs aren't already visible
+            # (prevents prematurely submitting an empty form on /login or the landing-page header bar).
+            pwd_already_visible = False
+            try:
+                existing_pwd = await self.page.query_selector('input[type="password"]')
+                pwd_already_visible = bool(existing_pwd and await existing_pwd.is_visible())
+            except Exception:
+                pass
+
+            if not pwd_already_visible:
+                login_trigger_selectors = [
+                    "button:has-text('Login')", "button:has-text('LOG IN')",
+                    "a:has-text('Login')", "a:has-text('LOG IN')",
+                    ".login-btn", ".btn-login", "#login-button", "[data-testid='login-button']"
+                ]
+                for selector in login_trigger_selectors:
+                    try:
+                        el = await self.page.query_selector(selector)
+                        if el and await el.is_visible():
+                            text = await el.inner_text()
+                            if text and any(x in text.upper() for x in ["SUBMIT", "ENTER"]):
+                                continue
+                            logger.info(f"Clicking login trigger to open credentials panel: {selector}")
+                            await self._act("el.click", lambda: el.click())
+                            await asyncio.sleep(1.5)
+                            break
+                    except Exception:
+                        pass
 
             user_selectors = [
-                'input[name="username"]', 'input[name="phone"]', 'input[placeholder*="Mobile"]', 
-                'input[placeholder*="Phone"]', 'input[type="tel"]', 'input[type="text"]#username', 
+                'input[name="username"]', 'input[name="phone"]', 'input[placeholder*="Mobile" i]',
+                'input[placeholder*="Phone" i]', 'input[type="tel"]', 'input[type="text"]#username',
                 '#username', '.login-username-input', 'input[id*="login"]', 'input[id*="username"]'
             ]
             user_input = None
@@ -3083,14 +3147,18 @@ class AviatorScraper:
             logger.error("   playwright install chromium")
             return False
 
-        # Coherent per-session fingerprint (keep with the same profile; rotate only when profile resets or missing)
+        # Coherent per-session fingerprint metadata (matched to host OS; native headers sent by default)
         use_fp = bool(CFG.get("fingerprint_enabled", True))
+        spoof_ua = bool(CFG.get("spoof_user_agent", False))
+        js_override = bool(CFG.get("fingerprint_js_override", False))
+        host_platform = detect_host_platform()
         if use_fp:
             if not self.session_fingerprint:
                 self.session_fingerprint = choose_non_correlated_fingerprint(
                     self._last_session_fingerprint,
                     should_rotate_fn=self.session_manager.should_rotate,
                     timezone_id="Africa/Nairobi",
+                    prefer_platform=host_platform,
                 )
                 self._last_session_fingerprint = self.session_fingerprint
                 state = self.session_manager.new_session(
@@ -3130,8 +3198,8 @@ class AviatorScraper:
             fp = self.session_fingerprint
         else:
             fp = {
-                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                "platform": "Win32",
+                "user_agent": None,
+                "platform": host_platform,
                 "locale": "en-US",
                 "timezone": "Africa/Nairobi",
                 "viewport": {"width": 1920, "height": 1080},
@@ -3168,17 +3236,38 @@ class AviatorScraper:
             launch_args.append("--start-maximized")
         if os.getenv("SCRAPER_ALLOW_NO_SANDBOX", "").lower() == "true":
             launch_args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
+        launch_kwargs = {
+            "user_data_dir": profile_dir,
+            "headless": is_headless,
+            "viewport": vp,
+            "locale": fp["locale"],
+            "timezone_id": fp["timezone"],
+            "args": launch_args,
+            "ignore_https_errors": False,
+        }
+        if spoof_ua and fp.get("user_agent"):
+            launch_kwargs["user_agent"] = fp["user_agent"]
+            logger.info("Using explicit spoofed User-Agent (spoof_user_agent=True).")
+        else:
+            logger.info("Using browser's native User-Agent & Client Hints (spoof_user_agent=False).")
+
+        browser_channel = str(os.getenv("F35_BROWSER_CHANNEL", CFG.get("browser_channel", "chrome")) or "").strip()
         try:
-            self.context = await self.playwright.chromium.launch_persistent_context(
-                user_data_dir=profile_dir,
-                headless=is_headless,
-                viewport=vp,
-                user_agent=fp["user_agent"],
-                locale=fp["locale"],
-                timezone_id=fp["timezone"],
-                args=launch_args,
-                ignore_https_errors=False,
-            )
+            if browser_channel and browser_channel.lower() != "chromium":
+                try:
+                    self.context = await self.playwright.chromium.launch_persistent_context(
+                        channel=browser_channel,
+                        **launch_kwargs,
+                    )
+                    logger.info(f"🌐 Launched system browser channel: {browser_channel}")
+                except Exception as ch_err:
+                    logger.warning(
+                        f"⚠️ Browser channel '{browser_channel}' unavailable ({ch_err}); "
+                        "falling back to Playwright bundled Chromium."
+                    )
+                    self.context = await self.playwright.chromium.launch_persistent_context(**launch_kwargs)
+            else:
+                self.context = await self.playwright.chromium.launch_persistent_context(**launch_kwargs)
         except Exception as e:
             logger.error(f"❌ launch_persistent_context failed: {e}")
             await self._close_browser_resources()
@@ -3191,9 +3280,12 @@ class AviatorScraper:
             except Exception:
                 pass
 
-        stealth_config = Stealth()
-        await stealth_config.apply_stealth_async(self.context)
-        if use_fp:
+        if CFG.get("apply_playwright_stealth", True):
+            stealth_config = Stealth()
+            await stealth_config.apply_stealth_async(self.context)
+        else:
+            logger.info("playwright-stealth patches disabled by config (apply_playwright_stealth=False).")
+        if use_fp and js_override:
             try:
                 await self.context.add_init_script(build_stealth_init_script(fp))
             except Exception as e:
@@ -3212,7 +3304,8 @@ class AviatorScraper:
             except Exception as e:
                 logger.error(f"❌ Failed to parse/inject SP_COOKIES_JSON: {e}")
 
-        self.page = await self.context.new_page()
+        # Reuse the default tab created by launch_persistent_context to avoid an orphaned about:blank tab.
+        self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         if not self._ws_context_bound:
             try:
                 self.context.on("websocket", self._on_bluebox_ws)
@@ -3224,6 +3317,43 @@ class AviatorScraper:
         if not self._response_context_bound:
             self.page.on("response", self._log_bad_response)
 
+        # Sync stored fingerprint metadata to real native browser properties when not spoofing,
+        # so self-check / drift-check never raise false mismatches against native Chrome.
+        if use_fp and not spoof_ua and self.session_fingerprint:
+            try:
+                native = await safe_frame_eval(
+                    self.page,
+                    r"""() => ({
+                        ua: navigator.userAgent,
+                        platform: navigator.platform,
+                        lang: navigator.language,
+                        w: screen.width,
+                        h: screen.height,
+                        hw: navigator.hardwareConcurrency || 8,
+                        mem: navigator.deviceMemory || 8,
+                    })""",
+                    default=None,
+                    timeout=3.0,
+                )
+                if native and native.get("ua"):
+                    synced = dict(self.session_fingerprint)
+                    synced["user_agent"] = native["ua"]
+                    if native.get("platform"):
+                        synced["platform"] = native["platform"]
+                    if native.get("lang"):
+                        synced["locale"] = native["lang"]
+                    if not js_override and native.get("w") and native.get("h"):
+                        synced["screen"] = {"width": int(native["w"]), "height": int(native["h"])}
+                    if not js_override:
+                        synced["hardware_concurrency"] = int(native.get("hw", synced.get("hardware_concurrency", 8)))
+                        synced["device_memory"] = int(native.get("mem", synced.get("device_memory", 8)))
+                    self.session_fingerprint = synced
+                    self._last_session_fingerprint = synced
+                    fp = synced
+                    self.session_manager.save_fingerprint(synced)
+            except Exception as sync_err:
+                logger.debug("Native fingerprint sync note: %s", sync_err)
+
         if use_fp and CFG.get("fingerprint_selfcheck", True):
             try:
                 await self._fingerprint_selfcheck()
@@ -3233,6 +3363,7 @@ class AviatorScraper:
         logger.info(f"⏳ Navigating to {CFG['game_url']} …")
         try:
             self._load_error = None
+            self._load_error_url = None
             if fresh and CFG.get("session_warming", True):
                 await self._warm_session()
             else:
@@ -3254,10 +3385,23 @@ class AviatorScraper:
 
         if not cookies_env and not has_credentials:
             try:
-                login_btn = await self.page.query_selector("button:has-text('Login'), button:has-text('LOG IN'), a:has-text('Login'), a:has-text('LOG IN'), .btn-login, .login-btn")
-                if login_btn and await login_btn.is_visible():
-                    logger.info("🔐 Detected SportPesa Login button. Clicking to open the login form for you...")
-                    await self._act("login_btn.click", lambda: login_btn.click())
+                # On SportPesa's Aviator landing page, click PLAY first so openAviatorPlay() either
+                # launches /casino/game/200 directly (if logged in) or routes cleanly to /login.
+                play_btn = await self.page.query_selector(
+                    "#aviator-landing-page > section > div > nav > button.btn.btn-outlined.btn-large.aviator-play-btn, "
+                    "button.aviator-play-btn, button[onclick*='openAviatorPlay'], button[aria-label='Play Aviator game']"
+                )
+                if play_btn and await play_btn.is_visible():
+                    logger.info("🎮 Detected Aviator PLAY button on landing page. Clicking to open login or game...")
+                    self._last_play_click_time = asyncio.get_running_loop().time()
+                    await self._act("play_btn.click", lambda: play_btn.click(timeout=5000))
+                else:
+                    pwd_el = await self.page.query_selector('input[type="password"]')
+                    if not (pwd_el and await pwd_el.is_visible()):
+                        login_btn = await self.page.query_selector("button:has-text('Login'), button:has-text('LOG IN'), a:has-text('Login'), a:has-text('LOG IN'), .btn-login, .login-btn")
+                        if login_btn and await login_btn.is_visible():
+                            logger.info("🔐 Detected SportPesa Login button. Clicking to open the login form for you...")
+                            await self._act("login_btn.click", lambda: login_btn.click())
             except Exception:
                 pass
 

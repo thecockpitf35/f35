@@ -11,16 +11,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
+import sys
 from typing import Callable, Optional
 
+# Only used when spoof_user_agent=True is explicitly enabled.
 CHROME_VERSIONS = [
-    "121.0.0.0",
-    "122.0.0.0",
-    "123.0.0.0",
-    "124.0.0.0",
-    "125.0.0.0",
-    "126.0.0.0",
+    "131.0.0.0",
+    "132.0.0.0",
+    "133.0.0.0",
+    "134.0.0.0",
+    "135.0.0.0",
+    "136.0.0.0",
 ]
 
 # Keep Nairobi timezone aligned with scraper_rebuilt._NAIROBI_TZ and SportPesa KE.
@@ -29,6 +32,7 @@ OS_PROFILES = [
     ("Windows NT 10.0; Win64; x64", "Win32", "Africa/Nairobi", "en-GB"),
     ("Macintosh; Intel Mac OS X 10_15_7", "MacIntel", "Africa/Nairobi", "en-US"),
     ("Macintosh; Intel Mac OS X 10_15_7", "MacIntel", "Africa/Nairobi", "en-GB"),
+    ("X11; Linux x86_64", "Linux x86_64", "Africa/Nairobi", "en-US"),
 ]
 
 SCREEN_POOL = [
@@ -54,6 +58,20 @@ MAC_WEBGL_PROFILES = [
     ("Google Inc. (Intel Inc.)", "ANGLE (Intel Inc., Intel(R) Iris(TM) Plus Graphics 655, OpenGL 4.1)"),
 ]
 
+LINUX_WEBGL_PROFILES = [
+    ("Google Inc. (Intel)", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 630 (CFL GT2), OpenGL 4.6)"),
+    ("Google Inc. (NVIDIA)", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 Ti/PCIe/SSE2, OpenGL 4.6)"),
+]
+
+
+def detect_host_platform() -> str:
+    """Return the navigator.platform label matching the current host OS."""
+    if os.name == "nt":
+        return "Win32"
+    if sys.platform == "darwin":
+        return "MacIntel"
+    return "Linux x86_64"
+
 
 def generate_fingerprint(
     seed: Optional[str] = None,
@@ -76,7 +94,12 @@ def generate_fingerprint(
 
     os_str, platform, _default_tz, locale = rng.choice(candidates)
     width, height = rng.choice(SCREEN_POOL)
-    webgl_pool = MAC_WEBGL_PROFILES if platform == "MacIntel" else WEBGL_PROFILES
+    if platform == "MacIntel":
+        webgl_pool = MAC_WEBGL_PROFILES
+    elif "Linux" in platform:
+        webgl_pool = LINUX_WEBGL_PROFILES
+    else:
+        webgl_pool = WEBGL_PROFILES
     webgl_vendor, webgl_renderer = rng.choice(webgl_pool)
     hw_concurrency = rng.choice([4, 6, 8, 12, 16])
     device_memory = rng.choice([4, 8, 16])
