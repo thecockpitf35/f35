@@ -47,6 +47,8 @@ def _to_utc_iso(dt: Optional[datetime], timespec: str = "microseconds") -> Optio
     aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=_NAIROBI_TZ)
     return aware.astimezone(timezone.utc).isoformat(timespec=timespec)
 
+from logging.handlers import RotatingFileHandler
+
 # ---------------------------------------------------------------------------
 # Logging Configuration (Configured first so module initializations are visible)
 # ---------------------------------------------------------------------------
@@ -55,7 +57,12 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(),
-        logging.FileHandler(str(PROJECT_ROOT / "scraper.log"), encoding="utf-8"),
+        RotatingFileHandler(
+            str(PROJECT_ROOT / "scraper.log"),
+            maxBytes=20_000_000,
+            backupCount=5,
+            encoding="utf-8",
+        ),
     ],
 )
 logger = logging.getLogger("AviatorCloudScraper")
@@ -108,6 +115,15 @@ from round_integrity import (
     tail_read_jsonl,
     to_utc_iso as _ri_to_utc_iso,
 )
+from session_telemetry import SessionTelemetry
+from session_manager import SessionManager
+from fingerprint import (
+    build_stealth_init_script,
+    choose_non_correlated_fingerprint,
+    generate_fingerprint,
+)
+from behavior_rhythm import BehaviorRhythm
+from idle_behavior import IdleBehavior
 
 # Initialize SQLite database and auto-sync historical rounds from JSONL if needed
 db_manager.init_db()
@@ -221,6 +237,21 @@ def _load_config() -> dict:
         "memory_flush_interval": 150,     # Proactively reload page every 150 rounds to flush Chromium memory
         "reload_grace_period": 60.0,
         "silence_threshold":   180.0,
+        "game_load_timeout":   300.0,     # Minimum patience for the game UI to appear
+        "session_reset_hours": 24.0,      # Legacy alias (fallback when session_ttl_hours not explicitly set)
+        "session_ttl_hours":   8.0,       # Proactive session TTL rotation (0 = off)
+        "session_max_rounds":  1500,      # Soft round cap per session identity
+        "session_max_anomalies": 20,      # HTTP 4xx/5xx anomaly cap per session
+        "recovery_max_retries": 3,
+        "fingerprint_enabled": True,      # Per-session coherent UA/viewport/platform/WebGL
+        "fingerprint_selfcheck": True,
+        "fingerprint_drift_check": True,
+        "rhythm_jitter_enabled": True,    # Human-like jitter on actions & post-crash delays
+        "micro_sleep_enabled": True,      # Idle pause windows deferred during active betting
+        "skip_round_enabled":  False,     # Opt-in only; never breaks StripTracker canonical history
+        "idle_behavior_enabled": True,    # Harmless background mouse/scroll while idle
+        "micro_error_enabled": False,     # Opt-in harmless blank-margin click while idle
+        "session_warming":     True,      # One-time homepage->scroll->game on fresh sessions
         "headless":            None,      # Will default intelligently if not set
     }
     raw = load_runtime_config()
@@ -248,6 +279,25 @@ def _load_config() -> dict:
     defaults["memory_flush_interval"] = int(raw.get("memory_flush_interval", timing.get("memory_flush_interval", defaults["memory_flush_interval"])))
     defaults["reload_grace_period"] = float(raw.get("reload_grace_period", timing.get("reload_grace_period", defaults["reload_grace_period"])))
     defaults["silence_threshold"] = float(raw.get("silence_threshold", defaults["silence_threshold"]))
+    defaults["game_load_timeout"] = float(raw.get("game_load_timeout", timing.get("game_load_timeout", defaults["game_load_timeout"])))
+    if "session_reset_hours" in raw:
+        defaults["session_reset_hours"] = float(raw.get("session_reset_hours", defaults["session_reset_hours"]))
+    if "session_ttl_hours" in raw:
+        defaults["session_ttl_hours"] = float(raw["session_ttl_hours"])
+    elif "session_reset_hours" in raw:
+        defaults["session_ttl_hours"] = float(raw["session_reset_hours"])
+    defaults["session_max_rounds"] = int(raw.get("session_max_rounds", defaults["session_max_rounds"]))
+    defaults["session_max_anomalies"] = int(raw.get("session_max_anomalies", defaults["session_max_anomalies"]))
+    defaults["recovery_max_retries"] = int(raw.get("recovery_max_retries", defaults["recovery_max_retries"]))
+    defaults["fingerprint_enabled"] = bool(raw.get("fingerprint_enabled", browser_cfg.get("fingerprint_enabled", defaults["fingerprint_enabled"])))
+    defaults["fingerprint_selfcheck"] = bool(raw.get("fingerprint_selfcheck", browser_cfg.get("fingerprint_selfcheck", defaults["fingerprint_selfcheck"])))
+    defaults["fingerprint_drift_check"] = bool(raw.get("fingerprint_drift_check", browser_cfg.get("fingerprint_drift_check", defaults["fingerprint_drift_check"])))
+    defaults["rhythm_jitter_enabled"] = bool(raw.get("rhythm_jitter_enabled", bot_cfg.get("rhythm_jitter_enabled", defaults["rhythm_jitter_enabled"])))
+    defaults["micro_sleep_enabled"] = bool(raw.get("micro_sleep_enabled", bot_cfg.get("micro_sleep_enabled", defaults["micro_sleep_enabled"])))
+    defaults["skip_round_enabled"] = bool(raw.get("skip_round_enabled", bot_cfg.get("skip_round_enabled", defaults["skip_round_enabled"])))
+    defaults["idle_behavior_enabled"] = bool(raw.get("idle_behavior_enabled", bot_cfg.get("idle_behavior_enabled", defaults["idle_behavior_enabled"])))
+    defaults["micro_error_enabled"] = bool(raw.get("micro_error_enabled", bot_cfg.get("micro_error_enabled", defaults["micro_error_enabled"])))
+    defaults["session_warming"] = bool(raw.get("session_warming", browser_cfg.get("session_warming", defaults["session_warming"])))
     return defaults
 
 CFG = _load_config()
@@ -721,6 +771,34 @@ class AviatorScraper:
         self._lost_rounds_log = os.path.join(DATA_DIR, "lost_rounds.jsonl")
 
         self._reloading = False
+        self._action_lock = asyncio.Lock()
+        self._last_action_end = 0.0
+        self._failed_starts = 0
+        self._last_login_attempt = None
+        self._load_error = None
+        self._response_context_bound = False
+        self._last_recovery_ts = 0.0
+        self._recovery_retries = 0
+        self._last_drift_check_ts = 0.0
+        self._micro_sleep_until: Optional[float] = None
+        self._ttl_recovery_scheduled = False
+
+        # Session-aware stealth & lifecycle subsystems (Phases 0-6)
+        self.telemetry = SessionTelemetry(os.path.join(DATA_DIR, "session_telemetry.jsonl"))
+        self.session_manager = SessionManager(
+            profile_dir=str(PROJECT_ROOT / "profile"),
+            ttl_hours=float(CFG.get("session_ttl_hours", 8.0)),
+            max_rounds=int(CFG.get("session_max_rounds", 1500)),
+            max_http_anomalies=int(CFG.get("session_max_anomalies", 20)),
+            marker_dir=str(PROJECT_ROOT),
+        )
+        self.session_id: Optional[str] = None
+        self.session_started_at: Optional[datetime] = None
+        self.session_fingerprint: Optional[dict] = self.session_manager.load_fingerprint()
+        self._last_session_fingerprint: Optional[dict] = self.session_fingerprint
+        self.rhythm = BehaviorRhythm()
+        self.idle_behavior: Optional[IdleBehavior] = None
+
         self._recently_reloaded = False
         self._reload_time = None
         self._last_reload_completed_time = None
@@ -1395,10 +1473,22 @@ class AviatorScraper:
                 active_start = self._round_start_time or self._last_crash_time
                 if active_start:
                     round_duration = (now - active_start).total_seconds()
-                    if round_duration > stale_limit:
+                    ws_quiet = (now - self._last_ws_activity).total_seconds() if self._last_ws_activity else round_duration
+                    # A long flight with live frames is not a stuck round
+                    if round_duration > stale_limit and ws_quiet > 15.0:
                         reasons.append(f"round stuck active for {round_duration:.0f}s (exceeded limit {stale_limit:.0f}s)")
                 elif time_since_crash > stale_limit:
                     reasons.append(f"round active with no crash for {time_since_crash:.0f}s")
+
+            # Periodic mid-session fingerprint drift check (~every 5 minutes)
+            if CFG.get("fingerprint_enabled", True) and CFG.get("fingerprint_drift_check", True):
+                loop_now = asyncio.get_running_loop().time()
+                if (loop_now - float(getattr(self, "_last_drift_check_ts", 0.0))) >= 300.0:
+                    self._last_drift_check_ts = loop_now
+                    try:
+                        await self._fingerprint_drift_check()
+                    except Exception as drift_err:
+                        logger.debug("Fingerprint drift check skipped: %s", drift_err)
                     
             if reasons:
                 # Two-strike rule: require consecutive failures before hard reload
@@ -1455,7 +1545,7 @@ class AviatorScraper:
             if self.page and not self.page.is_closed():
                 try:
                     await asyncio.wait_for(
-                        self.page.reload(wait_until="domcontentloaded"),
+                        self._act("page.reload", lambda: self.page.reload(wait_until="domcontentloaded")),
                         timeout=CFG["reload_cmd_timeout"],
                     )
                 except Exception as e:
@@ -1484,6 +1574,7 @@ class AviatorScraper:
 
             self._spawn_background(self._recover_missed_rounds())
             self._last_crash_time = datetime.now()
+            self._reload_time = datetime.now()  # grace period starts once loaded
             self._last_ws_activity = datetime.now()
             self._last_poll_success = datetime.now()
             if self.round_active and not self._round_ended:
@@ -1536,7 +1627,11 @@ class AviatorScraper:
                 continue
                 
             now = datetime.now()
-            
+
+            # A patient reload is not a failure; still alert if it runs past 15 minutes
+            if self._reloading and self._reload_time and (now - self._reload_time).total_seconds() < 900.0:
+                continue
+
             ws_idle = 0.0
             if self._last_ws_activity:
                 ws_idle = (now - self._last_ws_activity).total_seconds()
@@ -1588,7 +1683,134 @@ class AviatorScraper:
                     if self.betting_manager:
                         asyncio.create_task(self.betting_manager.send_telegram_alert(alert_msg))
 
-    async def _recreate_page(self):
+    async def _act(self, label: str, action):
+        """Run one navigation or click at a time, spaced >= 2s apart with optional human jitter."""
+        async with self._action_lock:
+            loop = asyncio.get_running_loop()
+            gap = (
+                self.rhythm.action_spacing(2.0, 3.6)
+                if CFG.get("rhythm_jitter_enabled", True)
+                else 2.0
+            )
+            await asyncio.sleep(max(0.0, self._last_action_end + gap - loop.time()))
+            logger.info(f"ACTION start: {label}")
+            try:
+                return await action()
+            finally:
+                self._last_action_end = loop.time()
+                logger.info(f"ACTION end: {label}")
+
+    def _log_bad_response(self, resp):
+        try:
+            status = int(getattr(resp, "status", 0) or 0)
+            if status < 400:
+                return
+            safe_url = _redact_url(getattr(resp, "url", ""))
+            req = getattr(resp, "request", None)
+            resource_type = str(getattr(req, "resource_type", "") or "")
+            logger.error(f"HTTP {status} [{resource_type}] {safe_url}")
+            if hasattr(self, "telemetry") and self.telemetry:
+                self.telemetry.record_response(status, safe_url, resource_type)
+            is_game = "spribegaming" in safe_url or safe_url.startswith(CFG["game_url"])
+            if is_game and resource_type == "document" and status in (403, 410, 429):
+                self._load_error = status
+        except Exception as e:
+            logger.debug("Response telemetry hook note: %s", e)
+
+    def _is_idle_for_maintenance(self) -> bool:
+        return not (
+            self._reloading
+            or self.round_active
+            or self._bet_busy()
+            or self.system_mode in ("STOPPED", "SLEEP")
+        )
+
+    async def _graded_recovery(self, level: int, reason: str) -> bool:
+        """
+        Graded session recovery with re-entrancy protection and safety gates:
+          L1 (mild):     reload page in same context
+          L2 (moderate): close and recreate page in same context
+          L3 (severe):   retire session/profile (with backup if auto-login works) + fresh context
+        """
+        if self._recovery_in_progress:
+            logger.debug("Graded recovery L%d skipped (another recovery in progress): %s", level, reason)
+            return False
+        loop_now = asyncio.get_running_loop().time()
+        min_gap = 20.0 if level < 3 else 60.0
+        if self._last_recovery_ts and (loop_now - self._last_recovery_ts) < min_gap:
+            logger.debug("Graded recovery L%d rate-limited (%s)", level, reason)
+            return False
+
+        self._recovery_in_progress = True
+        self._last_recovery_ts = loop_now
+        try:
+            lvl = max(1, min(3, int(level)))
+            logger.warning(f"🔧 Graded recovery L{lvl}: {reason}")
+            if hasattr(self, "telemetry") and self.telemetry:
+                self.telemetry.record_recovery(lvl, reason)
+
+            if lvl == 1:
+                try:
+                    await asyncio.wait_for(
+                        self._act("page.reload", lambda: self.page.reload(wait_until="domcontentloaded")),
+                        timeout=CFG["reload_cmd_timeout"],
+                    )
+                    if await self._ensure_game_ready(timeout=30.0):
+                        return True
+                except Exception as e:
+                    logger.warning(f"L1 reload failed ({e}), escalating to L2")
+                lvl = 2
+
+            if lvl == 2:
+                try:
+                    await self._recreate_page(verify_ready=False)
+                    if await self._ensure_game_ready(timeout=45.0):
+                        return True
+                except Exception as e:
+                    logger.warning(f"L2 recreate_page failed ({e}), escalating to L3")
+                lvl = 3
+
+            # Level 3: never tear down mid-round or while a bet is active.
+            if self.round_active or self._bet_busy():
+                logger.warning("L3 recovery deferred because round/betting is currently active: %s", reason)
+                return False
+
+            if self._can_auto_login():
+                logger.warning("🧨 L3: rotating browser profile (backup preserved) and starting fresh session")
+                self._rotate_profile(str(PROJECT_ROOT / "profile"))
+                self.session_fingerprint = None
+            else:
+                logger.warning(
+                    "🧨 L3: auto-login unavailable (no creds or SP_COOKIES_JSON set). "
+                    "Preserving manual profile and restarting browser context without wiping cookies."
+                )
+
+            self._recovery_retries += 1
+            if self._recovery_retries > int(CFG.get("recovery_max_retries", 3)):
+                logger.error("L3 recovery retry limit reached (%d); backing off.", self._recovery_retries)
+                await asyncio.sleep(min(300.0, 30.0 * self._recovery_retries))
+            await self._close_browser_resources()
+            ok = await self._init_browser(fresh=True)
+            if ok:
+                self._recovery_retries = 0
+            return ok
+        finally:
+            self._recovery_in_progress = False
+
+    async def _schedule_ttl_recovery(self, reason: str):
+        try:
+            delay = (
+                self.rhythm.post_crash_delay(CFG["post_crash_delay"])
+                if CFG.get("rhythm_jitter_enabled", True)
+                else float(CFG["post_crash_delay"])
+            ) + 1.0
+            await asyncio.sleep(delay)
+            if self._is_idle_for_maintenance():
+                await self._graded_recovery(3, f"ttl:{reason}")
+        finally:
+            self._ttl_recovery_scheduled = False
+
+    async def _recreate_page(self, verify_ready: bool = True):
         logger.warning("🧨 Executing complete browser window structural recreation...")
         self.game_frame = None
         self.ws_connected = False
@@ -1608,10 +1830,16 @@ class AviatorScraper:
                     self._ws_context_bound = True
                 except Exception:
                     pass
+            if not self._response_context_bound:
+                try:
+                    self.context.on("response", self._log_bad_response)
+                    self._response_context_bound = True
+                except Exception:
+                    self.page.on("response", self._log_bad_response)
             self.page.on("websocket", self._on_bluebox_ws)
             self.page.on("framenavigated", self._on_frame_navigated)
-            await self.page.goto(CFG["game_url"], wait_until="domcontentloaded", timeout=60000)
-            if not await self._ensure_game_ready(timeout=45.0):
+            await self._act("page.goto", lambda: self.page.goto(CFG["game_url"], wait_until="domcontentloaded", timeout=60000))
+            if verify_ready and not await self._ensure_game_ready(timeout=45.0):
                 logger.error("❌ _recreate_page: game stream not ready after navigation.")
                 raise RuntimeError("Game stream not ready after _recreate_page")
         except Exception as e:
@@ -1891,6 +2119,27 @@ class AviatorScraper:
                     await self._maybe_claim_chat_rain()
                 except Exception as rain_err:
                     logger.debug(f"Chat rain tick skipped: {rain_err}")
+
+                # Non-destructive session TTL & rhythm hooks (never skip canonical DB writes)
+                if self.session_manager.state and self.session_id and not self._ttl_recovery_scheduled:
+                    verdict = self.session_manager.state.expired(
+                        rounds_seen=assigned_rnum,
+                        anomaly_count=self.telemetry.total_http_anomalies(),
+                    )
+                    if verdict and self._is_idle_for_maintenance() and self._can_auto_login():
+                        self._ttl_recovery_scheduled = True
+                        logger.info(f"🕰️ Session TTL verdict: {verdict} — scheduling L3 recovery after cooldown")
+                        self._spawn_background(self._schedule_ttl_recovery(verdict))
+
+                if CFG.get("micro_sleep_enabled", True) and self._is_idle_for_maintenance():
+                    if self.rhythm.should_micro_sleep():
+                        secs = self.rhythm.micro_sleep_seconds()
+                        import time as _time
+                        self._micro_sleep_until = _time.time() + secs
+                        logger.info(f"😴 Micro-sleep scheduled for idle UI actions: {secs:.0f}s (canonical round recording continues)")
+
+                if CFG.get("skip_round_enabled", False):
+                    self.rhythm.should_skip_round(enabled=True)
 
     async def _poll_dom_payouts_watchdog(self):
         """
@@ -2269,6 +2518,9 @@ class AviatorScraper:
             if await self._is_login_in_progress():
                 return
 
+            if any("spribegaming" in f.url for f in self.page.frames):
+                return  # game is loading or loaded: leave it alone
+
             current_url = self.page.url.lower()
             if "aviator" not in current_url and "spribegaming" not in current_url:
                 if not any(term in current_url for term in ["login", "signin", "auth", "register", "signup"]):
@@ -2280,7 +2532,7 @@ class AviatorScraper:
                             self._last_redirect_nav_time = now
                             logger.info(f"🔄 Post-login redirect detected ({self.page.url}). Navigating back to Aviator: {CFG['game_url']}")
                             try:
-                                await self.page.goto(CFG['game_url'], wait_until="domcontentloaded", timeout=30000)
+                                await self._act("page.goto", lambda: self.page.goto(CFG['game_url'], wait_until="domcontentloaded", timeout=30000))
                                 await asyncio.sleep(2)
                             except Exception as nav_err:
                                 logger.debug(f"Redirect navigation note: {nav_err}")
@@ -2302,7 +2554,7 @@ class AviatorScraper:
                             if btn and await btn.is_visible():
                                 self._last_play_click_time = now
                                 logger.info(f"🎮 Found Aviator launch trigger '{sel}'. Auto-clicking to launch the game...")
-                                await btn.click(timeout=2000)
+                                await self._act("btn.click", lambda: btn.click(timeout=2000))
                                 await asyncio.sleep(2)
                                 break
                         except Exception:
@@ -2311,6 +2563,8 @@ class AviatorScraper:
             logger.debug(f"_ensure_game_launched note: {e}")
 
     async def _ensure_game_ready(self, timeout: float = 60.0) -> bool:
+        timeout = max(timeout, float(CFG.get("game_load_timeout", 300.0)))
+        self._load_error = None
         start = asyncio.get_running_loop().time()
         frame_ok = False
         ws_ok = False
@@ -2318,6 +2572,9 @@ class AviatorScraper:
 
         while (asyncio.get_running_loop().time() - start) < timeout:
             if await self._is_login_in_progress():
+                last = self._last_login_attempt
+                if self._can_auto_login() and (not last or (datetime.now() - last).total_seconds() > 600.0):
+                    await self._attempt_form_login()
                 start = asyncio.get_running_loop().time()
                 now = start
                 if (now - getattr(self, "_last_login_prompt_time", 0.0)) > 10.0:
@@ -2325,6 +2582,39 @@ class AviatorScraper:
                     logger.info("🔐 [MANUAL LOGIN DETECTED] Active login form/page detected. Timer paused — take your time typing your username & password.")
                 await asyncio.sleep(2)
                 continue
+
+            if self._load_error:
+                pause = 15.0 if self._load_error == 410 else 300.0
+                logger.error(f"Server answered HTTP {self._load_error} for the game. Waiting {pause:.0f}s before recovery.")
+                await asyncio.sleep(pause)
+                return False
+
+            if self.telemetry.get_counter("http_410") >= 3:
+                logger.error("🚨 410 Gone detected 3x — session credentials look expired.")
+                self.telemetry.reset_counter("http_410")
+                if self._can_auto_login() and not self._recovery_in_progress:
+                    await self._graded_recovery(3, "http_410_repeated")
+                    start = asyncio.get_running_loop().time()
+                    continue
+                return False
+
+            if self.page and not self.page.is_closed():
+                try:
+                    challenge = await self.page.query_selector(
+                        'iframe[src*="challenges.cloudflare.com"], '
+                        'div#cf-challenge-running, '
+                        'div:has-text("Verify you are human")'
+                    )
+                    if challenge:
+                        self.telemetry.record_challenge("cloudflare_or_equivalent")
+                        logger.error("🚨 Challenge page detected during game readiness check.")
+                        if self._can_auto_login() and not self._recovery_in_progress:
+                            await self._graded_recovery(3, "challenge_page")
+                            start = asyncio.get_running_loop().time()
+                            continue
+                        return False
+                except Exception:
+                    pass
 
             await self._ensure_game_launched()
 
@@ -2340,7 +2630,7 @@ class AviatorScraper:
                         logger.warning("👉 Recovery Action: Pausing 20s for Spribe rate limit to expire, then re-navigating to base game URL...")
                         await asyncio.sleep(20)
                         try:
-                            await self.page.goto(CFG['game_url'], wait_until="domcontentloaded", timeout=45000)
+                            await self._act("page.goto", lambda: self.page.goto(CFG['game_url'], wait_until="domcontentloaded", timeout=45000))
                         except Exception as nav_err:
                             logger.debug(f"Recovery navigation note: {nav_err}")
                         start = asyncio.get_running_loop().time()
@@ -2416,6 +2706,7 @@ class AviatorScraper:
         self.game_frame = None
         self._dom_callback_page = None
         self._ws_context_bound = False
+        self._response_context_bound = False
 
         await asyncio.sleep(0.2)
 
@@ -2455,6 +2746,7 @@ class AviatorScraper:
             logger.info("ℹ️ No SP_USERNAME/SP_PASSWORD (or AVIATOR_SITE_USER/PASS) env vars set. Skipping automated form login.")
             return None
 
+        self._last_login_attempt = datetime.now()
         logger.info("🔐 Attempting automated form login with credentials...")
         try:
             await asyncio.sleep(2.5)
@@ -2472,7 +2764,7 @@ class AviatorScraper:
                         if text and any(x in text.upper() for x in ["SUBMIT", "ENTER"]):
                             continue
                         logger.info(f"Clicking login trigger to open credentials panel: {selector}")
-                        await el.click()
+                        await self._act("el.click", lambda: el.click())
                         await asyncio.sleep(1.5)
                         break
                 except Exception:
@@ -2573,7 +2865,7 @@ class AviatorScraper:
                     pass
 
             if submit_btn:
-                await submit_btn.click()
+                await self._act("submit_btn.click", lambda: submit_btn.click())
                 logger.info("🚀 Login details submitted. Waiting 6 seconds for routing and authentication checks...")
                 await asyncio.sleep(6)
                 return True
@@ -2585,6 +2877,130 @@ class AviatorScraper:
             logger.error(f"❌ Automated form login execution failed: {e}")
             return False
 
+    def _can_auto_login(self) -> bool:
+        user = os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER")
+        password = os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS")
+        # SP_COOKIES_JSON would put the old cookies straight back
+        return bool(user and password and not os.getenv("SP_COOKIES_JSON"))
+
+    def _session_age_hours(self) -> float:
+        return self.session_manager.marker_age_hours()
+
+    def _session_reset_due(self) -> bool:
+        return self.session_manager.reset_due(
+            can_auto_login=self._can_auto_login(),
+            failed_starts=self._failed_starts,
+            min_early_reset_hours=6.0,
+        )
+
+    def _rotate_profile(self, profile_dir: str) -> bool:
+        """Move the old profile aside (one backup kept) so the next login is clean."""
+        self.session_manager.profile_dir = str(profile_dir)
+        rotated = self.session_manager.rotate_profile(keep_backup=True)
+        if rotated:
+            self._failed_starts = 0
+        return rotated
+
+    def _bet_busy(self) -> bool:
+        bm = getattr(self, "betting_manager", None)
+        if bm is None:
+            return False
+        eng = getattr(bm, "engine", None)
+        sec_state = str(getattr(bm, "sec_state", "IDLE") or "IDLE")
+        return bool(
+            getattr(eng, "active_bet_sequence", False)
+            or sec_state not in ("IDLE", "COMPLETED", "FAILED")
+            or getattr(bm, "sec_bet_in_flight", False)
+            or str(getattr(bm, "last_signal", "WAIT")).upper() == "BET"
+        )
+
+    async def _fingerprint_selfcheck(self) -> bool:
+        if not self.page or not self.session_fingerprint:
+            return True
+        checks = await safe_frame_eval(
+            self.page,
+            r"""() => ({
+                webdriver: navigator.webdriver,
+                plugins: navigator.plugins.length,
+                languages: navigator.languages.length,
+                screenW: screen.width,
+                screenH: screen.height,
+                hw: navigator.hardwareConcurrency,
+                mem: navigator.deviceMemory || 0,
+            })""",
+            default=None,
+            timeout=3.0,
+        )
+        if not checks:
+            logger.debug("Fingerprint self-check skipped (page eval unavailable).")
+            return True
+        fp = self.session_fingerprint
+        ok = (
+            checks.get("webdriver") in (None, False)
+            and int(checks.get("plugins", 0) or 0) > 0
+            and int(checks.get("languages", 0) or 0) > 0
+            and int(checks.get("screenW", 0) or 0) == int(fp["screen"]["width"])
+            and int(checks.get("screenH", 0) or 0) == int(fp["screen"]["height"])
+        )
+        if not ok:
+            logger.warning(f"⚠️ Fingerprint self-check mismatch: {checks} vs {fp.get('screen')}")
+            self.telemetry.record_challenge("fingerprint_selfcheck_mismatch", str(checks))
+        return ok
+
+    async def _fingerprint_drift_check(self) -> None:
+        if not self.page or self.page.is_closed() or not self.session_fingerprint:
+            return
+        checks = await safe_frame_eval(
+            self.page,
+            r"""() => ({
+                ua: navigator.userAgent,
+                tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                lang: navigator.language,
+                w: screen.width,
+                h: screen.height,
+            })""",
+            default=None,
+            timeout=3.0,
+        )
+        if not checks:
+            return
+        fp = self.session_fingerprint
+        drift = []
+        if checks.get("ua") != fp.get("user_agent"):
+            drift.append("ua")
+        if checks.get("tz") != fp.get("timezone"):
+            drift.append("tz")
+        if checks.get("lang") and fp.get("locale") and not str(checks["lang"]).startswith(str(fp["locale"]).split("-")[0]):
+            drift.append("lang")
+        if (checks.get("w"), checks.get("h")) != (fp["screen"]["width"], fp["screen"]["height"]):
+            drift.append("screen")
+        if drift:
+            logger.error(f"🚨 Fingerprint drift detected mid-session: {drift}")
+            self.telemetry.record_challenge(f"fingerprint_drift:{','.join(drift)}")
+            if self._is_idle_for_maintenance() and self._can_auto_login() and not self._recovery_in_progress:
+                self._spawn_background(self._graded_recovery(3, f"fingerprint_drift:{','.join(drift)}"))
+
+    async def _warm_session(self) -> None:
+        """One-time warm-up: visit homepage, scroll, dwell, then navigate to game URL."""
+        try:
+            parts = urlsplit(CFG["game_url"])
+            home_url = f"{parts.scheme}://{parts.netloc}/" if parts.scheme and parts.netloc else "https://ke.sportpesa.com/"
+            logger.info("🔥 Session warming: visiting homepage first (%s)", _redact_url(home_url))
+            await self._act("warm.goto", lambda: self.page.goto(home_url, wait_until="domcontentloaded", timeout=45000))
+            await asyncio.sleep(random.uniform(2.0, 4.5))
+            await self.page.mouse.wheel(0, random.randint(200, 600))
+            await asyncio.sleep(random.uniform(1.0, 2.5))
+            await self.page.mouse.move(
+                random.randint(200, 800),
+                random.randint(200, 600),
+                steps=random.randint(10, 22),
+            )
+            await asyncio.sleep(random.uniform(1.5, 4.0))
+            logger.info("🔥 Session warming complete — navigating to game URL")
+        except Exception as e:
+            logger.debug("Session warming note: %s", e)
+        await self._act("page.goto", lambda: self.page.goto(CFG["game_url"], wait_until="domcontentloaded", timeout=60000))
+
     async def _init_browser(self, fresh: bool = False) -> bool:
         profile_dir = str(PROJECT_ROOT / "profile")
         reset_requested = (
@@ -2595,12 +3011,16 @@ class AviatorScraper:
         )
         if fresh and reset_requested and os.path.exists(profile_dir):
             logger.warning(f"🧹 Resetting persistent profile directory as explicitly requested by RESET_BROWSER_PROFILE / reset_browser_profile: {profile_dir}")
-            shutil.rmtree(profile_dir, ignore_errors=True)
+            self._rotate_profile(profile_dir)
+            self.session_fingerprint = None
             os.environ["RESET_BROWSER_PROFILE"] = "false"
             if "browser" in CFG and isinstance(CFG["browser"], dict):
                 CFG["browser"]["reset_browser_profile"] = False
         else:
             logger.info(f"📁 [Profile Safeguard] Preserving persistent browser session profile in ./{profile_dir}/ (cookies and storage intact)")
+        if self.context is None and self._session_reset_due():
+            self._rotate_profile(profile_dir)
+            self.session_fingerprint = None
         os.makedirs(profile_dir, exist_ok=True)
 
         if async_playwright is None:
@@ -2609,6 +3029,44 @@ class AviatorScraper:
             logger.error("   pip install playwright playwright-stealth")
             logger.error("   playwright install chromium")
             return False
+
+        # Coherent per-session fingerprint (keep with the same profile; rotate only when profile resets or missing)
+        use_fp = bool(CFG.get("fingerprint_enabled", True))
+        if use_fp:
+            if not self.session_fingerprint:
+                self.session_fingerprint = choose_non_correlated_fingerprint(
+                    self._last_session_fingerprint,
+                    should_rotate_fn=self.session_manager.should_rotate,
+                    timezone_id="Africa/Nairobi",
+                )
+                self._last_session_fingerprint = self.session_fingerprint
+                state = self.session_manager.new_session(
+                    self.session_fingerprint,
+                    rounds_at_start=self.round_number,
+                )
+                self.session_id = state.session_id
+                self.session_started_at = state.started_at
+                self.rhythm = BehaviorRhythm(seed=self.session_id)
+            elif not self.session_manager.state:
+                state = self.session_manager.new_session(
+                    self.session_fingerprint,
+                    rounds_at_start=self.round_number,
+                    persist_marker=False,
+                )
+                self.session_id = state.session_id
+                self.session_started_at = state.started_at
+            fp = self.session_fingerprint
+        else:
+            fp = {
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "platform": "Win32",
+                "locale": "en-US",
+                "timezone": "Africa/Nairobi",
+                "viewport": {"width": 1920, "height": 1080},
+                "screen": {"width": 1920, "height": 1080},
+                "hardware_concurrency": 8,
+                "device_memory": 8,
+            }
 
         try:
             logger.info("Starting Playwright browser driver...")
@@ -2628,22 +3086,24 @@ class AviatorScraper:
             
         logger.info(f"Launch parameters resolved: Headless Mode = {is_headless} (Platform: {sys.platform}, OS: {os.name})")
         
+        vp = fp["viewport"]
         launch_args = [
             "--disable-blink-features=AutomationControlled",
             "--disable-dev-shm-usage",
-            "--window-size=1920,1080",
-            "--start-maximized",
+            f"--window-size={vp['width']},{vp['height']}",
         ]
+        if not use_fp:
+            launch_args.append("--start-maximized")
         if os.getenv("SCRAPER_ALLOW_NO_SANDBOX", "").lower() == "true":
             launch_args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
         try:
             self.context = await self.playwright.chromium.launch_persistent_context(
                 user_data_dir=profile_dir,
                 headless=is_headless,
-                viewport={"width": 1920, "height": 1080},
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                locale="en-US",
-                timezone_id="Africa/Nairobi",
+                viewport=vp,
+                user_agent=fp["user_agent"],
+                locale=fp["locale"],
+                timezone_id=fp["timezone"],
                 args=launch_args,
                 ignore_https_errors=False,
             )
@@ -2652,8 +3112,20 @@ class AviatorScraper:
             await self._close_browser_resources()
             return False
 
+        if not self._response_context_bound:
+            try:
+                self.context.on("response", self._log_bad_response)
+                self._response_context_bound = True
+            except Exception:
+                pass
+
         stealth_config = Stealth()
         await stealth_config.apply_stealth_async(self.context)
+        if use_fp:
+            try:
+                await self.context.add_init_script(build_stealth_init_script(fp))
+            except Exception as e:
+                logger.debug("Fingerprint init script note: %s", e)
 
         cookies_env = os.getenv("SP_COOKIES_JSON")
         if cookies_env:
@@ -2677,10 +3149,21 @@ class AviatorScraper:
                 pass
         self.page.on("websocket",       self._on_bluebox_ws)
         self.page.on("framenavigated",  self._on_frame_navigated)
+        if not self._response_context_bound:
+            self.page.on("response", self._log_bad_response)
+
+        if use_fp and CFG.get("fingerprint_selfcheck", True):
+            try:
+                await self._fingerprint_selfcheck()
+            except Exception as fp_err:
+                logger.debug("Fingerprint self-check note: %s", fp_err)
 
         logger.info(f"⏳ Navigating to {CFG['game_url']} …")
         try:
-            await self.page.goto(CFG['game_url'], wait_until="domcontentloaded", timeout=60000)
+            if fresh and CFG.get("session_warming", True):
+                await self._warm_session()
+            else:
+                await self._act("page.goto", lambda: self.page.goto(CFG['game_url'], wait_until="domcontentloaded", timeout=60000))
             logger.info("✅ Base Page loaded successfully")
         except Exception as e:
             logger.error(f"❌ Page loading failed: {e}")
@@ -2701,7 +3184,7 @@ class AviatorScraper:
                 login_btn = await self.page.query_selector("button:has-text('Login'), button:has-text('LOG IN'), a:has-text('Login'), a:has-text('LOG IN'), .btn-login, .login-btn")
                 if login_btn and await login_btn.is_visible():
                     logger.info("🔐 Detected SportPesa Login button. Clicking to open the login form for you...")
-                    await login_btn.click()
+                    await self._act("login_btn.click", lambda: login_btn.click())
             except Exception:
                 pass
 
@@ -2710,16 +3193,35 @@ class AviatorScraper:
             elif is_headless:
                 logger.warning("⚠️ Running in headless mode without credentials/cookies. Make sure persistent profile is pre-authenticated!")
 
-        init_timeout = 300.0 if not is_headless else 60.0
+        init_timeout = float(CFG.get("game_load_timeout", 300.0)) if not is_headless else max(60.0, float(CFG.get("game_load_timeout", 300.0)))
         ready = await self._ensure_game_ready(timeout=init_timeout)
         if not ready:
             logger.error("❌ Game ready checks failed (iframe/MutationObserver was not resolved within timeout)")
             await self._close_browser_resources()
             return False
 
+        if not self.session_id:
+            state = self.session_manager.new_session(fp, rounds_at_start=self.round_number)
+            self.session_id = state.session_id
+            self.session_started_at = state.started_at
+        self.telemetry.start_session(
+            self.session_id,
+            meta={
+                "platform": fp.get("platform"),
+                "locale": fp.get("locale"),
+                "viewport": fp.get("viewport"),
+                "fresh": bool(fresh),
+            },
+        )
         return True
 
     async def _cleanup(self):
+        if getattr(self, "idle_behavior", None):
+            try:
+                await self.idle_behavior.stop()
+            except Exception:
+                pass
+            self.idle_behavior = None
         tracked = [
             self._keep_alive_task,
             self._health_task,
@@ -2781,18 +3283,20 @@ class AviatorScraper:
         self._running = True
         self._strip_wake_event = asyncio.Event()
         fresh_start = True
-        init_retry_delay = 5.0
+        init_retry_delay = 15.0
         while self._running:
             try:
                 is_first_attempt = fresh_start
                 fresh_start = False
                 if not await self._init_browser(fresh=is_first_attempt):
+                    self._failed_starts += 1
                     logger.warning("Browser/game initialization did not complete; retrying in %.0fs.", init_retry_delay)
                     await asyncio.sleep(init_retry_delay)
-                    init_retry_delay = min(60.0, init_retry_delay * 2.0)
+                    init_retry_delay = min(300.0, init_retry_delay * 2.0)
                     continue
                 
-                init_retry_delay = 5.0
+                init_retry_delay = 15.0
+                self._failed_starts = 0
                 
                 self._health_task    = asyncio.create_task(self._health_monitor())
                 self._dom_watchdog_task = asyncio.create_task(self._poll_dom_payouts_watchdog())
@@ -2802,6 +3306,15 @@ class AviatorScraper:
                 
                 self._player_task    = asyncio.create_task(self._monitor_player_count())
                 self._total_win_task = asyncio.create_task(self._monitor_total_win())
+
+                if CFG.get("idle_behavior_enabled", True):
+                    self.idle_behavior = IdleBehavior(
+                        page_provider=lambda: self.page,
+                        is_busy_cb=lambda: not self._is_idle_for_maintenance(),
+                        rng=random.Random(self.session_id),
+                        micro_error_enabled=bool(CFG.get("micro_error_enabled", False)),
+                    )
+                    self.idle_behavior.start()
 
                 if hasattr(self, "betting_manager") and self.betting_manager:
                     try:
@@ -2815,7 +3328,16 @@ class AviatorScraper:
                 
                 while self._running:
                     await asyncio.sleep(1.0)
-                break
+                    if self._session_reset_due() and self._is_idle_for_maintenance():
+                        break
+                if not self._running:
+                    break
+                logger.info("Scheduled session reset: restarting the browser between rounds.")
+                await self._cleanup()
+                if not _acquire_instance_lock(self._instance_lock_path):
+                    break
+                fresh_start = True
+                continue
             except KeyboardInterrupt:
                 print("\n⛔ Scraper halted cleanly via keyboard interrupt.")
                 self._running = False
@@ -2826,7 +3348,7 @@ class AviatorScraper:
                 fresh_start = False
                 logger.warning("Scraper loop recovery will retry in %.0fs.", init_retry_delay)
                 await asyncio.sleep(init_retry_delay)
-                init_retry_delay = min(60.0, init_retry_delay * 2.0)
+                init_retry_delay = min(300.0, init_retry_delay * 2.0)
                 continue
         await self._cleanup()
 
