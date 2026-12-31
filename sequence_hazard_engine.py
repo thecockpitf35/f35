@@ -23,7 +23,7 @@ Levels:
 from __future__ import annotations
 
 import math
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 class SequenceHazardEngine:
@@ -49,7 +49,7 @@ class SequenceHazardEngine:
             "recommended_action": "CONTINUE",
         }
 
-    def record_outcome(self, crash_val: float) -> Dict[str, Any]:
+    def record_outcome(self, crash_val: float, *, round_no: Optional[int] = None) -> Dict[str, Any]:
         """
         Ingest one settled crash multiplier (called every round from BettingManager).
 
@@ -89,6 +89,8 @@ class SequenceHazardEngine:
             "rounds_seen": int(self._rounds_seen),
             "recommended_action": "MONITOR" if self.level != "NORMAL" else "CONTINUE",
         }
+        if round_no is not None:
+            snap["round_no"] = int(round_no)
         self._last = dict(snap)
         return snap
 
@@ -112,6 +114,8 @@ class SequenceHazardEngine:
         base_unit: float = 1.0,
         max_allowed_steps: int = 10,
         target_T: int = 5,
+        *,
+        round_no: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Full capital-aware hazard for CRA / BM.
@@ -190,5 +194,7 @@ class SequenceHazardEngine:
             "near_t": bool(near_t),
             "recommended_action": action,
         }
+        if round_no is not None:
+            out["round_no"] = int(round_no)
         self._last = dict(out)
         return out

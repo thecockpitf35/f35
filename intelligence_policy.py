@@ -746,3 +746,407 @@ def live_execution_gate(
     return True, "live_gate_passed", meta
 
 
+ENTRY_WINDOW_POLICY_VERSION = "EW-1.0.0"
+
+
+def _simple_ema_series(values: List[float], span: int) -> List[float]:
+    if not values:
+        return []
+    alpha = 2.0 / (float(max(1, span)) + 1.0)
+    out = [float(values[0])]
+    for v in values[1:]:
+        out.append(alpha * float(v) + (1.0 - alpha) * out[-1])
+    return out
+
+
+def compute_researched_feature_digest(
+    crashes: List[float],
+    *,
+    w: int = 20,
+    clip_cap: float = 10.0,
+    h2_window: int = 20,
+    boxcar_status: Optional[Mapping[str, Any]] = None,
+    round_no: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Strictly causal digest of F35's existing researched entry/regime features
+    aligned with ma_wave_study.py, triangle_acd.py, and boxcar_recovery_engine.py.
+    Uses ONLY crashes[0..end] (zero lookahead). Read-only advisory telemetry.
+    """
+    clean: List[float] = []
+    for x in crashes or []:
+        try:
+            fx = float(x)
+            if math.isfinite(fx) and fx >= 1.0:
+                clean.append(fx)
+        except (TypeError, ValueError):
+            continue
+
+    n = len(clean)
+    if n == 0:
+        return {
+            "round_no": round_no,
+            "samples": 0,
+            "ready": False,
+            "boxcar": dict(boxcar_status) if isinstance(boxcar_status, Mapping) else None,
+        }
+
+    w_eff = max(2, int(w))
+    h2_w = max(4, int(h2_window))
+    cap = max(2.0, float(clip_cap))
+    log2_s = [math.log2(x) for x in clean]
+    clip_s = [min(x, cap) for x in clean]
+
+    # MA(W) raw vs clipped vs log2 + one-step causal slopes
+    tail_now = clean[-w_eff:]
+    tail_prev = clean[-(w_eff + 1) : -1] if n > w_eff else clean[:-1]
+    clip_now = clip_s[-w_eff:]
+    clip_prev = clip_s[-(w_eff + 1) : -1] if n > w_eff else clip_s[:-1]
+    log2_now = log2_s[-w_eff:]
+    log2_prev = log2_s[-(w_eff + 1) : -1] if n > w_eff else log2_s[:-1]
+
+    ma_raw = sum(tail_now) / len(tail_now)
+    ma_raw_prev = (sum(tail_prev) / len(tail_prev)) if tail_prev else ma_raw
+    ma_clip = sum(clip_now) / len(clip_now)
+    ma_clip_prev = (sum(clip_prev) / len(clip_prev)) if clip_prev else ma_clip
+    ma_log2 = sum(log2_now) / len(log2_now)
+    ma_log2_prev = (sum(log2_prev) / len(log2_prev)) if log2_prev else ma_log2
+
+    ma_raw_slope = ma_raw - ma_raw_prev
+    ma_clip_slope = ma_clip - ma_clip_prev
+    ma_log2_slope = ma_log2 - ma_log2_prev
+    ma20_below_2x = bool(ma_raw < 2.0)
+    log2_submerged = bool(ma_log2 < math.log2(2.0))
+    plateau_divergence = bool(n >= min(10, w_eff) and ma_raw > 2.0 and (ma_log2 <= math.log2(2.0) + 0.05 or ma_clip <= 2.0))
+
+    # Fast/slow EMA on log2(crash) matching ma_wave_study.compute_backbone_bundle
+    ema_fast_s = _simple_ema_series(log2_s, max(4, w_eff // 2))
+    ema_slow_s = _simple_ema_series(log2_s, max(w_eff, 2 * w_eff))
+    ef = ema_fast_s[-1]
+    es = ema_slow_s[-1]
+    ef_prev = ema_fast_s[-2] if n >= 2 else ef
+    es_prev = ema_slow_s[-2] if n >= 2 else es
+    spread = ef - es
+    spread_prev = ef_prev - es_prev
+    if spread_prev <= 0.0 and spread > 0.0:
+        ema_cross = "BULL_CROSS"
+    elif spread_prev >= 0.0 and spread < 0.0:
+        ema_cross = "BEAR_CROSS"
+    elif spread > 0.0:
+        ema_cross = "BULL"
+    elif spread < 0.0:
+        ema_cross = "BEAR"
+    else:
+        ema_cross = "NEUTRAL"
+
+    # Submerged turn-up & backbone recovery
+    submerged_turn_up = bool(n >= 4 and log2_submerged and ma_log2_slope > 0.0)
+    backbone_recovery = bool(submerged_turn_up and spread >= spread_prev)
+
+    # Cold/hot streaks & shock cluster (<= 1.20x)
+    cold_streak = 0
+    for x in reversed(clean):
+        if x < 2.0:
+            cold_streak += 1
+        else:
+            break
+    hot_streak = 0
+    for x in reversed(clean):
+        if x >= 2.0:
+            hot_streak += 1
+        else:
+            break
+    shock_streak = 0
+    for x in reversed(clean):
+        if x <= 1.20:
+            shock_streak += 1
+        else:
+            break
+    recent_hot_window = clean[-min(10, n) :]
+    hot_count_recent = sum(1 for x in recent_hot_window if x >= 2.0)
+
+    # H2 (>= 2.0x hit rate) & causal compression/decay from local rolling peak
+    hits2 = [1.0 if x >= 2.0 else 0.0 for x in clean]
+    h2_rates: List[float] = []
+    if n >= h2_w:
+        # Compute trailing rolling rates over last h2_w windows to detect local peak decay
+        start_idx = max(h2_w - 1, n - h2_w)
+        for i in range(start_idx, n):
+            seg_i = hits2[i - h2_w + 1 : i + 1]
+            h2_rates.append(sum(seg_i) / float(h2_w))
+    else:
+        h2_rates.append(sum(hits2) / float(n))
+    h2_rate_recent = h2_rates[-1]
+    h2_peak_recent = max(h2_rates)
+    h2_decay_from_peak = max(0.0, h2_peak_recent - h2_rate_recent)
+
+    boxcar_summary = None
+    if isinstance(boxcar_status, Mapping):
+        act = boxcar_status.get("active_plateau") if isinstance(boxcar_status.get("active_plateau"), Mapping) else None
+        boxcar_summary = {
+            "in_plateau": bool(boxcar_status.get("in_plateau", False)),
+            "plateau_duration": int(act.get("duration_rounds", 0) or 0) if act else 0,
+            "plateau_median": act.get("median_level") if act else None,
+            "pending_recovery_count": int(boxcar_status.get("pending_recovery_count", 0) or 0),
+            "right_censored_non_recoveries": int(boxcar_status.get("right_censored_non_recoveries", 0) or 0),
+            "median_recovery_rounds": boxcar_status.get("median_recovery_rounds"),
+            "betting_permission": False,
+        }
+
+    return {
+        "round_no": round_no,
+        "samples": n,
+        "ready": n >= min(10, w_eff),
+        "ma20_raw": round(ma_raw, 4),
+        "ma20_clipped": round(ma_clip, 4),
+        "ma20_log2": round(ma_log2, 4),
+        "ma20_slope_raw": round(ma_raw_slope, 4),
+        "ma20_slope_clipped": round(ma_clip_slope, 4),
+        "ma20_log2_slope": round(ma_log2_slope, 4),
+        "ma20_below_2x": ma20_below_2x,
+        "ma20_plateau_divergence": plateau_divergence,
+        "ema_fast_log2": round(ef, 4),
+        "ema_slow_log2": round(es, 4),
+        "ema_spread_log2": round(spread, 4),
+        "ema_cross": ema_cross,
+        "submerged_turn_up": submerged_turn_up,
+        "backbone_recovery": backbone_recovery,
+        "cold_streak": cold_streak,
+        "hot_streak": hot_streak,
+        "hot_count_recent": hot_count_recent,
+        "shock_streak": shock_streak,
+        "shock_cluster_2plus": shock_streak >= 2,
+        "h2_rate_recent": round(h2_rate_recent, 4),
+        "h2_peak_recent": round(h2_peak_recent, 4),
+        "h2_decay_from_peak": round(h2_decay_from_peak, 4),
+        "boxcar": boxcar_summary,
+    }
+
+
+def martingale_ladder_cost(
+    base_stake: float,
+    steps: int,
+    *,
+    target_multiplier: float = 2.0,
+) -> Tuple[float, float]:
+    """
+    Compute cumulative stake cost and step growth factor for a recovery ladder.
+    For target_multiplier == 2.0, step factor is 2.0x.
+    For adverse sub-2.0x targets (e.g. 1.80x), net profit per win is (t - 1),
+    so break-even escalation factor is t / (t - 1) > 2.0x, compounding faster!
+    """
+    u = max(0.0, float(base_stake))
+    m = max(1, int(steps))
+    t = max(1.05, float(target_multiplier))
+    factor = t / (t - 1.0)
+    total = 0.0
+    cur = u
+    for _ in range(m):
+        total += cur
+        cur *= factor
+    return round(total, 4), round(factor, 4)
+
+
+@dataclass
+class EntryWindowState:
+    window_id: str = ""
+    policy_version: str = ENTRY_WINDOW_POLICY_VERSION
+    status: str = "IDLE"  # IDLE | OPEN | CLOSED
+    bet_index: int = 0
+    max_bets: int = 3
+    started_round: Optional[int] = None
+    last_round: Optional[int] = None
+    cumulative_exposure: float = 0.0
+    consecutive_losses: int = 0
+    entry_score_anchor: Optional[float] = None
+    end_reason: str = ""
+    rationale: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "window_id": self.window_id,
+            "policy_version": self.policy_version,
+            "status": self.status,
+            "bet_index": int(self.bet_index),
+            "max_bets": int(self.max_bets),
+            "started_round": self.started_round,
+            "last_round": self.last_round,
+            "cumulative_exposure": round(float(self.cumulative_exposure), 2),
+            "consecutive_losses": int(self.consecutive_losses),
+            "entry_score_anchor": (
+                round(float(self.entry_score_anchor), 4)
+                if self.entry_score_anchor is not None
+                else None
+            ),
+            "end_reason": self.end_reason,
+            "rationale": self.rationale,
+        }
+
+
+class EntryWindowPolicy:
+    """
+    Bounded candidate entry-window policy (1–5 bets max).
+    Reassesses eligibility, deterioration, hard vetoes, loss/drawdown/exposure
+    caps, and sub-2x martingale feasibility before every candidate bet.
+    Advisory/gating helper: never bypasses CRA, shadow isolation, or execution gates.
+    """
+
+    def __init__(self, config: Optional[Mapping[str, Any]] = None) -> None:
+        cfg = dict(config or {})
+        self.policy_version = ENTRY_WINDOW_POLICY_VERSION
+        self.enabled = bool(cfg.get("enabled", False))
+        self.shadow_mode = bool(cfg.get("shadow_mode", True))
+        _raw_max_bets = cfg.get("max_bets", 3)
+        self.max_bets = max(1, min(5, 3 if _raw_max_bets is None else int(_raw_max_bets)))
+        _raw_max_rounds = cfg.get("max_window_rounds", 6)
+        self.max_window_rounds = max(self.max_bets, 6 if _raw_max_rounds is None else int(_raw_max_rounds))
+        _raw_max_losses = cfg.get("max_consecutive_losses", 3)
+        self.max_consecutive_losses = max(1, 3 if _raw_max_losses is None else int(_raw_max_losses))
+        _raw_exp = cfg.get("max_exposure_frac", 0.35)
+        self.max_exposure_frac = max(0.05, min(1.0, 0.35 if _raw_exp is None else float(_raw_exp)))
+        _raw_dd = cfg.get("max_drawdown_frac", 0.35)
+        self.max_drawdown_frac = max(0.05, min(0.95, 0.35 if _raw_dd is None else float(_raw_dd)))
+        _raw_det = cfg.get("max_score_deterioration", 0.30)
+        self.max_score_deterioration = max(0.05, 0.30 if _raw_det is None else float(_raw_det))
+        _raw_res = cfg.get("reserve_floor_kes", 5.0)
+        self.reserve_floor_kes = max(0.0, 5.0 if _raw_res is None else float(_raw_res))
+        self._seq = 0
+        self.state = EntryWindowState(max_bets=self.max_bets)
+
+    def _close(self, reason: str, rationale: str) -> None:
+        self.state.status = "CLOSED"
+        self.state.end_reason = reason
+        self.state.rationale = rationale
+
+    def _open_new(self, round_no: int, score: float) -> None:
+        self._seq += 1
+        self.state = EntryWindowState(
+            window_id=f"EW-{round_no}-{self._seq}",
+            policy_version=self.policy_version,
+            status="OPEN",
+            bet_index=0,
+            max_bets=self.max_bets,
+            started_round=int(round_no),
+            last_round=int(round_no),
+            cumulative_exposure=0.0,
+            consecutive_losses=0,
+            entry_score_anchor=float(score),
+            end_reason="",
+            rationale="window_opened",
+        )
+
+    def assess(
+        self,
+        *,
+        round_no: int,
+        proposed_stake: float,
+        balance: float,
+        drawdown_pct: float = 0.0,
+        fusion_score: float = 0.0,
+        hard_veto: bool = False,
+        veto_reason: str = "",
+        cra_allow_new_sequence: bool = True,
+        shock_cluster: bool = False,
+        ladder_steps: int = 1,
+        target_multiplier: float = 2.0,
+        has_candidate_signal: bool = False,
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Reassess whether the next candidate bet (1..max_bets) is allowed."""
+        bal = max(0.0, float(balance or 0.0))
+        stake = max(0.0, float(proposed_stake or 0.0))
+        spendable = max(0.0, bal - self.reserve_floor_kes)
+        score = float(fusion_score or 0.0) if math.isfinite(float(fusion_score or 0.0)) else 0.0
+        dd = max(0.0, float(drawdown_pct or 0.0))
+
+        # Hard veto / CRA / survival checks ALWAYS outrank positive signal or active window
+        if hard_veto:
+            if self.state.status == "OPEN":
+                self._close("HARD_VETO", veto_reason or "hard_veto")
+            return False, f"HARD_VETO:{veto_reason or 'fusion_or_risk_veto'}", self.state.to_dict()
+        if not cra_allow_new_sequence and self.state.bet_index == 0:
+            if self.state.status == "OPEN":
+                self._close("CRA_BLOCKED", "cra_denied_new_sequence")
+            return False, "CRA_DENIED_NEW_SEQUENCE", self.state.to_dict()
+        if dd >= self.max_drawdown_frac:
+            if self.state.status == "OPEN":
+                self._close("MAX_DRAWDOWN", f"dd={dd:.3f}>={self.max_drawdown_frac:.3f}")
+            return False, f"MAX_DRAWDOWN:{dd:.3f}", self.state.to_dict()
+        if shock_cluster:
+            if self.state.status == "OPEN":
+                self._close("SHOCK_CLUSTER", "consecutive_shocks_le_1.20x")
+            return False, "SHOCK_CLUSTER_BLOCK", self.state.to_dict()
+
+        if self.state.status == "OPEN":
+            if self.state.bet_index >= self.max_bets:
+                self._close("BET_LIMIT", f"reached_max_bets={self.max_bets}")
+                return False, f"WINDOW_BET_LIMIT:{self.max_bets}", self.state.to_dict()
+            if self.state.started_round is not None and (int(round_no) - int(self.state.started_round)) >= self.max_window_rounds:
+                self._close("DURATION_LIMIT", f"exceeded_rounds={self.max_window_rounds}")
+                return False, f"WINDOW_DURATION_LIMIT:{self.max_window_rounds}", self.state.to_dict()
+            if self.state.consecutive_losses >= self.max_consecutive_losses:
+                self._close("CONSECUTIVE_LOSS_LIMIT", f"losses={self.state.consecutive_losses}")
+                return False, f"WINDOW_LOSS_LIMIT:{self.state.consecutive_losses}", self.state.to_dict()
+            if (
+                self.state.entry_score_anchor is not None
+                and score < (self.state.entry_score_anchor - self.max_score_deterioration)
+            ):
+                self._close(
+                    "EVIDENCE_DETERIORATION",
+                    f"score={score:.3f}<anchor={self.state.entry_score_anchor:.3f}-{self.max_score_deterioration:.2f}",
+                )
+                return False, "WINDOW_EVIDENCE_DETERIORATION", self.state.to_dict()
+
+        if not has_candidate_signal:
+            return False, "NO_CANDIDATE_SIGNAL", self.state.to_dict()
+
+        # Exposure & adverse sub-2x martingale ladder feasibility check
+        max_exp = spendable * self.max_exposure_frac
+        if (self.state.cumulative_exposure + stake) > max_exp + 1e-9:
+            if self.state.status == "OPEN":
+                self._close("EXPOSURE_LIMIT", f"cum={self.state.cumulative_exposure + stake:.2f}>cap={max_exp:.2f}")
+            return False, f"WINDOW_EXPOSURE_LIMIT:{self.state.cumulative_exposure + stake:.2f}>{max_exp:.2f}", self.state.to_dict()
+
+        ladder_cost, growth_factor = martingale_ladder_cost(
+            stake,
+            max(1, int(ladder_steps)),
+            target_multiplier=target_multiplier,
+        )
+        if ladder_cost > spendable + 1e-9:
+            if self.state.status == "OPEN":
+                self._close("LADDER_INSOLVENT", f"cost={ladder_cost:.2f}>spendable={spendable:.2f}")
+            meta = self.state.to_dict()
+            meta["ladder_cost"] = ladder_cost
+            meta["growth_factor"] = growth_factor
+            return False, f"SUB2X_LADDER_INSOLVENT:{ladder_cost:.2f}>{spendable:.2f}(factor={growth_factor:.2f}x)", meta
+
+        if self.state.status != "OPEN":
+            self._open_new(round_no, score)
+
+        next_idx = self.state.bet_index + 1
+        meta = self.state.to_dict()
+        meta["candidate_bet_index"] = next_idx
+        meta["ladder_cost"] = ladder_cost
+        meta["growth_factor"] = growth_factor
+        return True, f"ALLOW_WINDOW_BET_{next_idx}_OF_{self.max_bets}", meta
+
+    def record_entry(self, *, round_no: int, stake: float) -> None:
+        if self.state.status == "OPEN":
+            self.state.bet_index = min(self.max_bets, self.state.bet_index + 1)
+            self.state.last_round = int(round_no)
+            self.state.cumulative_exposure = round(self.state.cumulative_exposure + max(0.0, float(stake or 0.0)), 4)
+
+    def record_settlement(self, *, won: bool, round_no: int) -> None:
+        if self.state.status != "OPEN":
+            return
+        self.state.last_round = int(round_no)
+        if won:
+            self._close("WIN_COMPLETED", f"settled_win_at_bet_{self.state.bet_index}")
+        else:
+            self.state.consecutive_losses += 1
+            if self.state.consecutive_losses >= self.max_consecutive_losses:
+                self._close("CONSECUTIVE_LOSS_LIMIT", f"losses={self.state.consecutive_losses}")
+            elif self.state.bet_index >= self.max_bets:
+                self._close("BET_LIMIT", f"reached_max_bets={self.max_bets}")
+
+
+

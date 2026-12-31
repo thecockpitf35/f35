@@ -189,6 +189,75 @@ class ModuleEvidence:
         return d
 
 
+CORRELATION_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "interarrival_overdue": ("A11_GAP_OVERDUE", "A12_MARKOV", "A13_TAIL_RENEWAL"),
+    "risk_stress": ("A4_HAZARD", "A5_TRAJECTORY", "A7_OVERLOAD"),
+    "adaptive_ml": ("A1_SPELL", "A3_NRO"),
+}
+
+
+def _module_correlation_group(module_id: str) -> str:
+    for group_name, members in CORRELATION_GROUPS.items():
+        if module_id in members:
+            return group_name
+    return "ungrouped"
+
+
+def _apply_correlation_group_caps(
+    weights: Dict[str, float],
+    group_caps: Dict[str, float],
+) -> Tuple[Dict[str, float], bool]:
+    """
+    Cap total normalized weight per correlation family and redistribute any excess
+    proportionally across uncapped eligible families. Preserves sum == 1.0.
+    No-op when group_caps is empty or no group exceeds its cap.
+    """
+    if not weights or not group_caps:
+        return dict(weights), False
+    total = sum(max(0.0, v) for v in weights.values())
+    if total <= 1e-12:
+        return dict(weights), False
+    cur = {k: max(0.0, v) / total for k, v in weights.items()}
+
+    groups: Dict[str, List[str]] = {}
+    for mid in cur:
+        groups.setdefault(_module_correlation_group(mid), []).append(mid)
+
+    capped_groups = set()
+    changed = False
+    for _ in range(len(groups) + 2):
+        excess = 0.0
+        new_cap = False
+        for gname, members in groups.items():
+            if gname in capped_groups or gname not in group_caps:
+                continue
+            cap = float(group_caps[gname])
+            g_sum = sum(cur[m] for m in members)
+            if cap > 0.0 and g_sum > cap + 1e-9:
+                scale = cap / g_sum
+                for m in members:
+                    cur[m] *= scale
+                excess += (g_sum - cap)
+                capped_groups.add(gname)
+                new_cap = True
+                changed = True
+        if not new_cap or excess <= 1e-12:
+            break
+        free_members = [m for g, ms in groups.items() if g not in capped_groups for m in ms]
+        free_sum = sum(cur[m] for m in free_members)
+        if not free_members or free_sum <= 1e-12:
+            break
+        for m in free_members:
+            cur[m] += excess * (cur[m] / free_sum)
+
+    if not changed:
+        return dict(weights), False
+    renorm = sum(cur.values())
+    if renorm > 1e-12:
+        cur = {k: v / renorm for k, v in cur.items()}
+    return cur, True
+
+
 @dataclass
 class FusionResult:
     action_score: float
@@ -218,6 +287,15 @@ class FusionResult:
     policy_version: str = POLICY_VERSION
     operating_mode: str = "SHADOW"
     watermarks: Dict[str, Optional[int]] = field(default_factory=dict)
+    supporting_modules: List[str] = field(default_factory=list)
+    conflicting_modules: List[str] = field(default_factory=list)
+    neutral_modules: List[str] = field(default_factory=list)
+    agreement_ratio: float = 1.0
+    disagreement_score: float = 0.0
+    conflict_damping_applied: bool = False
+    correlation_group_weights: Dict[str, float] = field(default_factory=dict)
+    correlation_damping_applied: bool = False
+    veto_sources: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -227,11 +305,20 @@ class FusionResult:
             "contributions": list(self.contributions),
             "veto": self.veto,
             "veto_reason": self.veto_reason,
+            "veto_sources": list(self.veto_sources),
             "weights_used": dict(self.weights_used),
             "normalized_base_weights": dict(self.normalized_base_weights),
             "configured_modules": list(self.configured_modules),
             "eligible_modules": list(self.eligible_modules),
             "contributing_modules": list(self.contributing_modules),
+            "supporting_modules": list(self.supporting_modules),
+            "conflicting_modules": list(self.conflicting_modules),
+            "neutral_modules": list(self.neutral_modules),
+            "agreement_ratio": round(self.agreement_ratio, 4),
+            "disagreement_score": round(self.disagreement_score, 4),
+            "conflict_damping_applied": bool(self.conflict_damping_applied),
+            "correlation_group_weights": dict(self.correlation_group_weights),
+            "correlation_damping_applied": bool(self.correlation_damping_applied),
             "timestamp": self.timestamp,
             "shadow_mode": bool(self.shadow_mode),
             "enabled": not bool(self.shadow_mode),
@@ -266,6 +353,15 @@ class ModuleFusion:
         self.weights_path = str(cfg.get("weights_path") or WEIGHTS_PATH)
         self.max_persisted_weight = float(cfg.get("max_persisted_weight", 0.40))
         self.max_markov_weight = float(cfg.get("max_markov_weight", 0.12))
+        self.weight_floor: Dict[str, float] = {}
+        for _fk, _fv in (cfg.get("weight_floor") or {}).items():
+            if _is_valid_number(_fv) and float(_fv) >= 0.0:
+                self.weight_floor[str(_fk)] = float(_fv)
+        self.correlation_group_caps: Dict[str, float] = {}
+        for _gk, _gv in (cfg.get("correlation_group_caps") or {}).items():
+            if _is_valid_number(_gv) and 0.0 < float(_gv) <= 1.0:
+                self.correlation_group_caps[str(_gk)] = float(_gv)
+        self.conflict_damping_factor = max(0.0, min(0.75, float(cfg.get("conflict_damping_factor", 0.0) or 0.0)))
         self.policy_version = POLICY_VERSION
 
         self.registry_errors: List[str] = []
@@ -488,16 +584,27 @@ class ModuleFusion:
         operating_mode = "DISABLED" if not self.enabled else ("SHADOW" if self.shadow_mode else "ACTIVE")
         manifest: Dict[str, Any] = {
             "accepted": [],
+            "excluded": [],
             "missing": [],
             "stale": [],
             "rejected": [],
             "shadow_only": [],
             "disabled": [],
             "configured_modules": list(self.configured_modules),
+            "configured_weights": {k: round(float(v), 6) for k, v in sorted(self.weights.items()) if _is_valid_number(v)},
             "eligible_modules": [],
             "contributing_modules": [],
             "normalized_base_weights": {},
             "confidence_adjusted_weights": {},
+            "correlation_group_weights": {},
+            "correlation_damping_applied": False,
+            "supporting_modules": [],
+            "conflicting_modules": [],
+            "neutral_modules": [],
+            "agreement_ratio": 1.0,
+            "disagreement_score": 0.0,
+            "conflict_damping_applied": False,
+            "veto_sources": [],
             "critical_missing": [],
             "decision_eligible": False,
             "effective_config_hash": self.effective_config_hash,
@@ -682,9 +789,11 @@ class ModuleFusion:
             score = max(-1.0, min(1.0, raw_s))
             conf = max(0.0, min(1.0, raw_c))
             if conf < self.min_confidence and abs(score) < 0.05:
-                manifest["accepted"].append({
+                manifest["excluded"].append({
                     "module_id": mid,
                     "round_no": ev.round_no,
+                    "score": round(score, 4),
+                    "confidence": round(conf, 4),
                     "reason": "below_min_confidence_neutral",
                 })
                 continue
@@ -693,6 +802,12 @@ class ModuleFusion:
 
         # ---------------- Stage 2: Exact Eligible-Set Normalization ----------------
         norm_base_weights = self._eligible_weights(eligible_candidates.keys())
+        correlation_damping_applied = False
+        if self.correlation_group_caps and norm_base_weights:
+            norm_base_weights, correlation_damping_applied = _apply_correlation_group_caps(
+                norm_base_weights,
+                self.correlation_group_caps,
+            )
         eligible_modules = sorted(eligible_candidates.keys())
         contributing_modules = sorted(norm_base_weights.keys())
 
@@ -708,15 +823,35 @@ class ModuleFusion:
         )
 
         weighted_sum = 0.0
+        supporting_modules: List[str] = []
+        conflicting_modules: List[str] = []
+        neutral_modules: List[str] = []
+        pos_mass = 0.0
+        neg_mass = 0.0
+        veto_sources: List[str] = []
+        corr_group_weights: Dict[str, float] = {}
+
         for mid in contributing_modules:
             ev, score, conf, spec = eligible_candidates[mid]
             nbw = norm_base_weights[mid]
             caw = conf_adj_weights[mid]
             contrib_val = score * caw
             weighted_sum += contrib_val
+            grp = _module_correlation_group(mid)
+            corr_group_weights[grp] = round(corr_group_weights.get(grp, 0.0) + caw, 6)
+
+            if score >= 0.05:
+                supporting_modules.append(mid)
+                pos_mass += abs(contrib_val)
+            elif score <= -0.05:
+                conflicting_modules.append(mid)
+                neg_mass += abs(contrib_val)
+            else:
+                neutral_modules.append(mid)
 
             contribs.append({
                 "module_id": mid,
+                "correlation_group": grp,
                 "score": round(score, 4),
                 "confidence": round(conf, 4),
                 "normalized_base_weight": round(nbw, 6),
@@ -730,6 +865,7 @@ class ModuleFusion:
             })
             manifest["accepted"].append({
                 "module_id": mid,
+                "correlation_group": grp,
                 "round_no": ev.round_no,
                 "score": round(score, 4),
                 "confidence": round(conf, 4),
@@ -740,10 +876,12 @@ class ModuleFusion:
             if ev.reason:
                 reasons.append(ev.reason)
 
-            # Hard veto from hazard / overload style modules
+            # Hard veto supremacy from hazard / overload style modules
             if mid in ("A4_HAZARD", "A7_OVERLOAD") and score <= -0.75 and conf >= 0.4:
                 veto = True
-                veto_reason = ev.reason or f"{mid} hard veto"
+                veto_sources.append(f"{mid}:{ev.reason or 'hard_veto'}")
+                if not veto_reason:
+                    veto_reason = ev.reason or f"{mid} hard veto"
 
         # Record missing / unwired canonical & configured modules explicitly in manifest
         all_tracked = set(self.configured_modules) | set(CANONICAL_EVIDENCE_SCHEMA.keys())
@@ -768,7 +906,21 @@ class ModuleFusion:
         )
         critical_missing = len(critical_missing_modules) > 0
 
+        # Contradiction / disagreement diagnostics
+        total_dir_mass = pos_mass + neg_mass
+        if total_dir_mass > 1e-9:
+            disagreement_score = max(0.0, min(1.0, (2.0 * min(pos_mass, neg_mass)) / total_dir_mass))
+            agreement_ratio = max(pos_mass, neg_mass) / total_dir_mass
+        else:
+            disagreement_score = 0.0
+            agreement_ratio = 1.0
+
         action_score = weighted_sum if conf_adj_weights else 0.0
+        conflict_damping_applied = False
+        if self.conflict_damping_factor > 0.0 and disagreement_score > 0.0 and not veto:
+            damp_mult = max(0.25, 1.0 - self.conflict_damping_factor * disagreement_score)
+            action_score *= damp_mult
+            conflict_damping_applied = True
         action_score = max(-1.0, min(1.0, action_score))
         p_hat = _sigmoid(action_score * 2.2)  # Uncalibrated heuristic stretch — NOT proven P(>=2x)
 
@@ -780,13 +932,17 @@ class ModuleFusion:
 
         if require_critical and critical_missing:
             veto = True
+            _cm_tag = f"missing_critical_evidence:{','.join(critical_missing_modules)}"
+            veto_sources.append(_cm_tag)
             if not veto_reason:
-                veto_reason = f"missing_critical_evidence:{','.join(critical_missing_modules)}"
+                veto_reason = _cm_tag
 
         if action_score <= self.veto_score:
             veto = True
+            _vs_tag = f"fused action_score={action_score:.3f} <= veto_threshold={self.veto_score}"
+            veto_sources.append(_vs_tag)
             if not veto_reason:
-                veto_reason = f"fused action_score={action_score:.3f} <= veto_threshold={self.veto_score}"
+                veto_reason = _vs_tag
 
         if not reasons:
             reasons.append("[FUSION] neutral / insufficient evidence")
@@ -798,6 +954,15 @@ class ModuleFusion:
         manifest["contributing_modules"] = contributing_modules
         manifest["normalized_base_weights"] = norm_base_rounded
         manifest["confidence_adjusted_weights"] = conf_adj_rounded
+        manifest["correlation_group_weights"] = corr_group_weights
+        manifest["correlation_damping_applied"] = correlation_damping_applied
+        manifest["supporting_modules"] = supporting_modules
+        manifest["conflicting_modules"] = conflicting_modules
+        manifest["neutral_modules"] = neutral_modules
+        manifest["agreement_ratio"] = round(agreement_ratio, 4)
+        manifest["disagreement_score"] = round(disagreement_score, 4)
+        manifest["conflict_damping_applied"] = conflict_damping_applied
+        manifest["veto_sources"] = veto_sources
         manifest["critical_missing"] = critical_missing_modules
         manifest["decision_eligible"] = decision_eligible
         manifest["watermarks"] = watermarks
@@ -830,6 +995,15 @@ class ModuleFusion:
             policy_version=self.policy_version,
             operating_mode=operating_mode,
             watermarks=watermarks,
+            supporting_modules=supporting_modules,
+            conflicting_modules=conflicting_modules,
+            neutral_modules=neutral_modules,
+            agreement_ratio=agreement_ratio,
+            disagreement_score=disagreement_score,
+            conflict_damping_applied=conflict_damping_applied,
+            correlation_group_weights=corr_group_weights,
+            correlation_damping_applied=correlation_damping_applied,
+            veto_sources=veto_sources,
         )
         self.last_result = res
         if self.shadow_mode:
@@ -942,9 +1116,10 @@ class ModuleFusion:
     @staticmethod
     def evidence_from_overload(overload: Dict[str, Any]) -> ModuleEvidence:
         score = 0.0
-        thr = float(overload.get("threshold", 0.85) or 0.85)
-        val = float(overload.get("score", overload.get("overload", 0.0)) or 0.0)
-        cluster = bool(overload.get("cluster", False))
+        th_map = overload.get("thresholds") if isinstance(overload.get("thresholds"), dict) else {}
+        thr = float(overload.get("threshold", th_map.get("surprise", 0.85)) or 0.85)
+        val = float(overload.get("score", overload.get("overload", overload.get("combined_score", 0.0))) or 0.0)
+        cluster = bool(overload.get("cluster", overload.get("is_overloaded", False)))
         if val >= thr or cluster:
             score = -0.8
         elif val >= thr * 0.75:
@@ -980,6 +1155,7 @@ class ModuleFusion:
         *,
         overdue_soft: float = 1.5,
         overdue_strong: float = 2.5,
+        round_no: Optional[int] = None,
     ) -> ModuleEvidence:
         """
         Soft Live/Expected flags for cold classes 5–8 and hot class 2.
@@ -1020,12 +1196,14 @@ class ModuleFusion:
             score = -0.08
             conf = 0.25
 
+        wm = int(round_no) if round_no is not None else ModuleFusion._extract_watermark(live_expected)
         return ModuleEvidence(
             module_id="A11_GAP_OVERDUE",
             score=score,
             confidence=conf,
             reason=f"[A11] gap L/E max={max_ratio:.2f}x tag={best_tag or 'none'}",
             tags=[best_tag] if best_tag else ["GAP_NEUTRAL"],
+            round_no=wm,
             extra={"live_expected": live_expected, "max_ratio": max_ratio},
         )
 
@@ -1035,6 +1213,7 @@ class ModuleFusion:
         p_next1: float,
         *,
         threshold: float = 0.52,
+        round_no: Optional[int] = None,
     ) -> ModuleEvidence:
         """
         Soft Markov prior: after short cold, P(next streak length=1) ~55%.
@@ -1058,13 +1237,20 @@ class ModuleFusion:
             confidence=conf,
             reason=f"[A12] markov cold={c} P(next=1)={p:.3f}",
             tags=[f"COLD{c}"],
+            round_no=(int(round_no) if round_no is not None else None),
             extra={"p_next1": p, "current_cold": c, "size_hint": 1.0 if p >= threshold else 0.85},
         )
 
 
 
     @staticmethod
-    def evidence_from_tail_renewal(packet: Dict[str, Any], z_soft: float = 1.0, z_strong: float = 1.75) -> "ModuleEvidence":
+    def evidence_from_tail_renewal(
+        packet: Dict[str, Any],
+        z_soft: float = 1.0,
+        z_strong: float = 1.75,
+        *,
+        round_no: Optional[int] = None,
+    ) -> "ModuleEvidence":
         """Soft score from high-mult inter-arrival z-scores. Never hard-veto."""
         try:
             zmax = float(packet.get("z_max", 0.0) or 0.0)
@@ -1088,12 +1274,14 @@ class ModuleFusion:
             score = -0.15
             conf = 0.35
             reason = f"tail_early z={zmax:.2f}"
+        wm = int(round_no) if round_no is not None else ModuleFusion._extract_watermark(packet)
         return ModuleEvidence(
             module_id="A13_TAIL_RENEWAL",
             score=float(score),
             confidence=float(conf),
             reason=reason,
             tags=["tail", "renewal", "soft"],
+            round_no=wm,
             extra={"z_max": zmax, "due": due, "theta": theta, "gap": gap},
         )
 
@@ -1135,12 +1323,14 @@ class GapMarkovTracker:
         self._transition_to_1: Dict[int, int] = {}  # cold_len -> times next was length 1
         self._transition_n: Dict[int, int] = {}
         self._prev_break_len: Optional[int] = None
+        self._last_round_no: Optional[int] = None
 
     def update(self, crash: float, round_no: int = 0) -> None:
         if not self.enabled:
             return
         self.n += 1
         idx = int(round_no) if round_no else self.n
+        self._last_round_no = int(round_no) if round_no else None
         try:
             cval = float(crash)
         except Exception:
@@ -1193,7 +1383,10 @@ class GapMarkovTracker:
                 "live_expected_ratio": round(ratio, 4),
                 "count": int(self.hot_counts.get(k, 0)),
             }
-        return {"cold": cold, "hot": hot, "n": self.n, "current_cold": self.current_cold}
+        pkt: Dict[str, Any] = {"cold": cold, "hot": hot, "n": self.n, "current_cold": self.current_cold}
+        if self._last_round_no is not None:
+            pkt["round_no"] = int(self._last_round_no)
+        return pkt
 
     def p_next1(self, cold_len: Optional[int] = None) -> float:
         c = int(cold_len if cold_len is not None else self.current_cold)
@@ -1203,20 +1396,23 @@ class GapMarkovTracker:
             return float(self._transition_to_1.get(c, 0)) / float(n)
         return float(DEFAULT_MARKOV_P_NEXT1.get(c, 0.50))
 
-    def as_evidences(self) -> List[ModuleEvidence]:
+    def as_evidences(self, *, round_no: Optional[int] = None) -> List[ModuleEvidence]:
         if not self.enabled:
             return []
+        wm = int(round_no) if round_no is not None else self._last_round_no
         pkt = self.live_expected_packet()
         evs = [
             ModuleFusion.evidence_from_gap_overdue(
                 pkt,
                 overdue_soft=self.overdue_soft,
                 overdue_strong=self.overdue_strong,
+                round_no=wm,
             ),
             ModuleFusion.evidence_from_markov(
                 self.current_cold,
                 self.p_next1(),
                 threshold=self.markov_p_thr,
+                round_no=wm,
             ),
         ]
         return evs
@@ -1253,12 +1449,14 @@ class TailRenewalTracker:
         self.last_idx: Dict[float, Optional[int]] = {t: None for t in self.thetas}
         self.gaps: Dict[float, List[float]] = {t: [] for t in self.thetas}
         self._last_packet: Dict[str, Any] = {}
+        self._last_round_no: Optional[int] = None
 
     def update(self, crash: float, round_no: int = 0) -> Dict[str, Any]:
         if not self.enabled:
             return {}
         self.n += 1
         idx = int(round_no) if round_no else self.n
+        self._last_round_no = int(round_no) if round_no else None
         try:
             cval = float(crash)
         except Exception:
@@ -1309,7 +1507,7 @@ class TailRenewalTracker:
                 if due_theta is None or zs[str(th)] > zs.get(str(due_theta), -999):
                     due_theta = th
                     due_gap = gaps.get(str(th))
-        pkt = {
+        pkt: Dict[str, Any] = {
             "z_max": float(z_max),
             "z_by_theta": zs,
             "gap_by_theta": gaps,
@@ -1320,14 +1518,19 @@ class TailRenewalTracker:
             "z_soft": self.z_soft,
             "z_strong": self.z_strong,
         }
+        if round_no:
+            pkt["round_no"] = int(round_no)
+        elif self._last_round_no is not None:
+            pkt["round_no"] = int(self._last_round_no)
         self._last_packet = pkt
         return pkt
 
-    def as_evidences(self) -> List[ModuleEvidence]:
+    def as_evidences(self, *, round_no: Optional[int] = None) -> List[ModuleEvidence]:
         if not self.enabled:
             return []
+        wm = int(round_no) if round_no is not None else self._last_round_no
         pkt = self._last_packet or self.packet()
-        return [ModuleFusion.evidence_from_tail_renewal(pkt, self.z_soft, self.z_strong)]
+        return [ModuleFusion.evidence_from_tail_renewal(pkt, self.z_soft, self.z_strong, round_no=wm)]
 
     def hunter_due(self, z_min: Optional[float] = None) -> bool:
         z_min = float(z_min if z_min is not None else self.z_soft)

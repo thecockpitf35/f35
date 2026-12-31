@@ -23,6 +23,11 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
+try:
+    from intelligence_policy import POLICY_VERSION
+except Exception:
+    POLICY_VERSION = "2.2.0"
+
 logger = logging.getLogger("OnlineCalibrator")
 
 STATE_PATH = "analysis_report/online_calibrator_state.json"
@@ -57,11 +62,14 @@ def _normalize_bounded_weights(
     weights: Dict[str, float],
     weight_min: float,
     weight_max: float,
+    *,
+    per_module_min: Optional[Dict[str, float]] = None,
+    per_module_max: Optional[Dict[str, float]] = None,
 ) -> Dict[str, float]:
     """
-    Project weights onto the simplex {w >= 0, sum(w) == 1} with box bounds
-    [weight_min, weight_max] when feasible. Falls back to simplex normalization
-    if box bounds make sum == 1 mathematically infeasible.
+    Project weights onto the simplex {w >= 0, sum(w) == 1} with global and
+    optional per-module box bounds [lo_i, hi_i] when feasible. Falls back to
+    simplex normalization if box bounds make sum == 1 mathematically infeasible.
     """
     clean: Dict[str, float] = {}
     for k, v in weights.items():
@@ -75,9 +83,29 @@ def _normalize_bounded_weights(
         return {}
 
     n = len(clean)
-    lo = max(0.0, float(weight_min))
-    hi = max(lo, float(weight_max))
-    feasible = (lo * n <= 1.0 + 1e-9) and (hi * n >= 1.0 - 1e-9)
+    lo_global = max(0.0, float(weight_min))
+    hi_global = max(lo_global, float(weight_max))
+    los: Dict[str, float] = {}
+    his: Dict[str, float] = {}
+    for k in clean:
+        lo_k = lo_global
+        if per_module_min and k in per_module_min:
+            try:
+                lo_k = max(lo_global, float(per_module_min[k]))
+            except (TypeError, ValueError):
+                pass
+        hi_k = hi_global
+        if per_module_max and k in per_module_max:
+            try:
+                hi_k = min(hi_global, float(per_module_max[k]))
+            except (TypeError, ValueError):
+                pass
+        if lo_k > hi_k:
+            hi_k = lo_k
+        los[k] = lo_k
+        his[k] = hi_k
+
+    feasible = (sum(los.values()) <= 1.0 + 1e-9) and (sum(his.values()) >= 1.0 - 1e-9)
     if not feasible:
         total = sum(clean.values())
         if total <= 0.0:
@@ -85,7 +113,7 @@ def _normalize_bounded_weights(
         return {k: v / total for k, v in clean.items()}
 
     # Water-filling / iterative clamp-and-renormalize over free coordinates
-    result = {k: max(lo, min(hi, v)) for k, v in clean.items()}
+    result = {k: max(los[k], min(his[k], v)) for k, v in clean.items()}
     total = sum(result.values())
     if total <= 0.0:
         return {k: 1.0 / n for k in clean}
@@ -95,10 +123,10 @@ def _normalize_bounded_weights(
         fixed: Dict[str, float] = {}
         free_keys: List[str] = []
         for k, v in result.items():
-            if v < lo - 1e-12:
-                fixed[k] = lo
-            elif v > hi + 1e-12:
-                fixed[k] = hi
+            if v < los[k] - 1e-12:
+                fixed[k] = los[k]
+            elif v > his[k] + 1e-12:
+                fixed[k] = his[k]
             else:
                 free_keys.append(k)
         if not free_keys and abs(sum(result.values()) - 1.0) <= 1e-9:
@@ -117,8 +145,7 @@ def _normalize_bounded_weights(
                 result[k] = max(0.0, result[k]) * scale
         for k, fv in fixed.items():
             result[k] = fv
-        # Check convergence
-        if all(lo - 1e-9 <= v <= hi + 1e-9 for v in result.values()) and abs(sum(result.values()) - 1.0) <= 1e-9:
+        if all(los[k] - 1e-9 <= v <= his[k] + 1e-9 for k, v in result.items()) and abs(sum(result.values()) - 1.0) <= 1e-9:
             break
 
     return {k: round(v, 8) for k, v in result.items()}
@@ -139,6 +166,15 @@ class OnlineCalibrator:
         self.weight_step = float(cfg.get("weight_step", 0.015))
         self.weight_min = float(cfg.get("weight_min", 0.03))
         self.weight_max = float(cfg.get("weight_max", 0.35))
+        self.max_markov_weight = float(cfg.get("max_markov_weight", 0.12))
+        self.weight_floor: Dict[str, float] = {}
+        for _k, _v in (cfg.get("weight_floor") or {}).items():
+            try:
+                _fv = float(_v)
+                if math.isfinite(_fv) and _fv >= 0.0:
+                    self.weight_floor[str(_k)] = _fv
+            except (TypeError, ValueError):
+                pass
         self.window = max(4, int(cfg.get("window", 40)))
         self.promote_min_rounds = max(10, int(cfg.get("promote_min_rounds", 20)))
         self.min_total_samples = max(self.promote_min_rounds, int(cfg.get("min_total_samples", 50)))
@@ -204,6 +240,11 @@ class OnlineCalibrator:
                 fc = data.get("frozen_candidate")
                 if isinstance(fc, dict) and isinstance(fc.get("weights"), dict):
                     self._frozen_candidate = fc
+                eval_rows = data.get("candidate_eval_rows")
+                if isinstance(eval_rows, list) and self._frozen_candidate is not None:
+                    self._candidate_eval_rows = [
+                        r for r in eval_rows if isinstance(r, dict) and "brier" in r and "log_loss" in r
+                    ][-max(self.window * 2, self.promote_min_rounds * 2) :]
         except Exception as e:
             logger.debug(f"[OnlineCalibrator] load skip: {e}")
 
@@ -211,6 +252,7 @@ class OnlineCalibrator:
         try:
             payload = {
                 "schema_version": 2,
+                "policy_version": POLICY_VERSION,
                 "target_event": self.target_event,
                 "accuracy_estimate": self.accuracy_estimate,
                 "last_brier": self.last_brier,
@@ -223,6 +265,7 @@ class OnlineCalibrator:
                 "last_promotion": self.last_promotion,
                 "promotion_history": self.promotion_history[-20:],
                 "frozen_candidate": self._frozen_candidate,
+                "candidate_eval_rows": list(self._candidate_eval_rows)[-max(self.window * 2, self.promote_min_rounds * 2) :],
                 "history_tail": list(self.history)[-self.window :],
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -297,23 +340,34 @@ class OnlineCalibrator:
         }
 
     def _propose_candidate_weights(self, base_weights: Dict[str, float]) -> Dict[str, float]:
-        """Build a bounded, normalized candidate weight dict from module diagnostics."""
+        """Build a bounded, normalized candidate weight dict respecting per-module floor & Markov cap."""
         candidate = dict(base_weights)
         changed = False
+        per_max = {"A12_MARKOV": self.max_markov_weight}
         for mid_id, bucket in self.module_hits.items():
             n = int(bucket.get("n") or 0)
             if n < max(10, self.promote_min_rounds // 2) or mid_id not in candidate:
                 continue
             rate = float(bucket.get("correct", 0)) / n
+            lo_i = max(self.weight_min, self.weight_floor.get(mid_id, self.weight_min))
+            hi_i = min(self.weight_max, per_max.get(mid_id, self.weight_max))
+            if hi_i < lo_i:
+                hi_i = lo_i
             if rate >= 0.58:
-                candidate[mid_id] = min(self.weight_max, float(candidate[mid_id]) + self.weight_step)
+                candidate[mid_id] = min(hi_i, float(candidate[mid_id]) + self.weight_step)
                 changed = True
             elif rate <= 0.42:
-                candidate[mid_id] = max(self.weight_min, float(candidate[mid_id]) - self.weight_step)
+                candidate[mid_id] = max(lo_i, float(candidate[mid_id]) - self.weight_step)
                 changed = True
         if not changed:
             return {}
-        return _normalize_bounded_weights(candidate, self.weight_min, self.weight_max)
+        return _normalize_bounded_weights(
+            candidate,
+            self.weight_min,
+            self.weight_max,
+            per_module_min=self.weight_floor,
+            per_module_max=per_max,
+        )
 
     def _evaluate_promotion_gate(self, recent: List[Dict[str, Any]]) -> Tuple[bool, str, Dict[str, Any]]:
         """
@@ -509,7 +563,7 @@ class OnlineCalibrator:
                         _canon_w = json.dumps(weight_updates, sort_keys=True, separators=(",", ":"))
                         payload = {
                             "schema_version": 2,
-                            "policy_version": "2.2.0",
+                            "policy_version": POLICY_VERSION,
                             "weights": weight_updates,
                             "checksum": _hl.sha256(_canon_w.encode("utf-8")).hexdigest(),
                             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -520,6 +574,37 @@ class OnlineCalibrator:
                             "log_loss": gate_details.get("candidate_logloss", self.last_logloss),
                             "promotion_gate": gate_details,
                         }
+                        # Fail-closed contract check against ModuleFusion validator before writing
+                        try:
+                            from module_fusion import validate_persisted_weights_payload
+                            _ok_p, _err_p, _ = validate_persisted_weights_payload(
+                                payload,
+                                max_weight_bound=max(self.weight_max, 0.40),
+                                max_markov_weight=self.max_markov_weight,
+                            )
+                            if not _ok_p:
+                                gate_reason = f"promote_contract_rejected:{_err_p}"
+                                self._frozen_candidate = None
+                                self._candidate_eval_rows = []
+                                self.save()
+                                return {
+                                    "enabled": True,
+                                    "won": bool(won),
+                                    "target_event": self.target_event,
+                                    "brier": round(brier, 5),
+                                    "log_loss": round(logloss, 5),
+                                    "accuracy_estimate": self.accuracy_estimate,
+                                    "last_brier": self.last_brier,
+                                    "last_logloss": self.last_logloss,
+                                    "weight_updates": weight_updates,
+                                    "promoted": False,
+                                    "gate_reason": gate_reason,
+                                    "gate_details": gate_details,
+                                    "rounds_seen": self.rounds_seen,
+                                    "shadow_mode": self.shadow_mode,
+                                }
+                        except ImportError:
+                            pass
                         _atomic_write_json(self.weights_path, payload)
                         ts = datetime.now(timezone.utc).isoformat()
                         self.last_promotion = ts

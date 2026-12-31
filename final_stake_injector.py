@@ -139,8 +139,33 @@ class FinalStakeInjector:
 
         self._last_decision: Optional[DecisionDict] = None
 
+        # Instance lock guards state transitions against concurrent disable/commit/settle races
+        self._state_lock = threading.RLock()
+
         self.state_path = cfg.get("state_path", state_path) if isinstance(cfg, dict) else state_path
         self._load_state()
+
+    def _get_state_lock(self) -> threading.RLock:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._state_lock = lock
+        return lock
+
+    @staticmethod
+    def _is_non_auto_rearm_reason(reason: str) -> bool:
+        r = str(reason or "").lower()
+        return any(
+            tag in r
+            for tag in (
+                "operator_disabled",
+                "operator_halt",
+                "global_halt",
+                "safety_halt",
+                "config_disabled",
+                "turbo_abort",
+            )
+        )
 
     @staticmethod
     def _as_bool(v) -> bool:
@@ -184,27 +209,34 @@ class FinalStakeInjector:
 
     def refresh_eligibility(self, balance: Decimal) -> None:
         """Re-check the injector's ability to operate. Never resets scaling for active sequences."""
-        bal = self._as_decimal(balance, min_v=Decimal("0"))
-        self._last_seen_balance = bal
+        with self._get_state_lock():
+            bal = self._as_decimal(balance, min_v=Decimal("0"))
+            self._last_seen_balance = bal
 
-        if not self._initialized or self.state == InjectorState.IDLE:
-            self._apply_scaling(bal)
-            self._initialized = True
+            if not self._initialized or self.state == InjectorState.IDLE:
+                self._apply_scaling(bal)
+                self._initialized = True
 
-        eligible = self.enabled and bal >= self.min_balance_required
+            eligible = self.enabled and bal >= self.min_balance_required
 
-        # If a live sequence exists and we become ineligible, abort safely
-        if self.state in (InjectorState.ARMED, InjectorState.ACTIVE) and not eligible:
-            self.abort_sequence(
-                reason=f"ineligible (balance={bal} < min={self.min_balance_required} or disabled)"
-            )
-            return
+            # If a live sequence exists and we become ineligible, abort safely
+            if self.state in (InjectorState.ARMED, InjectorState.ACTIVE) and not eligible:
+                self.abort_sequence(
+                    reason=f"ineligible (balance={bal} < min={self.min_balance_required} or disabled)"
+                )
+                return
 
-        if not eligible:
-            return
-        if self.state == InjectorState.ABORTED:
-            logger.info("💉 [Injector] Re-arming from ABORTED (balance restored).")
-            self._transition(InjectorState.IDLE)
+            if not eligible:
+                return
+            if self.state == InjectorState.ABORTED:
+                if self._is_non_auto_rearm_reason(self.last_abort_reason):
+                    logger.info(
+                        f"💉 [Injector] Holding ABORTED state (reason='{self.last_abort_reason}'); "
+                        "not auto-re-arming on balance check."
+                    )
+                    return
+                logger.info("💉 [Injector] Re-arming from ABORTED (balance restored).")
+                self._transition(InjectorState.IDLE)
 
     def _apply_scaling(self, balance: Decimal) -> None:
         """Compute the scaled start stake from the current balance."""
@@ -294,43 +326,49 @@ class FinalStakeInjector:
         override_reserve_ceiling: Optional[Decimal] = None,
     ) -> bool:
         """Snapshot allocation for a new injection sequence."""
-        bal = self._as_decimal(balance, min_v=Decimal("0"))
+        with self._get_state_lock():
+            bal = self._as_decimal(balance, min_v=Decimal("0"))
 
-        if not self.enabled:
-            return False
-        if bal < self.min_balance_required:
-            return False
-        if self.state in (InjectorState.ARMED, InjectorState.ACTIVE):
-            return False
+            if not self.enabled:
+                return False
+            if bal < self.min_balance_required:
+                return False
+            if self.state in (InjectorState.ARMED, InjectorState.ACTIVE, InjectorState.FROZEN, InjectorState.EXHAUSTED):
+                return False
+            if self.state == InjectorState.ABORTED and self._is_non_auto_rearm_reason(self.last_abort_reason):
+                logger.warning(
+                    f"💉 [Injector] start_sequence refused: ABORTED reason='{self.last_abort_reason}' requires explicit reset/re-enable."
+                )
+                return False
 
-        # Dynamically calculate start stake for the new sequence from current balance snapshot
-        self._apply_scaling(bal)
-        self._initialized = True
+            # Dynamically calculate start stake for the new sequence from current balance snapshot
+            self._apply_scaling(bal)
+            self._initialized = True
 
-        # Advisor may provide a boosted / calibrated first-sequence start stake
-        if override_start_stake is not None and override_start_stake > 0:
-            self.sequence_start_stake = money_int(override_start_stake)
-        else:
-            self.sequence_start_stake = money_int(self.scaled_start_stake)
+            # Advisor may provide a boosted / calibrated first-sequence start stake
+            if override_start_stake is not None and override_start_stake > 0:
+                self.sequence_start_stake = money_int(override_start_stake)
+            else:
+                self.sequence_start_stake = money_int(self.scaled_start_stake)
 
-        self.sequence_id = sequence_id or f"inj_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        if override_reserve_ceiling is not None and override_reserve_ceiling > 0:
-            self.sequence_allocated_reserve = money(override_reserve_ceiling)
-        else:
-            self.sequence_allocated_reserve = self._compute_reserve(self.sequence_start_stake)
-        self.sequence_used_reserve      = Decimal("0")
-        self.sequence_start_balance     = bal
-        self.injection_step             = 0
-        self.last_abort_reason          = ""
-        self._transition(InjectorState.ARMED)
+            self.sequence_id = sequence_id or f"inj_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+            if override_reserve_ceiling is not None and override_reserve_ceiling > 0:
+                self.sequence_allocated_reserve = money(override_reserve_ceiling)
+            else:
+                self.sequence_allocated_reserve = self._compute_reserve(self.sequence_start_stake)
+            self.sequence_used_reserve      = Decimal("0")
+            self.sequence_start_balance     = bal
+            self.injection_step             = 0
+            self.last_abort_reason          = ""
+            self._transition(InjectorState.ARMED)
 
-        logger.info(
-            f"💉 [Injector] Sequence ARMED | id={self.sequence_id} | "
-            f"start_stake={self.sequence_start_stake} | reserve={self.sequence_allocated_reserve} | "
-            f"max_bets={self.max_injection_bets} | trigger_after={self.trigger_after_losses}"
-        )
-        self._save_state()
-        return True
+            logger.info(
+                f"💉 [Injector] Sequence ARMED | id={self.sequence_id} | "
+                f"start_stake={self.sequence_start_stake} | reserve={self.sequence_allocated_reserve} | "
+                f"max_bets={self.max_injection_bets} | trigger_after={self.trigger_after_losses}"
+            )
+            self._save_state()
+            return True
 
     def preview_injection(
         self,
@@ -364,6 +402,11 @@ class FinalStakeInjector:
             "adaptive_trigger_used":     int(self.trigger_after_losses),
             "effective_reserve_ceiling": None,
         }
+
+        if not self.enabled or not active_sequence:
+            if not self.enabled:
+                result["reason"] = "injector_disabled"
+            return result
 
         # ------------------------------------------------------------------
         # Advisory layer evaluation
@@ -400,8 +443,6 @@ class FinalStakeInjector:
                 effective_base_stake = money_int(self.scaled_start_stake)
                 result["adaptive_trigger_used"] = effective_trigger
 
-        if not self.enabled or not active_sequence:
-            return result
         if martingale_step < effective_trigger:
             return result
 
@@ -493,58 +534,65 @@ class FinalStakeInjector:
         if injection_stake <= 0:
             return ""
 
-        # Defensive: refuse to commit from terminal states
-        if self.state in (InjectorState.FROZEN, InjectorState.ABORTED, InjectorState.EXHAUSTED):
-            logger.warning(f"💉 [Injector] commit_injection refused: state={self.state.value}.")
-            return ""
-
-        if self.state == InjectorState.IDLE:
-            if not self.start_sequence(
-                balance=balance,
-                override_start_stake=override_start_stake,
-                override_reserve_ceiling=override_reserve_ceiling,
-            ):
-                logger.warning("💉 [Injector] commit_injection refused: could not start sequence.")
+        with self._get_state_lock():
+            if not self.enabled:
+                logger.warning(
+                    f"💉 [Injector] commit_injection refused: module is disabled (state={self.state.value})."
+                )
                 return ""
 
-        # Canonical P0 floor rounding & reserve ceiling guard (never over-commit reserve)
-        base_d = money(base_stake)
-        inj_d = money_int(injection_stake)
-        remaining_res = money(max(Decimal("0"), self.sequence_allocated_reserve - self.sequence_used_reserve))
-        if inj_d > remaining_res:
-            inj_d = money_int(remaining_res)
-        if inj_d < KES_UNIT:
-            logger.warning(
-                f"💉 [Injector] commit_injection refused: floored injection={inj_d} < 1 KES "
-                f"(requested={injection_stake}, remaining_reserve={remaining_res})."
+            # Defensive: refuse to commit from terminal states
+            if self.state in (InjectorState.FROZEN, InjectorState.ABORTED, InjectorState.EXHAUSTED):
+                logger.warning(f"💉 [Injector] commit_injection refused: state={self.state.value}.")
+                return ""
+
+            if self.state == InjectorState.IDLE:
+                if not self.start_sequence(
+                    balance=balance,
+                    override_start_stake=override_start_stake,
+                    override_reserve_ceiling=override_reserve_ceiling,
+                ):
+                    logger.warning("💉 [Injector] commit_injection refused: could not start sequence.")
+                    return ""
+
+            # Canonical P0 floor rounding & reserve ceiling guard (never over-commit reserve)
+            base_d = money(base_stake)
+            inj_d = money_int(injection_stake)
+            remaining_res = money(max(Decimal("0"), self.sequence_allocated_reserve - self.sequence_used_reserve))
+            if inj_d > remaining_res:
+                inj_d = money_int(remaining_res)
+            if inj_d < KES_UNIT:
+                logger.warning(
+                    f"💉 [Injector] commit_injection refused: floored injection={inj_d} < 1 KES "
+                    f"(requested={injection_stake}, remaining_reserve={remaining_res})."
+                )
+                return ""
+
+            bet_id = f"bet_{int(time.time())}_{uuid.uuid4().hex[:8]}"
+            total  = money(base_d + inj_d)
+
+            self.sequence_used_reserve = money(self.sequence_used_reserve + inj_d)
+            self.injection_step += 1
+            self._transition(InjectorState.ACTIVE)
+
+            self.pending_bet = PendingBet(
+                bet_id=bet_id,
+                round_number=int(round_number),
+                base_stake=str(base_d),
+                injection_stake=str(inj_d),
+                total_stake=str(total),
+                injection_index=self.injection_step - 1,
+                sequence_id=self.sequence_id or "",
+                status="submitted",
+                created_at=datetime.now(timezone.utc).isoformat(),
             )
-            return ""
-
-        bet_id = f"bet_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-        total  = money(base_d + inj_d)
-
-        self.sequence_used_reserve = money(self.sequence_used_reserve + inj_d)
-        self.injection_step += 1
-        self._transition(InjectorState.ACTIVE)
-
-        self.pending_bet = PendingBet(
-            bet_id=bet_id,
-            round_number=int(round_number),
-            base_stake=str(base_d),
-            injection_stake=str(inj_d),
-            total_stake=str(total),
-            injection_index=self.injection_step - 1,
-            sequence_id=self.sequence_id or "",
-            status="submitted",
-            created_at=datetime.now(timezone.utc).isoformat(),
-        )
-        self._save_state()
-        logger.info(
-            f"💉 [Injector] Committed injection #{self.injection_step} | bet_id={bet_id} | "
-            f"base={base_stake} inj={injection_stake} total={total} KES | "
-            f"reserve_used={self.sequence_used_reserve}/{self.sequence_allocated_reserve}"
-        )
-        return bet_id
+            self._save_state()
+            logger.info(
+                f"💉 [Injector] Committed injection #{self.injection_step} | bet_id={bet_id} | "
+                f"base={base_stake} inj={injection_stake} total={total} KES | "
+                f"reserve_used={self.sequence_used_reserve}/{self.sequence_allocated_reserve}"
+            )
+            return bet_id
 
     def settle(
         self,
@@ -556,6 +604,15 @@ class FinalStakeInjector:
         Settle the pending bet. Idempotent per bet_id.
         outcome in {'win', 'loss', 'void', 'rejected', 'unknown', 'refunded'}.
         """
+        with self._get_state_lock():
+            return self._settle_unlocked(outcome=outcome, injected_amount=injected_amount, bet_id=bet_id)
+
+    def _settle_unlocked(
+        self,
+        outcome: str,
+        injected_amount: Decimal = Decimal("0"),
+        bet_id: Optional[str] = None,
+    ) -> bool:
         if bet_id is not None and self.last_settled_bet_id == bet_id:
             logger.info(f"💉 [Injector] bet_id={bet_id} already settled (idempotent).")
             return False
@@ -616,9 +673,18 @@ class FinalStakeInjector:
                     )
                     self.injection_step = max(0, self.injection_step - 1)
                     if self.injection_step == 0:
-                        self._transition(InjectorState.ARMED)
+                        if not self.enabled:
+                            self._transition(InjectorState.ABORTED)
+                            if not self._is_non_auto_rearm_reason(self.last_abort_reason):
+                                self.last_abort_reason = f"operator_disabled_resolved_{outcome_norm}"
+                        else:
+                            self._transition(InjectorState.ARMED)
                 except Exception as e:
                     logger.warning(f"💉 [Injector] Reserve rollback failed: {e}")
+            elif self.state == InjectorState.FROZEN and not self.enabled:
+                self._transition(InjectorState.ABORTED)
+                if not self._is_non_auto_rearm_reason(self.last_abort_reason):
+                    self.last_abort_reason = f"operator_disabled_resolved_{outcome_norm}"
             self.pending_bet = None
             if bet_id is not None:
                 self.last_settled_bet_id = bet_id
@@ -661,6 +727,13 @@ class FinalStakeInjector:
             elif self.sequence_used_reserve >= self.sequence_allocated_reserve:
                 self._transition(InjectorState.EXHAUSTED)
                 logger.warning("💉 [Injector] Sequence exhausted (reserve depleted).")
+            elif self.state == InjectorState.FROZEN:
+                if not self.enabled:
+                    self._transition(InjectorState.ABORTED)
+                    if not self.last_abort_reason or self.last_abort_reason == "unknown_outcome_requires_reconcile":
+                        self.last_abort_reason = "operator_disabled_resolved_loss"
+                else:
+                    self._transition(InjectorState.ACTIVE)
 
             self._save_state()
             return True
@@ -675,42 +748,76 @@ class FinalStakeInjector:
     # Abort / Reset / Reconcile
     # ------------------------------------------------------------------ #
     def abort_sequence(self, reason: str) -> None:
-        if self.state in (InjectorState.IDLE, InjectorState.ABORTED):
-            return
-        if self.state == InjectorState.FROZEN:
-            logger.warning(
-                f"💉 [Injector] abort_sequence requested while FROZEN ({reason}); "
-                f"preserving pending bet for manual resolution."
-            )
-            self.last_abort_reason = f"abort_deferred_frozen: {reason}"
-            self._save_state()
-            return
+        with self._get_state_lock():
+            if self.state in (InjectorState.IDLE, InjectorState.ABORTED):
+                return
+            if self.state == InjectorState.FROZEN:
+                logger.warning(
+                    f"💉 [Injector] abort_sequence requested while FROZEN ({reason}); "
+                    f"preserving pending bet for manual resolution."
+                )
+                self.last_abort_reason = f"abort_deferred_frozen: {reason}"
+                self._save_state()
+                return
 
-        logger.warning(f"💉 [Injector] ABORT: {reason}")
-        self.last_abort_reason = reason
-        self.pending_bet = None
-        self.injection_step = 0
-        self.sequence_used_reserve = Decimal("0")
-        self._transition(InjectorState.ABORTED)
-        self._save_state()
+            logger.warning(f"💉 [Injector] ABORT: {reason}")
+            self.last_abort_reason = reason
+            self.pending_bet = None
+            self.injection_step = 0
+            self.sequence_used_reserve = Decimal("0")
+            self._transition(InjectorState.ABORTED)
+            self._save_state()
+
+    def disable(self, reason: str = "operator_disabled") -> Dict[str, Any]:
+        """Atomically disable injector AND abort any armed/active sequence (preserving FROZEN)."""
+        with self._get_state_lock():
+            prev_state = self.state.value
+            was_active = self.is_active_sequence()
+            self.enabled = False
+            if self.state in (InjectorState.ARMED, InjectorState.ACTIVE):
+                self.abort_sequence(reason=reason)
+            elif self.state == InjectorState.IDLE and reason:
+                self.last_abort_reason = reason
+                self._save_state()
+            else:
+                if self.state == InjectorState.ABORTED and reason and not self._is_non_auto_rearm_reason(self.last_abort_reason):
+                    self.last_abort_reason = reason
+                self._save_state()
+            return {
+                "enabled": bool(self.enabled),
+                "previous_state": prev_state,
+                "state": self.state.value,
+                "sequence_aborted": bool(was_active and self.state == InjectorState.ABORTED),
+                "frozen_pending": bool(self.state == InjectorState.FROZEN),
+                "pending_bet": bool(self.pending_bet is not None),
+                "verified": (not self.enabled) and (not self.is_active_sequence()),
+            }
 
     def manual_resolve(self, outcome: str) -> Tuple[bool, str]:
         """Manual resolution for FROZEN state (via /injector_resolve)."""
-        if self.state != InjectorState.FROZEN:
-            return False, f"Not in FROZEN state (current: {self.state.value})."
-        pending_id = self.pending_bet.bet_id if self.pending_bet else None
-        inj_amt = Decimal(self.pending_bet.actual_injection_stake or self.pending_bet.injection_stake) if self.pending_bet else Decimal("0")
-        self.settle(outcome=outcome, injected_amount=inj_amt, bet_id=pending_id)
-        return True, f"Manual resolution '{outcome}' applied."
+        with self._get_state_lock():
+            if self.state != InjectorState.FROZEN:
+                return False, f"Not in FROZEN state (current: {self.state.value})."
+            pending_id = self.pending_bet.bet_id if self.pending_bet else None
+            inj_amt = Decimal(self.pending_bet.actual_injection_stake or self.pending_bet.injection_stake) if self.pending_bet else Decimal("0")
+            self._settle_unlocked(outcome=outcome, injected_amount=inj_amt, bet_id=pending_id)
+            return True, f"Manual resolution '{outcome}' applied."
 
     def reset_on_primary_cycle_complete(self, won: bool = True) -> None:
         """Called when the primary Martingale sequence completes (win or reset)."""
-        if self.state == InjectorState.FROZEN:
-            logger.warning("💉 [Injector] Primary cycle reset, but injector is FROZEN; keeping FROZEN until manual resolve.")
-            return
-        logger.info(f"💉 [Injector] Primary cycle completed (won={won}); resetting injector state ({self.state.value} -> IDLE).")
-        self._reset_to_idle()
-        self._save_state()
+        with self._get_state_lock():
+            if self.state == InjectorState.FROZEN:
+                logger.warning("💉 [Injector] Primary cycle reset, but injector is FROZEN; keeping FROZEN until manual resolve.")
+                return
+            if not self.enabled or (self.state == InjectorState.ABORTED and self._is_non_auto_rearm_reason(self.last_abort_reason)):
+                logger.info(
+                    f"💉 [Injector] Primary cycle completed (won={won}); preserving disabled/halted state "
+                    f"(enabled={self.enabled}, state={self.state.value}, reason='{self.last_abort_reason}')."
+                )
+                return
+            logger.info(f"💉 [Injector] Primary cycle completed (won={won}); resetting injector state ({self.state.value} -> IDLE).")
+            self._reset_to_idle()
+            self._save_state()
 
     def _reset_to_idle(self) -> None:
         self.injection_step = 0
@@ -753,8 +860,12 @@ class FinalStakeInjector:
         )
         return {
             "schema_version": self.SCHEMA_VERSION,
+            "module_role": "final_stake_injector",
+            "separate_turbo_mode": False,
             "enabled": self.enabled,
             "state": self.state.value,
+            "armed_or_active": self.is_active_sequence(),
+            "frozen": self.state == InjectorState.FROZEN,
             "trigger_after_losses": self.trigger_after_losses,
             "max_injection_bets": self.max_injection_bets,
             "start_stake_base": str(self.start_stake_base),
@@ -870,11 +981,14 @@ class FinalStakeInjector:
                 with open(self.state_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
             if not isinstance(data, dict):
+                self.state = InjectorState.FROZEN
+                self.last_abort_reason = "corrupt_state_non_dict_fail_closed"
                 return
             try:
                 self.state = InjectorState(data.get("state", "IDLE"))
             except Exception:
-                self.state = InjectorState.IDLE
+                self.state = InjectorState.FROZEN
+                self.last_abort_reason = f"corrupt_state_value_fail_closed:{data.get('state')}"
 
             self.injection_step = int(data.get("injection_step", 0))
             self.sequence_id = data.get("sequence_id") or None
@@ -883,7 +997,7 @@ class FinalStakeInjector:
             self.sequence_used_reserve      = Decimal(str(data.get("sequence_used_reserve", "0")))
             self.sequence_start_balance     = Decimal(str(data.get("sequence_start_balance", "0")))
             self.last_settled_bet_id        = data.get("last_settled_bet_id") or None
-            self.last_abort_reason          = data.get("last_abort_reason", "")
+            self.last_abort_reason          = data.get("last_abort_reason", "") or self.last_abort_reason
             if "allow_stop_loss_widening" in data:
                 self.allow_stop_loss_widening = bool(data["allow_stop_loss_widening"])
             pb = data.get("pending_bet")
@@ -897,44 +1011,48 @@ class FinalStakeInjector:
                 f"pending={'yes' if self.pending_bet else 'no'}"
             )
         except Exception as e:
-            logger.error(f"💉 [Injector] Failed to load state: {e}")
+            logger.error(f"💉 [Injector] Failed to load state (failing closed to FROZEN): {e}")
+            self.state = InjectorState.FROZEN
+            self.last_abort_reason = f"load_state_corrupt_fail_closed:{type(e).__name__}"
 
     def restore_from_dict(self, data: Dict[str, Any]) -> bool:
         """Restores injector state from a status dict (e.g. from betting_status.json)."""
         if not isinstance(data, dict):
             return False
-        try:
-            raw_state = data.get("state", "IDLE")
+        with self._get_state_lock():
             try:
-                self.state = InjectorState(raw_state)
-            except Exception:
-                self.state = InjectorState.IDLE
-
-            self.injection_step = int(data.get("injection_step", 0))
-            self.sequence_id = data.get("sequence_id") or None
-            self.sequence_start_stake = Decimal(str(data.get("sequence_start_stake", "0")))
-            self.sequence_allocated_reserve = Decimal(str(data.get("sequence_allocated_reserve", "0")))
-            self.sequence_used_reserve = Decimal(str(data.get("sequence_used_reserve", "0")))
-            self.sequence_start_balance = Decimal(str(data.get("sequence_start_balance", "0")))
-            self.last_settled_bet_id = data.get("last_settled_bet_id") or None
-            self.last_abort_reason = data.get("last_abort_reason", "")
-            if "allow_stop_loss_widening" in data:
-                self.allow_stop_loss_widening = bool(data["allow_stop_loss_widening"])
-            pb = data.get("pending_bet")
-            if pb and isinstance(pb, dict):
+                raw_state = data.get("state", "IDLE")
                 try:
-                    self.pending_bet = PendingBet.from_dict(pb)
-                except Exception as e:
-                    logger.warning(f"💉 [Injector] Could not restore pending_bet from dict: {e}")
-            self._save_state()
-            logger.info(
-                f"💉 [Injector] Restored state from status dict: state={self.state.value} "
-                f"seq_id={self.sequence_id} step={self.injection_step} widening={self.allow_stop_loss_widening}"
-            )
-            return True
-        except Exception as e:
-            logger.error(f"💉 [Injector] Failed to restore from dict: {e}")
-            return False
+                    self.state = InjectorState(raw_state)
+                except Exception:
+                    self.state = InjectorState.FROZEN
+                    self.last_abort_reason = f"restore_invalid_state_fail_closed:{raw_state}"
+
+                self.injection_step = int(data.get("injection_step", 0))
+                self.sequence_id = data.get("sequence_id") or None
+                self.sequence_start_stake = Decimal(str(data.get("sequence_start_stake", "0")))
+                self.sequence_allocated_reserve = Decimal(str(data.get("sequence_allocated_reserve", "0")))
+                self.sequence_used_reserve = Decimal(str(data.get("sequence_used_reserve", "0")))
+                self.sequence_start_balance = Decimal(str(data.get("sequence_start_balance", "0")))
+                self.last_settled_bet_id = data.get("last_settled_bet_id") or None
+                self.last_abort_reason = data.get("last_abort_reason", "")
+                if "allow_stop_loss_widening" in data:
+                    self.allow_stop_loss_widening = bool(data["allow_stop_loss_widening"])
+                pb = data.get("pending_bet")
+                if pb and isinstance(pb, dict):
+                    try:
+                        self.pending_bet = PendingBet.from_dict(pb)
+                    except Exception as e:
+                        logger.warning(f"💉 [Injector] Could not restore pending_bet from dict: {e}")
+                self._save_state()
+                logger.info(
+                    f"💉 [Injector] Restored state from status dict: state={self.state.value} "
+                    f"seq_id={self.sequence_id} step={self.injection_step} widening={self.allow_stop_loss_widening}"
+                )
+                return True
+            except Exception as e:
+                logger.error(f"💉 [Injector] Failed to restore from dict: {e}")
+                return False
 
     def _save_state(self) -> None:
         data = {

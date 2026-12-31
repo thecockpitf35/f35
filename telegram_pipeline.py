@@ -472,7 +472,7 @@ def _arg_is_off(arg: str) -> bool:
 
 
 # Explicit static command classifications covering betting_manager.py handlers
-_GLOBAL_HALT_CMDS = {"/stop", "/stop_app", "/halt", "/panic", "/kill"}
+_GLOBAL_HALT_CMDS = {"/stop", "/stop_app", "/halt", "/panic", "/kill", "/estop"}
 _SLEEP_CMDS = {"/sleep"}
 _TURBO_ABORT_CMDS = {"/turbo_off", "/turbo_abort", "/turbo_exit", "/turbo_halt"}
 _TURBO_ACTIVATE_CMDS = {"/turbo_on", "/turbo_boost", "/turbo_arm", "/turbo_activate", "/boost"}
@@ -540,7 +540,7 @@ _HEAVY_CONTROL_CMDS = {
 }
 
 _DESTRUCTIVE_RESET_CMDS = {
-    "/master_reset", "/bulletproof_reset", "/factory_reset", "/reset_master",
+    "/master_reset", "/bulletproof_reset", "/factory_reset", "/reset_master", "/halt_reset",
 }
 
 _SESSION_UNLOCK_CMDS = {

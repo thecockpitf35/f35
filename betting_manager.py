@@ -148,16 +148,20 @@ except Exception:
 try:
     from intelligence_policy import (
         AuthoritativeTMPolicy,
+        EntryWindowPolicy,
         IntelligencePolicy,
         TMProposal,
+        compute_researched_feature_digest,
         decision_fusion_packet,
         live_execution_gate,
         startup_gate,
     )
 except Exception:
     AuthoritativeTMPolicy = None  # type: ignore
+    EntryWindowPolicy = None  # type: ignore
     IntelligencePolicy = None  # type: ignore
     TMProposal = None  # type: ignore
+    compute_researched_feature_digest = None  # type: ignore
     decision_fusion_packet = None  # type: ignore
     live_execution_gate = None  # type: ignore
     startup_gate = None  # type: ignore
@@ -1381,7 +1385,20 @@ class BettingManager:
             if ModuleFusion is not None and bool(intel_cfg.get("enabled", True)):
                 self.module_fusion = ModuleFusion(intel_cfg.get("fusion") or {})
             if OnlineCalibrator is not None and bool(intel_cfg.get("enabled", True)):
-                self.online_calibrator = OnlineCalibrator(intel_cfg.get("online_learning") or {})
+                _ol_cfg = dict(intel_cfg.get("online_learning") or {})
+                _fus_cfg = intel_cfg.get("fusion") if isinstance(intel_cfg.get("fusion"), dict) else {}
+                if "max_markov_weight" not in _ol_cfg:
+                    _ol_cfg["max_markov_weight"] = float(_fus_cfg.get("max_markov_weight", 0.12))
+                if "weight_floor" not in _ol_cfg and isinstance(_fus_cfg.get("weight_floor"), dict):
+                    _ol_cfg["weight_floor"] = dict(_fus_cfg.get("weight_floor") or {})
+                self.online_calibrator = OnlineCalibrator(_ol_cfg)
+            self.entry_window_policy = (
+                EntryWindowPolicy(intel_cfg.get("entry_window") or {})
+                if EntryWindowPolicy is not None
+                else None
+            )
+            self._last_feature_digest = None
+            self._last_entry_window_assessment = None
             # Phase 4: Live/Expected + Markov soft tracker
             if GapMarkovTracker is not None and bool(intel_cfg.get("enabled", True)):
                 gm_cfg = dict(intel_cfg.get("gap_markov") or {})
@@ -2126,6 +2143,21 @@ class BettingManager:
                 if getattr(self, "injector", None) is not None and getattr(self.injector, "advisor", None) is not None
                 else {}
             ),
+            "injector": (
+                self.injector.get_status_dict()
+                if getattr(self, "injector", None) is not None and hasattr(self.injector, "get_status_dict")
+                else None
+            ),
+            "turbo_control": (
+                self.get_turbo_control_status()
+                if hasattr(self, "get_turbo_control_status")
+                else {}
+            ),
+            "operator_halt": (
+                self.get_operator_halt_status()
+                if hasattr(self, "get_operator_halt_status")
+                else {"active": bool(getattr(self, "_operator_halt_active", False))}
+            ),
             "telegram_health": (
                 self.get_telegram_health_status()
                 if hasattr(self, "get_telegram_health_status")
@@ -2411,6 +2443,8 @@ class BettingManager:
 
         if dry_run:
             restrictions.append("dry_run_virtual_mode")
+        if bool(getattr(self, "_operator_halt_active", False)):
+            global_blocks.append("operator_halt_active")
         if sg_frozen:
             global_blocks.append("settlement_guard_frozen")
         if profit_locked:
@@ -2786,6 +2820,16 @@ class BettingManager:
                     "round_locked": self._sequence_contract_round,
                 },
                 "injector": self.injector.get_status_dict() if getattr(self, "injector", None) is not None else None,
+                "turbo_control": (
+                    self.get_turbo_control_status()
+                    if hasattr(self, "get_turbo_control_status")
+                    else {}
+                ),
+                "operator_halt": (
+                    self.get_operator_halt_status()
+                    if hasattr(self, "get_operator_halt_status")
+                    else {"active": bool(getattr(self, "_operator_halt_active", False))}
+                ),
                 "fusion": fusion_snap,
                 "intelligence": intel_snap,
                 "hunter": hunter_status,
@@ -4633,7 +4677,337 @@ class BettingManager:
             self._last_exec_reason = "IDLE"
         if not hasattr(self, "_last_exec_order_id"):
             self._last_exec_order_id = ""
+        self._load_operator_halt_state()
         self._p0_initialized = True
+
+    def _get_halt_lock(self) -> threading.RLock:
+        lock = getattr(self, "_halt_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._halt_lock = lock
+        return lock
+
+    def _verify_operator_halt_payload(self, data: Any) -> Tuple[bool, str]:
+        """Validate schema and SHA-256 digest of operator_halt.json (constant-time compare).
+        Note: SHA-256 detects corruption/accidental edits, not an adversary with full host write access.
+        """
+        import hmac
+        if not isinstance(data, dict) or "active" not in data or not isinstance(data.get("active"), bool):
+            return False, "invalid_operator_halt_schema"
+        expected = data.get("integrity_sha256")
+        if not isinstance(expected, str) or len(expected) != 64:
+            return False, "operator_halt_missing_integrity_digest"
+        computed = self._operator_halt_digest(data)
+        if not hmac.compare_digest(expected.lower(), computed.lower()):
+            return False, "operator_halt_integrity_mismatch"
+        return True, ""
+
+    def _operator_halt_path(self) -> str:
+        try:
+            _cfg = getattr(self, "config", None) or {}
+            _ddir = str(data_dir(_cfg))
+        except Exception:
+            _ddir = "."
+        return os.path.join(_ddir, "p0_state", "operator_halt.json")
+
+    def _operator_halt_digest(self, payload: Dict[str, Any]) -> str:
+        import hashlib
+        canonical = json.dumps(
+            {k: v for k, v in payload.items() if k != "integrity_sha256"},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _load_operator_halt_state(self) -> Dict[str, Any]:
+        """Load persisted operator halt state. Missing digest / corrupt / unreadable file FAILS CLOSED."""
+        with self._get_halt_lock():
+            path = self._operator_halt_path()
+            if not hasattr(self, "_operator_halt_active"):
+                self._operator_halt_active = False
+            if not hasattr(self, "_operator_halt_reason"):
+                self._operator_halt_reason = ""
+            if not hasattr(self, "_operator_halt_source"):
+                self._operator_halt_source = ""
+            if not hasattr(self, "_operator_halt_updated_at"):
+                self._operator_halt_updated_at = ""
+            if not hasattr(self, "_operator_halt_corrupt"):
+                self._operator_halt_corrupt = False
+
+            if not os.path.exists(path):
+                return self.get_operator_halt_status()
+            try:
+                with _file_lock:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                ok_digest, err_code = self._verify_operator_halt_payload(data)
+                if not ok_digest:
+                    raise ValueError(err_code)
+                self._operator_halt_active = bool(data.get("active", False))
+                self._operator_halt_reason = str(data.get("reason", "") or "")
+                self._operator_halt_source = str(data.get("source", "") or "")
+                self._operator_halt_updated_at = str(data.get("updated_at", "") or "")
+                self._operator_halt_corrupt = False
+            except Exception as err:
+                logger.error(f"🛑 [OPERATOR HALT] Corrupt/unreadable {path} — failing CLOSED: {err}")
+                self._operator_halt_active = True
+                self._operator_halt_reason = f"corrupt_halt_state_fail_closed:{type(err).__name__}:{err}"
+                self._operator_halt_source = "startup_integrity_check"
+                self._operator_halt_updated_at = datetime.now(timezone.utc).isoformat()
+                self._operator_halt_corrupt = True
+
+            if self._operator_halt_active:
+                self.auto_bet_enabled = False
+                if isinstance(getattr(self, "config", None), dict):
+                    self.config.setdefault("bot", {})["auto_bet"] = False
+                inj = getattr(self, "injector", None)
+                if inj is not None and hasattr(inj, "is_active_sequence") and inj.is_active_sequence():
+                    try:
+                        if hasattr(inj, "disable"):
+                            inj.disable(reason=f"operator_halt:{self._operator_halt_reason}")
+                        else:
+                            inj.abort_sequence(f"operator_halt:{self._operator_halt_reason}")
+                            inj.enabled = False
+                    except Exception:
+                        pass
+            return self.get_operator_halt_status()
+
+    def _persist_operator_halt(
+        self,
+        *,
+        active: bool,
+        reason: str,
+        source: str,
+        actor: str = "",
+        command: str = "",
+    ) -> bool:
+        with self._get_halt_lock():
+            path = self._operator_halt_path()
+            payload: Dict[str, Any] = {
+                "schema_version": 1,
+                "active": bool(active),
+                "reason": str(reason or ""),
+                "source": str(source or ""),
+                "actor": str(actor or ""),
+                "command": str(command or ""),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            payload["integrity_sha256"] = self._operator_halt_digest(payload)
+            tmp = f"{path}.{os.getpid()}_{time.time_ns()}.tmp"
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with _file_lock:
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(payload, fh, indent=2)
+                        fh.flush()
+                        try:
+                            os.fsync(fh.fileno())
+                        except OSError:
+                            pass
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
+                    os.replace(tmp, path)
+                self._operator_halt_active = bool(active)
+                self._operator_halt_reason = payload["reason"]
+                self._operator_halt_source = payload["source"]
+                self._operator_halt_updated_at = payload["updated_at"]
+                self._operator_halt_corrupt = False
+                return True
+            except Exception as err:
+                logger.error(f"🛑 [OPERATOR HALT] Failed to persist halt state: {err}")
+                if active:
+                    self._operator_halt_active = True
+                    self._operator_halt_reason = str(reason or "persist_failed")
+                return False
+            finally:
+                if os.path.exists(tmp):
+                    try:
+                        os.remove(tmp)
+                    except Exception:
+                        pass
+
+    def _readback_verify_operator_halt(self, *, expected_active: bool) -> bool:
+        try:
+            with _file_lock:
+                with open(self._operator_halt_path(), "r", encoding="utf-8") as fh:
+                    rb_data = json.load(fh)
+            ok_digest, _ = self._verify_operator_halt_payload(rb_data)
+            return bool(ok_digest and rb_data.get("active") is expected_active)
+        except Exception:
+            return False
+
+    def get_operator_halt_status(self) -> Dict[str, Any]:
+        return {
+            "active": bool(getattr(self, "_operator_halt_active", False)),
+            "reason": str(getattr(self, "_operator_halt_reason", "") or ""),
+            "source": str(getattr(self, "_operator_halt_source", "") or ""),
+            "updated_at": str(getattr(self, "_operator_halt_updated_at", "") or ""),
+            "state_corrupt": bool(getattr(self, "_operator_halt_corrupt", False)),
+            "path": self._operator_halt_path(),
+            "integrity_threat_model": "SHA-256 detects corruption/accidental edits only; it does not stop an attacker with host write access.",
+        }
+
+    def get_turbo_control_status(self) -> Dict[str, Any]:
+        """Explicitly separate Turbo command-lane hook from FinalStakeInjector."""
+        pl = getattr(self, "_tg_pipeline", None)
+        inj = getattr(self, "injector", None)
+        return {
+            "separate_turbo_mode_present": False,
+            "handler_attached": bool(callable(getattr(self, "_turbo_command_handler", None))),
+            "abort_epoch": int(getattr(pl, "turbo_abort_epoch", 0) or 0) if pl is not None else 0,
+            "safety_halt_epoch": int(getattr(pl, "safety_halt_epoch", 0) or 0) if pl is not None else 0,
+            "mapped_execution_module": "FinalStakeInjector",
+            "injector_enabled": bool(getattr(inj, "enabled", False)) if inj is not None else False,
+            "injector_state": (
+                inj.state.value if (inj is not None and hasattr(getattr(inj, "state", None), "value")) else "UNAVAILABLE"
+            ),
+            "note": "No independent Turbo engine registered; 'Turbo Exploit' maps to FinalStakeInjector.",
+        }
+
+    def _engage_operator_halt(
+        self,
+        *,
+        reason: str,
+        source: str = "telegram",
+        actor: str = "",
+        command: str = "/halt",
+        system_mode: str = "STOPPED",
+    ) -> Dict[str, Any]:
+        """Single authoritative halt transition with durable persistence and digest-verified read-back."""
+        with self._get_halt_lock():
+            self._operator_halt_active = True
+            self._operator_halt_reason = str(reason or "operator_halt")
+            self._operator_halt_source = str(source or "operator")
+            self.auto_bet_enabled = False
+            if isinstance(getattr(self, "config", None), dict):
+                self.config.setdefault("bot", {})["auto_bet"] = False
+
+            scraper = getattr(self, "scraper", None)
+            scraper_attached = scraper is not None
+            if scraper_attached:
+                try:
+                    scraper.system_mode = str(system_mode or "STOPPED")
+                except Exception:
+                    pass
+
+            pl = getattr(self, "_tg_pipeline", None)
+            if pl is not None:
+                pl.safety_halt_epoch = int(getattr(pl, "safety_halt_epoch", 0) or 0) + 1
+                pl.turbo_abort_epoch = int(getattr(pl, "turbo_abort_epoch", 0) or 0) + 1
+
+            inj = getattr(self, "injector", None)
+            inj_result: Dict[str, Any] = {"present": inj is not None, "state": "UNAVAILABLE", "enabled": False}
+            if inj is not None:
+                try:
+                    if hasattr(inj, "disable"):
+                        res = inj.disable(reason=f"operator_halt:{reason}")
+                        inj_result = {"present": True, **res}
+                    else:
+                        inj.abort_sequence(f"operator_halt:{reason}")
+                        inj.enabled = False
+                        inj_result = {
+                            "present": True,
+                            "enabled": bool(inj.enabled),
+                            "state": inj.state.value if hasattr(inj.state, "value") else str(inj.state),
+                        }
+                except Exception as inj_err:
+                    logger.error(f"🛑 [OPERATOR HALT] Injector abort error: {inj_err}")
+                    inj_result = {"present": True, "error": str(inj_err)}
+
+            persisted = self._persist_operator_halt(
+                active=True,
+                reason=self._operator_halt_reason,
+                source=self._operator_halt_source,
+                actor=actor,
+                command=command,
+            )
+            try:
+                self.save_config_file()
+            except Exception:
+                pass
+            try:
+                self.save_status()
+            except Exception:
+                pass
+
+            readback_disk_active = self._readback_verify_operator_halt(expected_active=True)
+            inj_safe = (inj is None) or (
+                not bool(getattr(inj, "enabled", False))
+                and not bool(inj.is_active_sequence() if hasattr(inj, "is_active_sequence") else False)
+            )
+            applied = bool(self._operator_halt_active) and (not bool(self.auto_bet_enabled)) and inj_safe
+            verified = bool(applied and persisted and readback_disk_active)
+            return {
+                "received": True,
+                "authorized": True,
+                "applied": applied,
+                "verified": verified,
+                "command": command,
+                "operator_halt_active": bool(self._operator_halt_active),
+                "halt_persisted": bool(persisted and readback_disk_active),
+                "auto_bet_enabled": bool(self.auto_bet_enabled),
+                "scraper_attached": scraper_attached,
+                "system_mode": str(getattr(scraper, "system_mode", "NO_SCRAPER")) if scraper_attached else "NO_SCRAPER",
+                "injector": inj_result,
+                "turbo_control": self.get_turbo_control_status(),
+                "limitations": "In-process halt blocks new orders & armed injections; it cannot kill an external OS process or cancel an already-accepted exchange bet.",
+            }
+
+    def _clear_operator_halt(self, *, reason: str = "operator_reset", actor: str = "") -> Tuple[bool, str, Dict[str, Any]]:
+        """Explicit operator reset of persistent halt. Refuses if UNKNOWN order or FROZEN injector remains."""
+        with self._get_halt_lock():
+            self._ensure_p0_authorities()
+            inj = getattr(self, "injector", None)
+            inj_frozen = bool(inj is not None and getattr(inj, "state", None) == InjectorState.FROZEN)
+            p1_unk = bool(getattr(self, "_p1_unknown_order", False))
+            p2_unk = bool(getattr(self, "_p2_unknown_order", False))
+            if inj_frozen or p1_unk or p2_unk:
+                blockers = []
+                if inj_frozen:
+                    blockers.append("injector=FROZEN (run /injector_resolve first)")
+                if p1_unk:
+                    blockers.append("P1 UNKNOWN order unresolved")
+                if p2_unk:
+                    blockers.append("P2 UNKNOWN order unresolved")
+                return False, f"Cannot clear halt while unresolved state exists: {', '.join(blockers)}", {
+                    "received": True,
+                    "authorized": True,
+                    "applied": False,
+                    "verified": False,
+                    "blockers": blockers,
+                    "operator_halt_active": bool(getattr(self, "_operator_halt_active", False)),
+                }
+
+            persisted = self._persist_operator_halt(
+                active=False,
+                reason=str(reason or "operator_reset"),
+                source="telegram_halt_reset",
+                actor=actor,
+                command="/halt_reset",
+            )
+            readback_cleared = self._readback_verify_operator_halt(expected_active=False)
+            # Do NOT auto-enable auto_bet or injector on reset; operator must explicitly resume.
+            try:
+                self.save_status()
+            except Exception:
+                pass
+            verified = bool(persisted and readback_cleared and (not self._operator_halt_active))
+            return verified, (
+                "Persistent halt cleared (auto_bet and injector remain OFF until explicitly enabled)."
+                if verified else "Failed to verify halt reset on disk; staying fail-closed."
+            ), {
+                "received": True,
+                "authorized": True,
+                "applied": not bool(self._operator_halt_active),
+                "verified": verified,
+                "operator_halt_active": bool(self._operator_halt_active),
+                "auto_bet_enabled": bool(self.auto_bet_enabled),
+                "injector_enabled": bool(getattr(inj, "enabled", False)) if inj is not None else False,
+                "injector_state": inj.state.value if (inj is not None and hasattr(inj.state, "value")) else "UNAVAILABLE",
+            }
 
     def _is_secondary_missing_panel_sim_authorized(self) -> bool:
         """
@@ -4823,6 +5197,11 @@ class BettingManager:
         panel_id = "P1" if panel_index == 0 else "P2"
         self._last_exec_outcome = "REJECTED"
         self._last_exec_reason = "REJECTED"
+
+        if bool(getattr(self, "_operator_halt_active", False)):
+            logger.error(f"🛑 [OPERATOR HALT] Refusing to place bet on panel #{panel_index + 1}: {getattr(self, '_operator_halt_reason', '')}")
+            self._last_exec_reason = "OPERATOR_HALT_ACTIVE"
+            return False
 
         if self.is_profit_target_locked or self.is_stop_loss_locked or not getattr(self.engine, "session_active", True):
             logger.info(f"🛡️ [Session Locked] Refusing to place bet on panel #{panel_index + 1}: {self.session_lock_reason or 'Session is locked'}")
@@ -5363,11 +5742,22 @@ class BettingManager:
         # Optional system feeds → fusion evidence
         if ModuleFusion is not None:
             try:
-                # Hazard
+                # Hazard (A4_HAZARD — critical): evaluate capital-aware hazard with truthful round_no watermark
+                # (compute_hazard is idempotent on _cold_run, avoiding double-increment with record_outcome).
                 haz = {}
                 if hasattr(self, "hazard_engine") and self.hazard_engine:
                     try:
                         haz = getattr(self, "_last_hazard", None) or {}
+                        if not haz and hasattr(self.hazard_engine, "compute_hazard") and round_no:
+                            haz = self.hazard_engine.compute_hazard(
+                                current_step=int(getattr(self.engine, "martingale_step", 0) or 0),
+                                current_streak=int(getattr(self.engine, "current_streak", 0) or 0),
+                                bankroll=float(self._get_authoritative_balance()),
+                                base_unit=float(getattr(self.engine, "base_unit", 1.0) or 1.0),
+                                max_allowed_steps=int(getattr(self.engine, "current_M", 8) or 8),
+                                target_T=int(getattr(self.engine, "current_T", 5) or 5),
+                                round_no=int(round_no),
+                            ) or {}
                         if not haz and hasattr(self.hazard_engine, "last_result"):
                             haz = self.hazard_engine.last_result or {}
                     except Exception:
@@ -5376,20 +5766,25 @@ class BettingManager:
                     # Preserve producer's real watermark — do NOT stamp current round onto cached dict (R07)
                     ev_h = ModuleFusion.evidence_from_hazard(haz if isinstance(haz, dict) else {})
                     evidences.append(ev_h)
-                # Trajectory
+                # Trajectory (A5_TRAJECTORY): read producer's real state (_latest_trajectory_state)
                 traj = {}
                 if hasattr(self, "trajectory_analyzer") and self.trajectory_analyzer:
                     try:
-                        traj = getattr(self, "_last_trajectory", None) or {}
+                        traj = getattr(self, "_last_trajectory", None) or getattr(self, "_latest_trajectory_state", None) or {}
                     except Exception:
                         traj = {}
                 if traj:
                     ev_t = ModuleFusion.evidence_from_trajectory(traj if isinstance(traj, dict) else {})
                     evidences.append(ev_t)
-                # Overload
+                # Overload (A7_OVERLOAD — critical): evaluate with truthful round_no watermark via get_status()
                 ov = {}
                 if hasattr(self, "overload_detector") and self.overload_detector:
                     try:
+                        if hasattr(self.overload_detector, "evaluate") and round_no:
+                            try:
+                                self.overload_detector.evaluate(round_no=int(round_no))
+                            except TypeError:
+                                self.overload_detector.evaluate()
                         if hasattr(self.overload_detector, "get_status"):
                             ov = self.overload_detector.get_status() or {}
                         elif hasattr(self.overload_detector, "last"):
@@ -5421,8 +5816,8 @@ class BettingManager:
                 self.gap_markov.update(float(crash_val), round_no=int(round_no or 0))
                 self._last_gap_packet = self.gap_markov.live_expected_packet()
                 if ModuleFusion is not None:
-                    for _ev in self.gap_markov.as_evidences():
-                        _ev.round_no = int(round_no) if round_no else None
+                    _gm_wm = int(round_no) if round_no else None
+                    for _ev in self.gap_markov.as_evidences(round_no=_gm_wm):
                         evidences.append(_ev)
             except Exception as e:
                 logger.debug(f"[GapMarkov] update fail: {e}")
@@ -5434,11 +5829,24 @@ class BettingManager:
                     float(crash_val), round_no=int(round_no or 0)
                 )
                 if ModuleFusion is not None:
-                    for _ev in self.tail_renewal.as_evidences():
-                        _ev.round_no = int(round_no) if round_no else None
+                    _tr_wm = int(round_no) if round_no else None
+                    for _ev in self.tail_renewal.as_evidences(round_no=_tr_wm):
                         evidences.append(_ev)
             except Exception as e:
                 logger.debug(f"[TailRenewal] update fail: {e}")
+
+        # Strictly causal researched feature digest (MA20 raw/clipped/slope, H2 peak decay, EMA log2, shock cluster, boxcar read-only)
+        if compute_researched_feature_digest is not None:
+            try:
+                _recent_c = list(getattr(self.engine, "recent_crashes", []) or [])[-80:]
+                _box_st = self.boxcar_engine.get_status() if getattr(self, "boxcar_engine", None) is not None else None
+                self._last_feature_digest = compute_researched_feature_digest(
+                    _recent_c,
+                    boxcar_status=_box_st,
+                    round_no=(int(round_no) if round_no else None),
+                )
+            except Exception as _fd_err:
+                logger.debug(f"[FeatureDigest] note: {_fd_err}")
 
         if getattr(self, "module_fusion", None) is not None and evidences:
             try:
@@ -5722,6 +6130,12 @@ class BettingManager:
             "fusion": getattr(self, "_last_fusion", None),
             "reasons": list(getattr(self, "_intel_reasons", []) or []),
             "calibrator": None,
+            "feature_digest": getattr(self, "_last_feature_digest", None),
+            "entry_window": (
+                self.entry_window_policy.state.to_dict()
+                if getattr(self, "entry_window_policy", None) is not None
+                else None
+            ),
             "precision": {
                 "size_mult_locked": getattr(self, "_seq_size_mult", None),
                 "post_deep_cold_left": int(getattr(self, "_post_deep_cold_left", 0) or 0),
@@ -8019,6 +8433,14 @@ class BettingManager:
         5. Dynamically updates dynamic stop-loss with solvency headroom.
         6. Clears all session lock barriers and re-engages normal betting.
         """
+        if bool(getattr(self, "_operator_halt_active", False)):
+            logger.warning("🛑 [RECALIBRATE] Refused while persistent operator halt is active.")
+            return (
+                "⛔ *RECALIBRATION REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                "• Run `/halt_reset` explicitly after reconciling pending/frozen state first."
+            )
+
         cur_bal = self.current_balance if self.current_balance is not None else (self.dry_run_balance if self.dry_run else 2500.0)
         
         # 1. Reset session counters
@@ -8035,12 +8457,17 @@ class BettingManager:
         self.sec_compound_step = 0
         self.sec_configured_multiplier = None
 
-        # Reset injector to clear any stale state from a locked session
+        # Reset injector only when enabled and not FROZEN / operator-aborted
         if getattr(self, "injector", None) is not None:
             try:
-                self.injector.abort_sequence("session_recalibrated")
-                self.injector.reset_on_primary_cycle_complete(won=False)
-                self._sync_injector_balance()
+                _inj = self.injector
+                if getattr(_inj, "state", None) == InjectorState.FROZEN:
+                    logger.warning("💉 [Injector] Recalibration kept FROZEN state pending manual reconciliation.")
+                else:
+                    _inj.abort_sequence("session_recalibrated")
+                    if bool(getattr(_inj, "enabled", False)):
+                        _inj.reset_on_primary_cycle_complete(won=False)
+                    self._sync_injector_balance()
             except Exception as e:
                 logger.debug(f"💉 [Injector] Recalibration reset note: {e}")
 
@@ -8102,6 +8529,14 @@ class BettingManager:
         - Resets all session locks, active sequences, tripling steps, and banked profit counters.
         - Persists full default config file to config_enhanced.yaml.
         """
+        if bool(getattr(self, "_operator_halt_active", False)):
+            logger.warning("🛑 [MASTER RESET] Refused while persistent operator halt is active.")
+            return (
+                "⛔ *MASTER RESET REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                "• Run `/halt_reset` explicitly after reconciling pending/frozen state first."
+            )
+
         if target_balance is not None and target_balance > 0:
             bal = float(target_balance)
         else:
@@ -8363,6 +8798,54 @@ class BettingManager:
             return signal, 0.0, self._tag_reason("FINAL_NON_BET", "non-BET signal")
 
         self._ensure_p0_authorities()
+        if bool(getattr(self, "_operator_halt_active", False)):
+            return "WAIT", 0.0, self._tag_reason(
+                "OPERATOR_HALT_ACTIVE",
+                f"Persistent operator halt active ({getattr(self, '_operator_halt_reason', '')})",
+            )
+
+        # Authoritative single entry-window policy check (shadow-first by default; active only when explicitly enabled & non-shadow)
+        ewp = getattr(self, "entry_window_policy", None)
+        if ewp is not None and bool(getattr(ewp, "enabled", False)) and not bool(getattr(ewp, "shadow_mode", True)):
+            try:
+                _in_active_seq = bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False))
+                _bal_ew = self._get_authoritative_balance()
+                _peak_ew = self._get_peak_balance(_bal_ew)
+                _dd_ew = self._get_drawdown_pct(_bal_ew, _peak_ew)
+                _fus = getattr(self, "_last_fusion", None) or {}
+                _fus_score = float(_fus.get("score", 0.0) or 0.0) if isinstance(_fus, dict) else 0.0
+                _hard_veto = bool(_fus.get("hard_veto", False)) if isinstance(_fus, dict) else False
+                _veto_rsn = str(_fus.get("veto_reason", "") or "") if isinstance(_fus, dict) else ""
+                _cra_dec = getattr(self, "last_capital_risk_decision", None)
+                _cra_allow_new = True
+                if _cra_dec is not None and not getattr(self.capital_risk, "shadow_mode", False):
+                    _cra_allow_new = getattr(_cra_dec, "action", None) not in (CapitalAction.STOP, CapitalAction.FREEZE)
+                _ew_allow, _ew_reason, _ew_meta = ewp.assess(
+                    round_no=int(getattr(self, "_last_completed_round_number", 0) or 0),
+                    proposed_stake=float(stake or 0.0),
+                    balance=float(_bal_ew),
+                    drawdown_pct=float(_dd_ew),
+                    fusion_score=_fus_score,
+                    hard_veto=_hard_veto,
+                    veto_reason=_veto_rsn,
+                    cra_allow_new_sequence=_cra_allow_new,
+                    has_candidate_signal=True,
+                )
+                self._last_entry_window_assessment = {
+                    "allow_entry": bool(_ew_allow),
+                    "reason": str(_ew_reason),
+                    "state": _ew_meta,
+                }
+                if not bool(_ew_allow) and (
+                    not _in_active_seq or str(_ew_reason).startswith("HARD_VETO")
+                ):
+                    return "WAIT", 0.0, self._tag_reason(
+                        f"ENTRY_WINDOW_{_ew_reason}",
+                        f"EntryWindowPolicy blocked ({_ew_reason})",
+                    )
+            except Exception as _ew_err:
+                logger.error(f"EntryWindowPolicy gate error: {_ew_err}")
+
         balance = self._get_authoritative_balance()
         reserved = max(0.0, float(other_panel_reserved or 0.0))
         cra_blocked = False
@@ -8501,6 +8984,32 @@ class BettingManager:
                     "capital_risk": json_safe(risk),
                     "fusion_shadow_telemetry": json_safe(_fusion_raw),
                     "fusion_decision_packet": json_safe(_fusion_dec),
+                    "fusion_diagnostics": json_safe({
+                        "supporting_modules": (_fusion_raw or {}).get("supporting_modules", []) if isinstance(_fusion_raw, dict) else [],
+                        "conflicting_modules": (_fusion_raw or {}).get("conflicting_modules", []) if isinstance(_fusion_raw, dict) else [],
+                        "agreement_ratio": (_fusion_raw or {}).get("agreement_ratio") if isinstance(_fusion_raw, dict) else None,
+                        "disagreement_score": (_fusion_raw or {}).get("disagreement_score") if isinstance(_fusion_raw, dict) else None,
+                        "correlation_group_weights": (_fusion_raw or {}).get("correlation_group_weights", {}) if isinstance(_fusion_raw, dict) else {},
+                        "correlation_damping_applied": (_fusion_raw or {}).get("correlation_damping_applied", False) if isinstance(_fusion_raw, dict) else False,
+                        "veto_sources": (_fusion_raw or {}).get("veto_sources", []) if isinstance(_fusion_raw, dict) else [],
+                        "configured_weights": ((_fusion_raw or {}).get("manifest") or {}).get("configured_weights", {}) if isinstance(_fusion_raw, dict) else {},
+                        "effective_weights": ((_fusion_raw or {}).get("manifest") or {}).get("confidence_adjusted_weights", {}) if isinstance(_fusion_raw, dict) else {},
+                        "excluded_modules": ((_fusion_raw or {}).get("manifest") or {}).get("excluded", []) if isinstance(_fusion_raw, dict) else [],
+                    }),
+                    "feature_digest": json_safe(getattr(self, "_last_feature_digest", None)),
+                    "entry_window": json_safe(
+                        self.entry_window_policy.state.to_dict()
+                        if getattr(self, "entry_window_policy", None) is not None
+                        else None
+                    ),
+                    "strategy_risk_outcomes": json_safe({
+                        "hunter_state": str(getattr(self, "hunter_state", "IDLE") or "IDLE"),
+                        "p2_denied_reason": getattr(self, "_p2_deny_reason", None),
+                        "size_mult_locked": getattr(self, "_seq_size_mult", None),
+                        "injector_stake": float(getattr(self, "last_injection_stake", 0.0) or 0.0),
+                        "cra_action": risk.action.value if (risk is not None and hasattr(risk, "action")) else None,
+                        "cra_reason_code": getattr(risk, "reason_code", None) if risk is not None else None,
+                    }),
                     "intel_reasons": json_safe(list(getattr(self, "_intel_reasons", []) or [])[:24]),
                 },
                 "mode": "dry_run" if bool(getattr(self, "dry_run", True)) else "live",
@@ -8859,6 +9368,11 @@ class BettingManager:
                 )
             except Exception as _ol_e:
                 self._record_ledger_fault("settle", f"round={round_no}: {_ol_e}")
+            if getattr(self, "entry_window_policy", None) is not None:
+                try:
+                    self.entry_window_policy.record_settlement(won=bool(won), round_no=int(round_no))
+                except Exception:
+                    pass
 
             # Phase E: decision ledger row
             try:
@@ -9232,6 +9746,7 @@ class BettingManager:
                     self._latest_trajectory_state = {
                         "risk_score": max(0.0, min(1.0, traj_risk)),
                         "state": traj_state,
+                        "round_no": int(round_no),
                         "raw": traj_diag
                     }
                 if traj_diag.get("stagnation_detected") and round_no % 30 == 0:
@@ -9567,7 +10082,10 @@ class BettingManager:
         if hasattr(self, "hazard_engine") and self.hazard_engine:
             try:
                 if hasattr(self.hazard_engine, "record_outcome"):
-                    self.hazard_engine.record_outcome(crash_val)
+                    try:
+                        self.hazard_engine.record_outcome(crash_val, round_no=int(round_no))
+                    except TypeError:
+                        self.hazard_engine.record_outcome(crash_val)
                 elif hasattr(self.hazard_engine, "evaluate"):
                     self.hazard_engine.evaluate(
                         depth=int(getattr(self.engine, "current_streak", 0) or 0),
@@ -9858,7 +10376,12 @@ class BettingManager:
         is_forced = getattr(self, "sec_force_override", False)
 
         # Evaluate Gamma-Poisson overload and session cooldown gates
-        overload_report = self.overload_detector.evaluate() if hasattr(self, "overload_detector") and self.overload_detector else None
+        overload_report = None
+        if hasattr(self, "overload_detector") and self.overload_detector:
+            try:
+                overload_report = self.overload_detector.evaluate(round_no=int(round_no))
+            except TypeError:
+                overload_report = self.overload_detector.evaluate()
         is_overloaded = overload_report.is_overloaded if overload_report else False
 
         # Phase 1.2: Direct tail gap ratio hard circuit-breaker (ratio >= 5.0)
@@ -11588,20 +12111,20 @@ class BettingManager:
             # Ensure injector sequence is armed whenever P1 is in an active martingale
             try:
                 if (
-                    getattr(self.injector, "enabled", True)
+                    not bool(getattr(self, "_operator_halt_active", False))
+                    and getattr(self.injector, "enabled", False)
                     and bool(getattr(self.engine, "active_bet_sequence", False) or self.engine.martingale_step > 0)
                     and not self.injector.is_active_sequence()
                 ):
                     _ibal = self.dry_run_balance if self.dry_run else (self.current_balance or self.real_balance or 0.0)
                     _ibal_d = Decimal(str(max(0.0, float(_ibal))))
-                    # Soften min balance for dry-run / scaled bankrolls
+                    # Soften min balance ONLY in dry-run (never lower configured safety floor in live mode)
                     try:
-                        if _ibal_d < getattr(self.injector, "min_balance_required", Decimal("999999")):
-                            if self.dry_run or _ibal_d >= Decimal("100"):
-                                self.injector.min_balance_required = min(
-                                    getattr(self.injector, "min_balance_required", Decimal("500")),
-                                    Decimal(str(max(100.0, float(_ibal) * 0.05))),
-                                )
+                        if self.dry_run and _ibal_d < getattr(self.injector, "min_balance_required", Decimal("999999")):
+                            self.injector.min_balance_required = min(
+                                getattr(self.injector, "min_balance_required", Decimal("500")),
+                                Decimal(str(max(100.0, float(_ibal) * 0.05))),
+                            )
                     except Exception:
                         pass
                     _sid = f"p1-{int(round_no)}-{int(self.engine.martingale_step)}"
@@ -11811,10 +12334,24 @@ class BettingManager:
             self.last_injection_stake = 0.0
 
 
-        # Fallback turbo inject when module is silent but capital hierarchy has injector budget
+        # Fallback turbo inject ONLY when injector is explicitly enabled, unhalted, and CRA permits
         try:
+            _inj_obj = getattr(self, "injector", None)
+            _inj_ok_state = (
+                _inj_obj is not None
+                and bool(getattr(_inj_obj, "enabled", False))
+                and not bool(getattr(self, "_operator_halt_active", False))
+                and getattr(_inj_obj, "state", None) not in (
+                    InjectorState.FROZEN, InjectorState.ABORTED, InjectorState.EXHAUSTED
+                )
+            )
+            _cra_allows_fb = True
+            if self.last_capital_risk_decision is not None and not getattr(self.capital_risk, "shadow_mode", False):
+                _cra_allows_fb = float(getattr(self.last_capital_risk_decision, "max_stake", 0.0) or 0.0) > 0.0
             if (
-                primary_action == "BET"
+                _inj_ok_state
+                and _cra_allows_fb
+                and primary_action == "BET"
                 and primary_stake > 0
                 and float(inj_amount or 0) <= 0
                 and bool(getattr(self.engine, "active_bet_sequence", False) or self.engine.martingale_step > 0)
@@ -12017,6 +12554,11 @@ class BettingManager:
                         self.sg_register_place("P1", float(primary_stake), int(round_no + 1))
                     except Exception:
                         pass
+                    if getattr(self, "entry_window_policy", None) is not None:
+                        try:
+                            self.entry_window_policy.record_entry(round_no=int(round_no + 1), stake=float(primary_stake))
+                        except Exception as _ew_rec_err:
+                            logger.debug(f"EntryWindowPolicy record_entry note: {_ew_rec_err}")
                     try:
                         db_manager.insert_bet(
                             round_no=round_no + 1,
@@ -14119,10 +14661,21 @@ class BettingManager:
             self.engine.base_T = int(strat_cfg.get("T", self.engine.base_T))
             self.engine.base_M = int(strat_cfg.get("M", self.engine.base_M))
 
-            # Reload injector config
+            # Reload injector config (never bypass active operator halt; disabling aborts armed sequence)
             if hasattr(self, "injector") and self.injector:
                 inj_cfg = self.config.get("injector", {})
-                self.injector.enabled = self.injector._as_bool(inj_cfg.get("enabled", False))
+                req_inj_enabled = self.injector._as_bool(inj_cfg.get("enabled", False))
+                if bool(getattr(self, "_operator_halt_active", False)) and req_inj_enabled:
+                    logger.warning("🛑 [Config Reload] Refusing to re-enable injector while persistent operator halt is active.")
+                    req_inj_enabled = False
+                if not req_inj_enabled:
+                    if hasattr(self.injector, "disable"):
+                        self.injector.disable(reason="config_disabled")
+                    else:
+                        self.injector.enabled = False
+                        self.injector.abort_sequence("config_disabled")
+                else:
+                    self.injector.enabled = True
                 self.injector.trigger_after_losses = self.injector._clamp_int(inj_cfg.get("trigger_after_losses", 5), 0, 15)
                 self.injector.start_stake_base = self.injector._as_decimal(inj_cfg.get("start_stake", 25.0), min_v=Decimal("1"))
                 self.injector.max_injection_bets = self.injector._clamp_int(inj_cfg.get("max_injection_bets", 6), 1, 12)
@@ -14133,6 +14686,9 @@ class BettingManager:
                 if hasattr(self.injector, "advisor") and self.injector.advisor:
                     self.injector.advisor.reload_config(inj_cfg.get("intelligence", {}))
                 self._sync_injector_balance()
+            if bool(getattr(self, "_operator_halt_active", False)) and bool(getattr(self, "auto_bet_enabled", False)):
+                logger.warning("🛑 [Config Reload] Forcing auto_bet_enabled=False while persistent operator halt is active.")
+                self.auto_bet_enabled = False
 
             self._last_config_mtime = os.path.getmtime(cfg_path)
             self._config_drift_detected = False
@@ -15507,6 +16063,23 @@ class BettingManager:
 
         # Dedicated Turbo Boost command lane hook (EXPRESS priority, zero queue wait behind normal traffic)
         if command.startswith("/turbo") or command == "/boost":
+            sub_peek = args[0].lower() if args else ""
+            is_turbo_abort = (
+                command in ("/turbo_off", "/turbo_abort", "/turbo_exit", "/turbo_halt")
+                or sub_peek in ("off", "abort", "exit", "stop", "halt")
+            )
+            if (not is_turbo_abort) and bool(getattr(self, "_operator_halt_active", False)):
+                halt_msg = (
+                    "⛔ *TURBO COMMAND REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    "• Only abort/status actions are allowed until `/halt_reset` succeeds."
+                )
+                if sub_peek not in ("status", "") or command in ("/turbo_on", "/turbo_start", "/boost"):
+                    await self.send_telegram_alert(
+                        halt_msg, target_chat_id=chat_id, is_automatic=False,
+                        custom_token=token, alert_type="turbo",
+                    )
+                    return halt_msg
             turbo_handler = getattr(self, "_turbo_command_handler", None)
             if callable(turbo_handler):
                 try:
@@ -15529,25 +16102,48 @@ class BettingManager:
             pl_status = self.get_telegram_pipeline_status()
             cmd_st = pl_status.get("commands", {})
             ob_st = pl_status.get("outbound", {})
-            sub = args[0].lower() if args else ""
-            if command in ("/turbo_off", "/turbo_abort", "/turbo_exit", "/turbo_halt") or sub in ("off", "abort", "exit", "stop", "halt"):
+            inj = getattr(self, "injector", None)
+            sub = sub_peek
+            if is_turbo_abort:
                 pl = getattr(self, "_tg_pipeline", None)
                 if pl is not None:
-                    pl.turbo_abort_epoch += 1
+                    pl.turbo_abort_epoch = int(getattr(pl, "turbo_abort_epoch", 0) or 0) + 1
+                new_epoch_rb = int(getattr(pl, "turbo_abort_epoch", 0) or 0) if pl is not None else 0
+                inj_res: Dict[str, Any] = {"enabled": False, "state": "UNAVAILABLE", "verified": True}
+                if inj is not None:
+                    if hasattr(inj, "disable"):
+                        inj_res = inj.disable(reason="turbo_abort_command")
+                    else:
+                        inj.enabled = False
+                        inj.abort_sequence("turbo_abort_command")
+                        inj_res = {"enabled": bool(inj.enabled), "state": inj.state.value, "verified": not inj.enabled}
+                if "injector" not in self.config or not isinstance(self.config.get("injector"), dict):
+                    self.config["injector"] = {}
+                self.config["injector"]["enabled"] = False
+                try:
+                    self.save_config_file()
+                    self.save_status()
+                except Exception:
+                    pass
                 msg = (
-                    "🛑 *TURBO PRIORITY ABORT ACKNOWLEDGED*\n\n"
-                    "• Priority lane: `EXPRESS (zero-wait)`\n"
-                    "• Queued turbo actions invalidated immediately.\n"
-                    "• Note: Dedicated Turbo Mode handler is not yet attached; baseline engine remains untouched."
+                    "🛑 *TURBO / INJECTOR ABORT — READ-BACK*\n\n"
+                    "• Status: `Received → Authorized → Applied → "
+                    f"{'Verified' if inj_res.get('verified') else 'Unverified'}`\n"
+                    "• Separate Turbo Engine: `NONE (mapped to FinalStakeInjector)`\n"
+                    f"• Queued Turbo Epoch Read-Back: `{new_epoch_rb}`\n"
+                    f"• Injector Enabled: `{inj_res.get('enabled')}` | State: `{inj_res.get('state')}`\n"
+                    f"• Sequence Aborted: `{inj_res.get('sequence_aborted', False)}` | Frozen Pending: `{inj_res.get('frozen_pending', False)}`\n"
+                    "• Note: Stopping the injector does not cancel an already-accepted exchange bet."
                 )
             else:
+                tc = self.get_turbo_control_status() if hasattr(self, "get_turbo_control_status") else {}
                 msg = (
-                    "⚡ *TURBO BOOST DEDICATED PIPELINE — READY*\n\n"
+                    "⚡ *TURBO CONTROL & INJECTOR STATUS*\n\n"
+                    f"• Separate Turbo Mode Present: `{tc.get('separate_turbo_mode_present', False)}`\n"
+                    f"• Dedicated Handler Attached: `{tc.get('handler_attached', False)}`\n"
                     f"• Lane Active: `{'YES' if cmd_st.get('running') else 'NO'}` (`TURBO_PRIORITY`, TTL=`20s`)\n"
-                    f"• Turbo Queue Depth: `{cmd_st.get('queue_depths', {}).get('TURBO_PRIORITY', 0)}`\n"
-                    f"• Outbound Express Queue: `{ob_st.get('queue_depths', {}).get('EXPRESS', 0)}`\n"
-                    f"• Abort Epoch: `{cmd_st.get('turbo_abort_epoch', 0)}` | Safety Epoch: `{cmd_st.get('safety_halt_epoch', 0)}`\n"
-                    "• Hook: Use `register_turbo_command_handler()` when activating Turbo Mode controls."
+                    f"• Mapped Module: `FinalStakeInjector` (`enabled={tc.get('injector_enabled')}`, `state={tc.get('injector_state')}`)\n"
+                    f"• Abort Epoch: `{cmd_st.get('turbo_abort_epoch', 0)}` | Safety Epoch: `{cmd_st.get('safety_halt_epoch', 0)}`"
                 )
             await self.send_telegram_alert(
                 msg, target_chat_id=chat_id, is_automatic=False,
@@ -15806,14 +16402,23 @@ class BettingManager:
             status_str = "🟢 *ACTIVE (Forcing bets when streak >= T)*" if self.bypass_agm_signal else "🔴 *INACTIVE (Relying fully on AGM safety signals)*"
             response_text = f"🔄 *AGM Bypass Status Updated*\nBypass state is now: {status_str}"
         elif command == "/toggle":
-            self.auto_bet_enabled = not self.auto_bet_enabled
-            if "bot" in self.config:
-                self.config["bot"]["auto_bet"] = self.auto_bet_enabled
-            self.save_config_file()
-            self.save_status()
-            
-            status_str = "🟢 *ENABLED*" if self.auto_bet_enabled else "🔴 *DISABLED*"
-            response_text = f"🔄 *Auto Betting State Updated*\nAutomated Bet Placement is now {status_str}."
+            target_enabled = not bool(self.auto_bet_enabled)
+            if target_enabled and bool(getattr(self, "_operator_halt_active", False)):
+                response_text = (
+                    "⛔ *AUTO-BET ENABLE REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    f"• *Auto-Bet Enabled:* `{self.auto_bet_enabled}` (read-back)\n"
+                    "• Run `/halt_reset` explicitly after reconciling pending/frozen state before enabling auto-bet."
+                )
+            else:
+                self.auto_bet_enabled = target_enabled
+                if "bot" in self.config:
+                    self.config["bot"]["auto_bet"] = self.auto_bet_enabled
+                self.save_config_file()
+                self.save_status()
+                
+                status_str = "🟢 *ENABLED*" if self.auto_bet_enabled else "🔴 *DISABLED*"
+                response_text = f"🔄 *Auto Betting State Updated*\nAutomated Bet Placement is now {status_str}."
         elif command in ("/mode", "/dryrun", "/dry_run", "/simulation", "/demo"):
             if args:
                 arg_val = args[0].lower()
@@ -16128,7 +16733,10 @@ class BettingManager:
             else:
                 status_str = "🔓 *UNLOCKED* (Dynamic T/M adjuster active with Class 7+ cold streak verification)."
                 
-            response_text = f"⚙️ *T/M Adjuster Lock State Updated*\nAdjuster is now {status_str}"
+            response_text = (
+                f"⚙️ *T/M Adjuster Lock State Updated*\nAdjuster is now {status_str}\n"
+                "_(Note: `/unlock` only unlocks the T/M adjuster; use `/unlock_session` for session locks, `/clear_locks` for direct lock clear, or `/halt_reset` for persistent halt.)_"
+            )
         elif command in ("/nro", "/nro_dynamic", "/dynamic_t"):
             if args:
                 arg_val = args[0].lower()
@@ -16314,19 +16922,33 @@ class BettingManager:
                 f"💡 Use `/recalibrate` or `/unlock_session` to re-anchor bankroll and start a new trading leg."
             )
         elif command in ("/master_reset", "/bulletproof_reset", "/factory_reset", "/reset_master"):
-            target_bal = None
-            if args:
-                try:
-                    target_bal = float(args[0])
-                except ValueError:
-                    target_bal = None
-            await self.update_balance()
-            master_report = self.master_reset_bulletproof(target_balance=target_bal)
-            response_text = master_report
+            if bool(getattr(self, "_operator_halt_active", False)):
+                response_text = (
+                    "⛔ *MASTER RESET REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    "• Run `/halt_reset` explicitly after reconciling pending/frozen state before `/master_reset`."
+                )
+            else:
+                target_bal = None
+                if args:
+                    try:
+                        target_bal = float(args[0])
+                    except ValueError:
+                        target_bal = None
+                await self.update_balance()
+                master_report = self.master_reset_bulletproof(target_balance=target_bal)
+                response_text = master_report
         elif command in ("/unlock_session", "/resume_session", "/recalibrate", "/recalibrate_session", "/reset", "/reset_limits", "/reset_locks", "/reset_session"):
-            await self.update_balance()
-            recal_report = self.recalibrate_session_with_available_returns()
-            response_text = recal_report
+            if bool(getattr(self, "_operator_halt_active", False)):
+                response_text = (
+                    "⛔ *UNLOCK/RESET REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    "• Run `/halt_reset` explicitly after reconciling pending/frozen state before resetting or resuming."
+                )
+            else:
+                await self.update_balance()
+                recal_report = self.recalibrate_session_with_available_returns()
+                response_text = recal_report
         elif command in ("/set_retain", "/set_retain_fraction", "/set_profit_retain"):
             if not args:
                 cur_frac = getattr(self, "profit_retain_fraction", 0.50)
@@ -16914,21 +17536,50 @@ class BettingManager:
                 else:
                     enabled = not bool(self.injector.enabled)
 
-                self.injector.enabled = enabled
-                if "injector" not in self.config or not isinstance(self.config["injector"], dict):
-                    self.config["injector"] = {}
-                self.config["injector"]["enabled"] = enabled
-                self.save_config_file()
-                self.save_status()
-                st_str = "🟢 *ENABLED (Deep-Martingale Turbo Profit Exploit Active)*" if enabled else "🔴 *DISABLED (Standard staking progression only)*"
-                response_text = (
-                    f"💉 *FINAL STAKE INJECTOR MODULE*\n\n"
-                    f"• *Status:* {st_str}\n"
-                    f"• *Trigger:* `>= {self.injector.trigger_after_losses}` primary consecutive losses\n"
-                    f"• *Start Stake:* `{self.injector.start_stake_base}` KES (Scaled: `{self.injector.start_stake_scaled}` KES)\n"
-                    f"• *Max Bets:* `{self.injector.max_injection_bets}` consecutive wagers\n"
-                    f"• *Min Balance Floor:* `{self.injector.min_balance_required}` KES"
-                )
+                if enabled and bool(getattr(self, "_operator_halt_active", False)):
+                    response_text = (
+                        "⛔ *Injector Enable Refused:* Persistent operator halt is ACTIVE.\n"
+                        "Resolve the underlying issue and run `/halt_reset` before enabling the injector."
+                    )
+                elif enabled and getattr(self.injector, "state", None) == InjectorState.FROZEN:
+                    response_text = (
+                        "⛔ *Injector Enable Refused:* Injector state is `FROZEN` with pending bet.\n"
+                        "Reconcile first using `/injector_resolve <win|loss|void>`."
+                    )
+                else:
+                    inj_res = None
+                    if not enabled:
+                        pl = getattr(self, "_tg_pipeline", None)
+                        if pl is not None:
+                            pl.turbo_abort_epoch = int(getattr(pl, "turbo_abort_epoch", 0) or 0) + 1
+                        if hasattr(self.injector, "disable"):
+                            inj_res = self.injector.disable(reason="operator_disabled")
+                        else:
+                            self.injector.enabled = False
+                            self.injector.abort_sequence("operator_disabled")
+                    else:
+                        self.injector.enabled = True
+                    if "injector" not in self.config or not isinstance(self.config["injector"], dict):
+                        self.config["injector"] = {}
+                    self.config["injector"]["enabled"] = bool(self.injector.enabled)
+                    self.save_config_file()
+                    self.save_status()
+                    rb_state = self.injector.state.value if hasattr(self.injector.state, "value") else str(self.injector.state)
+                    rb_verified = (not self.injector.enabled and not self.injector.is_active_sequence()) if not enabled else bool(self.injector.enabled)
+                    st_str = "🟢 *ENABLED (FinalStakeInjector / Turbo Exploit)*" if self.injector.enabled else "🔴 *DISABLED (Armed/Active sequence aborted)*"
+                    extra = ""
+                    if inj_res is not None:
+                        extra = f"\n• *Sequence Aborted:* `{inj_res.get('sequence_aborted')}` | *Frozen Pending:* `{inj_res.get('frozen_pending')}`"
+                    response_text = (
+                        f"💉 *FINAL STAKE INJECTOR MODULE*\n\n"
+                        f"• *Lifecycle:* `Received → Authorized → Applied → {'Verified' if rb_verified else 'Unverified'}`\n"
+                        f"• *Status:* {st_str}\n"
+                        f"• *Read-Back State:* `{rb_state}` (`enabled={self.injector.enabled}`){extra}\n"
+                        f"• *Trigger:* `>= {self.injector.trigger_after_losses}` primary consecutive losses\n"
+                        f"• *Start Stake:* `{self.injector.start_stake_base}` KES (Scaled: `{self.injector.start_stake_scaled}` KES)\n"
+                        f"• *Max Bets:* `{self.injector.max_injection_bets}` consecutive wagers\n"
+                        f"• *Min Balance Floor:* `{self.injector.min_balance_required}` KES"
+                    )
 
         elif command in ("/injector_status", "/injector_audit", "/injector_telemetry"):
             if hasattr(self, "injector") and self.injector:
@@ -17266,7 +17917,14 @@ class BettingManager:
                     response_text = f"📋 *Last {len(recs)} Injector Telemetry Decisions:*\n\n" + "\n".join(lines)
         
         elif command in ("/run", "/start_app"):
-            if hasattr(self, "scraper") and self.scraper:
+            if bool(getattr(self, "_operator_halt_active", False)):
+                response_text = (
+                    "⛔ *RESUME REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    f"• *Auto-Bet Enabled:* `{self.auto_bet_enabled}` (read-back)\n"
+                    "• Resolve the underlying issue and run `/halt_reset` explicitly before `/run`."
+                )
+            elif hasattr(self, "scraper") and self.scraper:
                 self.scraper.system_mode = "RUNNING"
                 self.auto_bet_enabled = True
                 self.is_stop_loss_locked = False
@@ -17288,48 +17946,73 @@ class BettingManager:
             else:
                 response_text = "❌ *Error:* Scraper instance is not connected."
 
-        elif command in ("/unlock", "/reset_session", "/reset_locks", "/clear_locks"):
-            self.is_stop_loss_locked = False
-            self.is_profit_target_locked = False
-            self.session_lock_reason = ""
-            self.engine.session_active = True
-            self.engine.profit = 0.0
-            self.engine.martingale_step = 0
-            self.engine.active_bet_sequence = False
-            self.auto_bet_enabled = True
-            if "bot" in self.config:
-                self.config["bot"]["auto_bet"] = True
-            self.last_signal = "WAIT"
-            self.last_reason = "Session locks manually reset via command."
-            self.save_config_file()
-            self.save_status()
-            response_text = (
-                "🔓 *SESSION LOCKS CLEARED & RESET* 🔓\n\n"
-                "• Stop-Loss Lock: *RELEASED*\n"
-                "• Profit-Target Lock: *RELEASED*\n"
-                "• Session Active: *TRUE*\n"
-                "• Session Profit: `0.00 KES` (Reset)\n"
-                "• Auto-Betting: *ENABLED*\n"
-                "• Sequence Step: `0` (Idle)\n"
-                "• Ready for fresh betting operations."
-            )
-
-        elif command in ("/stop", "/stop_app"):
-            if hasattr(self, "scraper") and self.scraper:
-                self.scraper.system_mode = "STOPPED"
-                self.auto_bet_enabled = False
-                if "bot" not in self.config:
-                    self.config["bot"] = {}
-                self.config["bot"]["auto_bet"] = False
+        elif command == "/clear_locks":
+            if bool(getattr(self, "_operator_halt_active", False)):
+                response_text = (
+                    "⛔ *CLEAR LOCKS REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    "• Run `/halt_reset` explicitly after reconciling pending/frozen state before `/clear_locks`."
+                )
+            else:
+                self.is_stop_loss_locked = False
+                self.is_profit_target_locked = False
+                self.session_lock_reason = ""
+                self.engine.session_active = True
+                self.engine.profit = 0.0
+                self.engine.martingale_step = 0
+                self.engine.active_bet_sequence = False
+                self.auto_bet_enabled = True
+                if "bot" in self.config:
+                    self.config["bot"]["auto_bet"] = True
+                self.last_signal = "WAIT"
+                self.last_reason = "Session locks manually reset via command."
                 self.save_config_file()
                 self.save_status()
                 response_text = (
-                    "🔴 *System Mode: STOPPED* 🔴\n\n"
-                    "• Scraper stream scanning is suspended.\n"
-                    "• Automated Betting is **DISABLED**."
+                    "🔓 *SESSION LOCKS CLEARED & RESET* 🔓\n\n"
+                    "• Stop-Loss Lock: *RELEASED*\n"
+                    "• Profit-Target Lock: *RELEASED*\n"
+                    "• Session Active: *TRUE*\n"
+                    "• Session Profit: `0.00 KES` (Reset)\n"
+                    "• Auto-Betting: *ENABLED*\n"
+                    "• Sequence Step: `0` (Idle)\n"
+                    "• Ready for fresh betting operations."
                 )
-            else:
-                response_text = "❌ *Error:* Scraper instance is not connected."
+
+        elif command in ("/stop", "/stop_app", "/halt", "/panic", "/kill", "/estop"):
+            halt_reason = " ".join(args).strip() if args else f"operator_command:{command}"
+            res = self._engage_operator_halt(
+                reason=halt_reason,
+                source="telegram",
+                actor=str(chat_id),
+                command=command,
+                system_mode="STOPPED",
+            )
+            inj_rb = res.get("injector", {}) if isinstance(res.get("injector"), dict) else {}
+            stage = "Verified" if res.get("verified") else ("Applied (persistence unverified)" if res.get("applied") else "PARTIAL — check logs")
+            response_text = (
+                f"🛑 *GLOBAL OPERATOR HALT ({command.upper()})* 🛑\n\n"
+                f"• *Status:* `Received → Authorized → Applied → {stage}`\n"
+                f"• *Operator Halt Active:* `{res.get('operator_halt_active')}` (disk persisted: `{res.get('halt_persisted')}`)\n"
+                f"• *Auto-Bet Enabled:* `{res.get('auto_bet_enabled')}`\n"
+                f"• *Scraper Mode:* `{res.get('system_mode')}` (attached: `{res.get('scraper_attached')}`)\n"
+                f"• *Injector:* `enabled={inj_rb.get('enabled')}` | `state={inj_rb.get('state')}` | `aborted={inj_rb.get('sequence_aborted', False)}` | `frozen={inj_rb.get('frozen_pending', False)}`\n"
+                f"• *Reason:* `{halt_reason}`\n"
+                f"• *Limitation:* {res.get('limitations')}\n"
+                "• Use `/halt_reset` only after verifying no unresolved orders remain."
+            )
+
+        elif command == "/halt_reset":
+            reset_reason = " ".join(args).strip() if args else "operator_halt_reset"
+            ok, msg, rb = self._clear_operator_halt(reason=reset_reason, actor=str(chat_id))
+            stage = "Verified" if rb.get("verified") else ("Refused" if not ok else "Unverified")
+            response_text = (
+                f"{'✅' if ok else '⛔'} *OPERATOR HALT RESET — {stage}*\n\n"
+                f"• *Result:* {msg}\n"
+                f"• *Operator Halt Active:* `{rb.get('operator_halt_active')}`\n"
+                f"• *Auto-Bet Enabled:* `{rb.get('auto_bet_enabled', self.auto_bet_enabled)}`\n"
+                f"• *Injector:* `enabled={rb.get('injector_enabled')}` | `state={rb.get('injector_state')}`"
+            )
 
         elif command == "/sleep":
             if hasattr(self, "scraper") and self.scraper:

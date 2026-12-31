@@ -164,7 +164,12 @@ class GammaOverloadDetector:
 
         return regularized_lower_gamma(alpha_post, beta_post * p_hist)
 
-    def evaluate(self) -> OverloadReport:
+    def get_status(self) -> Dict[str, Any]:
+        """Return last evaluated overload snapshot (empty dict if never evaluated)."""
+        last = getattr(self, "last", None)
+        return dict(last) if isinstance(last, dict) else {}
+
+    def evaluate(self, *, round_no: Optional[int] = None) -> OverloadReport:
         """
         Evaluates current tail-class conditions. Returns comprehensive OverloadReport.
         """
@@ -209,7 +214,7 @@ class GammaOverloadDetector:
 
         reason_str = " | ".join(reasons) if reasons else "Normal tail distribution"
 
-        return OverloadReport(
+        report = OverloadReport(
             is_overloaded=is_overloaded,
             reason=reason_str,
             combined_score=round(combined_score, 2),
@@ -222,3 +227,23 @@ class GammaOverloadDetector:
                 "posterior": self.posterior_threshold,
             },
         )
+        status_payload: Dict[str, Any] = {
+            "is_overloaded": bool(is_overloaded),
+            "cluster": bool(is_overloaded),
+            "reason": reason_str,
+            "combined_score": round(combined_score, 2),
+            "score": round(combined_score, 2),
+            "threshold": float(self.surprise_threshold),
+            "p_drought_10": round(p_d10, 4),
+            "p_drought_9": round(p_d9, 4),
+            "p_drought_8": round(p_d8, 4),
+            "per_class": per_class,
+            "thresholds": {
+                "surprise": self.surprise_threshold,
+                "posterior": self.posterior_threshold,
+            },
+        }
+        if round_no is not None:
+            status_payload["round_no"] = int(round_no)
+        self.last = status_payload
+        return report
