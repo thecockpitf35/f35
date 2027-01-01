@@ -983,6 +983,11 @@ class BettingManager:
         self.near_t_min_pending_units = float(p2r.get("near_t_min_pending_units", 2.0) or 2.0)
         self.max_absorb_frac_unit = float(p2r.get("max_absorb_fraction_of_unit", 0.50) or 0.50)
         self.max_absorb_frac_step0 = float(p2r.get("max_absorb_fraction_step0", 0.50) or 0.50)
+        # P2 Bet-1 bounded martingale recovery (funded/gated by P1 resources)
+        self.p2_bet1_martingale_enabled = bool(p2r.get("bet1_martingale_enabled", True))
+        self.p2_bet1_martingale_max_depth = max(0, min(4, int(p2r.get("bet1_martingale_max_depth", 2) or 0)))
+        self.p2_bet1_martingale_max_stake_mult = max(1.0, float(p2r.get("bet1_martingale_max_stake_mult", 4.0) or 4.0))
+        self.p2_bet1_martingale_cooldown_rounds = max(0, int(p2r.get("bet1_martingale_cooldown_rounds", 1) or 0))
         self._sec_last_chain_round = 0
         self._sec_loss_lock_until_round = 0
         self.sec_require_primary_idle = bool(control_cfg.get("sec_require_primary_idle", False))
@@ -1261,6 +1266,12 @@ class BettingManager:
         self.sec_bet_round_no = 0
         self.sec_target_multiplier = 2.0
         self.sec_configured_multiplier = None
+        # P2 Bet-1 bounded recovery martingale & clean-win compounding gate
+        self.sec_recovery_step = 0
+        self.sec_recovery_cum_loss = 0.0
+        self.sec_recovery_active_on_bet = False
+        self.sec_compounding_postponed = False
+        self._p2_pending_chain_profit = 0.0
         # Exact post-gate authorized stakes from the most recent _final_execution_gate run.
         # None = gate has not overridden this round; 0.0 = gate suppressed; >0 = exact authorized KES.
         self._last_p1_authorized_stake: Optional[float] = None
@@ -2813,6 +2824,9 @@ class BettingManager:
                     "current_M": int(self.engine.current_M),
                     "martingale_step": int(self.engine.martingale_step),
                     "martingale_start_stake": float(self.engine.martingale_start_stake),
+                    "active_seq_actual_start_stake": float(getattr(self.engine, "active_seq_actual_start_stake", 0.0) or 0.0),
+                    "active_seq_last_stake": float(getattr(self.engine, "active_seq_last_stake", 0.0) or 0.0),
+                    "active_seq_drawdown": float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0),
                     "active_bet_sequence": bool(self.engine.active_bet_sequence),
                     "profit": float(self.engine.profit),
                     "session_active": bool(getattr(self.engine, "session_active", True)),
@@ -2832,6 +2846,11 @@ class BettingManager:
                     "sec_current_stake": float(getattr(self, "sec_current_stake", 0.0)),
                     "sec_compound_step": int(getattr(self, "sec_compound_step", 0)),
                     "sec_target_rounds": int(getattr(self, "sec_target_rounds", 0)),
+                    "sec_recovery_step": int(getattr(self, "sec_recovery_step", 0) or 0),
+                    "sec_recovery_cum_loss": float(getattr(self, "sec_recovery_cum_loss", 0.0) or 0.0),
+                    "sec_recovery_active_on_bet": bool(getattr(self, "sec_recovery_active_on_bet", False)),
+                    "sec_compounding_postponed": bool(getattr(self, "sec_compounding_postponed", False)),
+                    "_p2_pending_chain_profit": float(getattr(self, "_p2_pending_chain_profit", 0.0) or 0.0),
                     "p2_generation_budget": float(getattr(self, "p2_generation_budget", 0.0) or 0.0),
                     "wagerable_balance": float(self.get_wagerable_balance()) if hasattr(self, "get_wagerable_balance") else 0.0,
                 },
@@ -3044,6 +3063,12 @@ class BettingManager:
                 # Check if we had an active bet sequence
                 self.engine.active_bet_sequence = strat.get("active_bet_sequence", self.engine.martingale_step > 0)
                 self.engine.martingale_start_stake = float(strat.get("martingale_start_stake", self.engine.base_unit))
+                if "active_seq_actual_start_stake" in strat:
+                    self.engine.active_seq_actual_start_stake = float(strat["active_seq_actual_start_stake"] or 0.0)
+                if "active_seq_last_stake" in strat:
+                    self.engine.active_seq_last_stake = float(strat["active_seq_last_stake"] or 0.0)
+                if "active_seq_drawdown" in strat:
+                    self.engine.active_seq_drawdown = float(strat["active_seq_drawdown"] or 0.0)
                 
                 # Recover secondary panel state
                 if "sec_state" in strat:
@@ -3058,6 +3083,16 @@ class BettingManager:
                     self.sec_compound_step = int(strat["sec_compound_step"])
                 if "sec_target_rounds" in strat:
                     self.sec_target_rounds = int(strat["sec_target_rounds"])
+                if "sec_recovery_step" in strat:
+                    self.sec_recovery_step = int(strat["sec_recovery_step"] or 0)
+                if "sec_recovery_cum_loss" in strat:
+                    self.sec_recovery_cum_loss = float(strat["sec_recovery_cum_loss"] or 0.0)
+                if "sec_recovery_active_on_bet" in strat:
+                    self.sec_recovery_active_on_bet = bool(strat["sec_recovery_active_on_bet"])
+                if "sec_compounding_postponed" in strat:
+                    self.sec_compounding_postponed = bool(strat["sec_compounding_postponed"])
+                if "_p2_pending_chain_profit" in strat:
+                    self._p2_pending_chain_profit = float(strat["_p2_pending_chain_profit"] or 0.0)
 
                 if "injector" in status_data and isinstance(status_data["injector"], dict):
                     self._saved_injector_status = status_data["injector"]
@@ -8130,6 +8165,9 @@ class BettingManager:
                 self.engine.active_bet_sequence = False
                 self.engine.martingale_step = 0
                 self.engine.martingale_start_stake = 0.0
+                self.engine.active_seq_actual_start_stake = 0.0
+                self.engine.active_seq_last_stake = 0.0
+                self.engine.active_seq_drawdown = 0.0
                 self.sec_state = "IDLE"
                 self.sec_compound_step = 0
                 self.sec_configured_multiplier = None
@@ -8200,6 +8238,9 @@ class BettingManager:
                 self.engine.active_bet_sequence = False
                 self.engine.martingale_step = 0
                 self.engine.martingale_start_stake = 0.0
+                self.engine.active_seq_actual_start_stake = 0.0
+                self.engine.active_seq_last_stake = 0.0
+                self.engine.active_seq_drawdown = 0.0
                 self.sec_state = "IDLE"
                 self.sec_compound_step = 0
                 self.sec_configured_multiplier = None
@@ -8591,6 +8632,9 @@ class BettingManager:
             self.engine.active_bet_sequence = False
             self.engine.martingale_step = 0
             self.engine.martingale_start_stake = 0.0
+            self.engine.active_seq_actual_start_stake = 0.0
+            self.engine.active_seq_last_stake = 0.0
+            self.engine.active_seq_drawdown = 0.0
             self.sec_state = "IDLE"
             self.sec_compound_step = 0
             self.sec_loss_cooldown = 0
@@ -8690,6 +8734,9 @@ class BettingManager:
         self.engine.active_bet_sequence = False
         self.engine.martingale_step = 0
         self.engine.martingale_start_stake = 0.0
+        self.engine.active_seq_actual_start_stake = 0.0
+        self.engine.active_seq_last_stake = 0.0
+        self.engine.active_seq_drawdown = 0.0
         self.sec_state = "IDLE"
         self.sec_compound_step = 0
         self.sec_configured_multiplier = None
@@ -9140,6 +9187,48 @@ class BettingManager:
                 f"🛡️ [Final Execution Gate] Stake floored/capped: "
                 f"{stake:.2f} -> {auth.approved_int} KES (binding={auth.binding_limit_name})"
             )
+
+        # Hard No-Loss Mid-Ladder Placement Guard (P1 active Martingale sequence)
+        if (
+            str(panel_id).upper() == "P1"
+            and bool(getattr(self.engine, "active_bet_sequence", False))
+        ):
+            _seq_dd_gate = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
+            if _seq_dd_gate > 0.0:
+                _t_owns_gate = bool(getattr(self, "_turbo_owns_p1", False))
+                _mult_gate = max(
+                    1.01,
+                    float(
+                        getattr(self, "_turbo_target_p1", 2.0)
+                        if _t_owns_gate
+                        else (getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0)
+                    ),
+                )
+                _edge_gate = max(0.01, _mult_gate - 1.0)
+                _req_pos_gate = bool(
+                    (self.config.get("capital_protection") or {}).get("require_net_positive_step_recovery", True)
+                    if isinstance(getattr(self, "config", None), dict)
+                    else True
+                )
+                _proj_gain = float(auth.approved_int) * _edge_gate
+                _fails_no_loss = (
+                    (_proj_gain <= _seq_dd_gate + 1e-9)
+                    if _req_pos_gate
+                    else (_proj_gain + 1e-9 < _seq_dd_gate)
+                )
+                if _fails_no_loss:
+                    if commit_reservation:
+                        try:
+                            self.capital_auth.release(rid)
+                        except Exception:
+                            pass
+                    return "WAIT", 0.0, self._tag_reason(
+                        "NO_LOSS_LADDER_GUARD",
+                        (
+                            f"Refused mid-ladder stake {auth.approved_int} KES at {_mult_gate:.2f}x "
+                            f"(projected gain {_proj_gain:.2f} KES vs cumulative loss {_seq_dd_gate:.2f} KES)"
+                        ),
+                    )
 
         return "BET", float(auth.approved_int), self._tag_reason("FINAL_AUTHORIZED", "authorized")
 
@@ -9662,6 +9751,10 @@ class BettingManager:
             profit_change = round(actual_settle * (_p1_target - 1.0), 2) if won else -round(actual_settle, 2)
             payout = round(actual_settle * _p1_target, 2) if won else 0.0
             bet_depth = self.engine.martingale_step + 1  # 1-indexed step for DepthWinTracker
+            # Capture true realized cumulative sequence spend BEFORE engine.settle() resets active_seq_drawdown
+            _prior_seq_dd = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
+            _total_seq_cost = round(_prior_seq_dd + float(actual_settle), 2)
+            _net_cycle_pnl = round(payout - _total_seq_cost, 2) if won else -_total_seq_cost
 
             # Settle primary engine with mathematically isolated base_stake for martingale progression ladder,
             # and actual_stake for true session profit/loss
@@ -9796,24 +9889,26 @@ class BettingManager:
                 f"SessionProfit={float(getattr(self.engine, 'profit', 0.0) or 0.0):.2f} KES"
             )
 
-            # Panel-1 capital generator: ring-fence vault + feed P2 budget on net wins
+            # Panel-1 capital generator: ring-fence vault + feed P2 budget strictly on POSITIVE NET CYCLE profit
             if won:
                 try:
-                    net_p1 = float(profit_change) if float(profit_change) > 0 else 0.0
+                    net_p1 = float(_net_cycle_pnl) if float(_net_cycle_pnl) > 0 else 0.0
                     if net_p1 > 0:
                         gen = self.on_panel1_profit(net_p1)
                         logger.info(
-                            f"🏭 [P1 Generator] net=+{net_p1:.2f} → vault={gen.get('vault', 0):.2f} "
-                            f"p2_budget={gen.get('p2', 0):.2f} working={gen.get('working', 0):.2f}"
+                            f"🏭 [P1 Generator] net_cycle=+{net_p1:.2f} (step={profit_change:+.2f}, prior_dd={_prior_seq_dd:.2f}) "
+                            f"→ vault={gen.get('vault', 0):.2f} p2_budget={gen.get('p2', 0):.2f} working={gen.get('working', 0):.2f}"
+                        )
+                    else:
+                        logger.info(
+                            f"🛡️ [P1 Generator] Vault bank skipped — step won {profit_change:+.2f} KES "
+                            f"but net cycle PnL is {_net_cycle_pnl:+.2f} KES (prior_dd={_prior_seq_dd:.2f})"
                         )
                 except Exception as gen_err:
                     logger.debug(f"P1 generator hook error: {gen_err}")
                 try:
                     if hasattr(self, "record_p1_sequence_pnl"):
-                        seq_net = float(getattr(self.engine, "active_seq_realized_pnl", 0.0) or 0.0)
-                        if abs(seq_net) < 1e-9:
-                            seq_net = float(profit_change or 0.0)
-                        self.record_p1_sequence_pnl(seq_net)
+                        self.record_p1_sequence_pnl(float(_net_cycle_pnl))
                 except Exception:
                     pass
 
@@ -10086,11 +10181,11 @@ class BettingManager:
             primary_alert_type = "win" if won else "loss"
             asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type=primary_alert_type, profit=profit_change if won else 0.0))
 
-            # Auto-bank primary sequence profit into the protected profit cushion
-            if won and profit_change > 0:
+            # Auto-bank primary sequence profit into the protected profit cushion (strictly positive net cycle PnL only)
+            if won and float(_net_cycle_pnl) > 0:
                 try:
                     if hasattr(self, "profit_cushion") and self.profit_cushion:
-                        self.profit_cushion.bank_primary(profit_change)
+                        self.profit_cushion.bank_primary(float(_net_cycle_pnl))
                 except Exception as pc_err:
                     logger.debug(f"Profit cushion primary note: {pc_err}")
 
@@ -10099,10 +10194,7 @@ class BettingManager:
             if was_stop_loss_hit:
                 try:
                     if hasattr(self, "record_p1_sequence_pnl"):
-                        ruined_net = float(getattr(self.engine, "active_seq_realized_pnl", 0.0) or 0.0)
-                        if abs(ruined_net) < 1e-9:
-                            ruined_net = float(profit_change or 0.0)
-                        self.record_p1_sequence_pnl(ruined_net)
+                        self.record_p1_sequence_pnl(float(_net_cycle_pnl))
                 except Exception:
                     pass
                 sl_alert = (
@@ -10132,27 +10224,30 @@ class BettingManager:
                 if self.sec_state == "BET_1_PENDING":
                     retain_frac = float(getattr(self, "sec_profit_retain_fraction", 0.50))
                     profit_portion = max(0.0, float(profit_earned))
+                    _used_martingale = bool(
+                        getattr(self, "sec_recovery_active_on_bet", False)
+                        or int(getattr(self, "sec_recovery_step", 0) or 0) > 0
+                        or float(getattr(self, "sec_recovery_cum_loss", 0.0) or 0.0) > 0.0
+                    )
+                    _prior_rec_loss = float(getattr(self, "sec_recovery_cum_loss", 0.0) or 0.0)
+                    _net_b1_cycle_pnl = round(profit_portion - _prior_rec_loss, 2)
+                    # Clear recovery trackers on Bet-1 win
+                    self.sec_recovery_step = 0
+                    self.sec_recovery_cum_loss = 0.0
+                    self.sec_recovery_active_on_bet = False
                     # Phase 2: record Bet-1 crash for compound_min_crash gate
                     try:
                         self._last_bet1_crash = float(crash_val)
                     except Exception:
                         self._last_bet1_crash = 0.0
-                    compound_ok, cq_reason = self._p2_compound_quality_ok()
-                    # Log-audit: if depth>=2 and allow_compound_after_win, only hard-skip on hazard/cooldown
-                    if (
-                        int(getattr(self, "p2_fixed_depth", 1) or 1) >= 2
-                        and bool(getattr(self, "p2_allow_compound_after_win", True))
-                        and float(crash_val or 0) >= float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
-                    ):
-                        if not compound_ok and "hazard" not in str(cq_reason).lower():
-                            compound_ok, cq_reason = True, "audit_depth2_after_win"
-                    if not compound_ok:
-                        # PRECISION: bank full Bet-1 profit, skip compound leg (closes main leak)
-                        try:
-                            self._last_p2_skip_reason = str(cq_reason or "")
-                        except Exception:
-                            self._last_p2_skip_reason = "skip"
-                        self.bank_to_reserve(profit_portion, source="p2_bet1_only")
+
+                    # USER RULE: If won AFTER martingale was activated, DO NOT compound —
+                    # postpone compounding until the next clean Bet 1 win without martingale.
+                    if _used_martingale:
+                        self.sec_compounding_postponed = True
+                        self._p2_pending_chain_profit = 0.0
+                        if _net_b1_cycle_pnl > 0:
+                            self.bank_to_reserve(_net_b1_cycle_pnl, source="p2_recovery_win_no_compound")
                         self.sec_state = "COMPLETED"
                         self.sec_compound_step = 0
                         self.sec_current_stake = 0.0
@@ -10160,59 +10255,103 @@ class BettingManager:
                         self.auto_cashout_configured_sec = False
                         self.sec_cooldown_rounds = max(int(getattr(self, "sec_cooldown_rounds", 0) or 0), 2)
                         logger.info(
-                            f"🛡️ [P2 Bet-1 Only] Compound skipped ({cq_reason}) | "
-                            f"banked full profit={profit_portion:.2f} | state=COMPLETED"
+                            f"🛡️ [P2 Recovery Win — Compound Postponed] "
+                            f"step_profit={profit_portion:.2f} prior_rec_loss={_prior_rec_loss:.2f} "
+                            f"net_cycle={_net_b1_cycle_pnl:+.2f} | compounding postponed until clean Bet-1 win"
                         )
                         alert_msg = (
-                            f"🎉 *SECONDARY PANEL BET 1 WIN (NO COMPOUND)* 🎉\n"
+                            f"🎉 *SECONDARY PANEL RECOVERY WIN (COMPOUND POSTPONED)* 🎉\n"
                             f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x*\n"
                             f"• Target Hit: *{target_mult:.2f}x*\n"
                             f"• Stake: *{stake_sec:.2f} KES*\n"
-                            f"• Net Profit: *+{profit_earned:.2f} KES* (fully banked)\n"
-                            f"• Compound: *SKIPPED* ({cq_reason})\n"
-                            f"• Action: Precision gate — chain closed without compound leg."
+                            f"• Net Cycle P/L: *{_net_b1_cycle_pnl:+.2f} KES* (Recovered {_prior_rec_loss:.2f} KES)\n"
+                            f"• Compound: *POSTPONED* (won via martingale recovery — awaits clean Bet-1 win)\n"
+                            f"• Current Balance: *{bal_str}*"
                         )
-                        asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=profit_earned))
+                        asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=max(0.0, _net_b1_cycle_pnl)))
                     else:
-                        self.sec_state = "SKIPPING_ROUND"
-                        # P0_DEPTH1: only one compound leg by default (fixed_depth)
-                        self.sec_target_rounds = int(getattr(self, "p2_fixed_depth", 1) or 1)
-                        banked_profit = round(profit_portion * retain_frac, 2)
-                        reinvest_profit = round(profit_portion - banked_profit, 2)
-                        self.bank_to_reserve(banked_profit, source="p2_bet1_win")
-                        seed = float(self.sec_base_stake) if self.sec_base_stake > 0 else float(stake_sec)
-                        seed = self._cap_p2_unit(seed)
-                        self.sec_current_stake = max(getattr(self, "min_stake", 1.0), round(seed + reinvest_profit, 2))
-                        # Cap compound stake growth
-                        self.sec_current_stake = min(
-                            self.sec_current_stake,
-                            self._cap_p2_unit(seed) * 3.0,
-                        )
-                        self.sec_target_multiplier = 2.00
-                        self.sec_compound_step = 0
-                        self.sec_configured_multiplier = None
-                        self.auto_cashout_configured_sec = False
-                        logger.info(
-                            f"🏦 [BET_1 → Compound Seed] quality={cq_reason} profit={profit_portion:.2f} "
-                            f"banked={banked_profit:.2f} reinvest={reinvest_profit:.2f} "
-                            f"next_stake={self.sec_current_stake:.2f}"
-                        )
-                    
+                        self.sec_compounding_postponed = False
+                        compound_ok, cq_reason = self._p2_compound_quality_ok()
+                        # Log-audit: if depth>=2 and allow_compound_after_win, only hard-skip on hazard/cooldown
+                        if (
+                            int(getattr(self, "p2_fixed_depth", 1) or 1) >= 2
+                            and bool(getattr(self, "p2_allow_compound_after_win", True))
+                            and float(crash_val or 0) >= float(getattr(self, "sec_target_multiplier", 2.0) or 2.0)
+                        ):
+                            if not compound_ok and "hazard" not in str(cq_reason).lower():
+                                compound_ok, cq_reason = True, "audit_depth2_after_win"
+                        if not compound_ok:
+                            # PRECISION: bank full clean Bet-1 profit, skip compound leg
+                            self._p2_pending_chain_profit = 0.0
+                            try:
+                                self._last_p2_skip_reason = str(cq_reason or "")
+                            except Exception:
+                                self._last_p2_skip_reason = "skip"
+                            self.bank_to_reserve(profit_portion, source="p2_bet1_only")
+                            self.sec_state = "COMPLETED"
+                            self.sec_compound_step = 0
+                            self.sec_current_stake = 0.0
+                            self.sec_configured_multiplier = None
+                            self.auto_cashout_configured_sec = False
+                            self.sec_cooldown_rounds = max(int(getattr(self, "sec_cooldown_rounds", 0) or 0), 2)
+                            logger.info(
+                                f"🛡️ [P2 Bet-1 Only] Compound skipped ({cq_reason}) | "
+                                f"banked full profit={profit_portion:.2f} | state=COMPLETED"
+                            )
+                            alert_msg = (
+                                f"🎉 *SECONDARY PANEL BET 1 WIN (NO COMPOUND)* 🎉\n"
+                                f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x*\n"
+                                f"• Target Hit: *{target_mult:.2f}x*\n"
+                                f"• Stake: *{stake_sec:.2f} KES*\n"
+                                f"• Net Profit: *+{profit_earned:.2f} KES* (fully banked)\n"
+                                f"• Compound: *SKIPPED* ({cq_reason})\n"
+                                f"• Action: Precision gate — chain closed without compound leg."
+                            )
+                            asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=profit_earned))
+                        else:
+                            self.sec_state = "SKIPPING_ROUND"
+                            # P0_DEPTH1: only one compound leg by default (fixed_depth)
+                            self.sec_target_rounds = int(getattr(self, "p2_fixed_depth", 1) or 1)
+                            # Compound strictly 50% of Bet-1 net profit (user mandate); hold unbanked until chain closes
+                            reinvest_frac = 0.50
+                            reinvest_profit = round(profit_portion * reinvest_frac, 2)
+                            held_profit = round(profit_portion - reinvest_profit, 2)
+                            self._p2_pending_chain_profit = profit_portion
+                            seed = float(self.sec_base_stake) if self.sec_base_stake > 0 else float(stake_sec)
+                            seed = self._cap_p2_unit(seed)
+                            self.sec_current_stake = max(getattr(self, "min_stake", 1.0), round(seed + reinvest_profit, 2))
+                            # Cap compound stake growth
+                            self.sec_current_stake = min(
+                                self.sec_current_stake,
+                                self._cap_p2_unit(seed) * 3.0,
+                            )
+                            self.sec_target_multiplier = 2.00
+                            self.sec_compound_step = 0
+                            self.sec_configured_multiplier = None
+                            self.auto_cashout_configured_sec = False
+                            logger.info(
+                                f"🏦 [BET_1 Clean Win → 50% Compound Seed] quality={cq_reason} profit={profit_portion:.2f} "
+                                f"held_pending_chain={held_profit:.2f} reinvest_50pct={reinvest_profit:.2f} "
+                                f"next_stake={self.sec_current_stake:.2f}"
+                            )
+
                     if self.sec_state == "SKIPPING_ROUND":
                         alert_msg = (
-                            f"🎉 *SECONDARY PANEL BET 1 WIN!* 🎉\n"
+                            f"🎉 *SECONDARY PANEL BET 1 WIN (CLEAN — 50% COMPOUND)* 🎉\n"
                             f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x*\n"
                             f"• Target Hit: *{target_mult:.2f}x*\n"
                             f"• Stake: *{stake_sec:.2f} KES*\n"
-                            f"• Net Profit: *+{profit_earned:.2f} KES*\n"
+                            f"• Net Profit: *+{profit_earned:.2f} KES* (50% held until chain closes)\n"
                             f"• Compound seed stake: *{self.sec_current_stake:.2f} KES*\n"
                             f"• Current Balance: *{bal_str}*\n"
                             f"• Action: *Next round SKIPPED*, then 2.00x compounding starts."
                         )
                         asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=profit_earned))
-                    
+
                 elif self.sec_state == "COMPOUNDING_PENDING":
                     self.sec_compound_step += 1
+                    _held_chain_p = float(getattr(self, "_p2_pending_chain_profit", 0.0) or 0.0)
+                    _net_chain_so_far = round(_held_chain_p + float(profit_earned), 2)
                     if self.sec_compound_step >= self.sec_target_rounds:
                         self.sec_state = "COMPLETED"
                         self.sec_configured_multiplier = None
@@ -10220,12 +10359,13 @@ class BettingManager:
                         self._compound_chains_completed += 1
                         if hasattr(self, "opportunity_engine") and self.opportunity_engine:
                             self.opportunity_engine.record_settlement(won=True)
-                        total_compound_payout = stake_sec * 2.0
-                        total_compound_profit = total_compound_payout - self.sec_base_stake
+                        total_compound_profit = max(0.0, _net_chain_so_far)
+                        self._p2_pending_chain_profit = 0.0
                         self._compound_total_profit += total_compound_profit
-                        self.bank_to_reserve(total_compound_profit, source="p2_chain_complete")
+                        if total_compound_profit > 0:
+                            self.bank_to_reserve(total_compound_profit, source="p2_chain_complete")
                         try:
-                            if hasattr(self, "profit_cushion") and self.profit_cushion:
+                            if hasattr(self, "profit_cushion") and self.profit_cushion and total_compound_profit > 0:
                                 self.profit_cushion.bank_secondary(total_compound_profit)
                         except Exception as pc_sec_err:
                             logger.debug(f"Profit cushion secondary final note: {pc_sec_err}")
@@ -10233,14 +10373,15 @@ class BettingManager:
                         logger.info(
                             f"🏆 [Compound Complete] Chain finished! Total completed={self._compound_chains_completed} / "
                             f"{self._compound_chains_started} started ({self._compound_chains_completed / max(1, self._compound_chains_started) * 100:.1f}%) | "
-                            f"Profit banked={total_compound_profit:.2f} KES | 2-round market breather enforced."
+                            f"Net chain profit banked={total_compound_profit:.2f} KES | 2-round market breather enforced."
                         )
-                        
+
                         alert_msg = (
                             f"🏆 *SECONDARY COMPOUNDING TARGET HIT!* 🏆\n"
                             f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x*\n"
                             f"• Compound Step: *{self.sec_compound_step} / {self.sec_target_rounds}* completed at 2.00x!\n"
                             f"• Ending Stake: *{stake_sec:.2f} KES*\n"
+                            f"• Net Chain Profit Banked: *+{total_compound_profit:.2f} KES*\n"
                             f"• Total Session Profit: *{self.engine.profit:+.2f} KES*\n"
                             f"• Total Reserved Profits Banked: *{self.reserved_profits_banked:.2f} KES*\n"
                             f"• Current Balance: *{bal_str}*\n"
@@ -10249,72 +10390,130 @@ class BettingManager:
                         asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=total_compound_profit))
                     else:
                         profit_portion = stake_sec * (2.00 - 1.0)
-                        retain_frac = getattr(self, "sec_profit_retain_fraction", 0.50)
-                        banked_profit = round(profit_portion * retain_frac, 2)
-                        reinvest_profit = round(profit_portion - banked_profit, 2)
-                        self.bank_to_reserve(banked_profit, source="p2_compound_step")
+                        reinvest_profit = round(profit_portion * 0.50, 2)
+                        self._p2_pending_chain_profit = _net_chain_so_far
                         next_stake = round(stake_sec + reinvest_profit, 2)
                         self.sec_current_stake = next_stake
                         self.sec_state = "COMPOUNDING"
 
                         # Phase 2.4: Structured audit log for banking verification
                         logger.info(
-                            f"🏦 [Compound Bank] Step {self.sec_compound_step}/{self.sec_target_rounds} | "
-                            f"profit={profit_portion:.2f} | banked={banked_profit:.2f} ({retain_frac*100:.0f}%) | "
-                            f"reinvested={reinvest_profit:.2f} | next_stake={next_stake:.2f} | "
-                            f"cumulative_reserve={self.reserved_profits_banked:.2f}"
+                            f"📈 [Compound Continue] Step {self.sec_compound_step}/{self.sec_target_rounds} | "
+                            f"profit={profit_portion:.2f} | chain_net_pending={_net_chain_so_far:.2f} | "
+                            f"reinvested={reinvest_profit:.2f} | next_stake={next_stake:.2f}"
                         )
-                        
+
                         alert_msg = (
-                            f"📈 *SECONDARY COMPOUND SUCCESS (Profit-Secured)* 📈\n"
+                            f"📈 *SECONDARY COMPOUND SUCCESS (Pending Chain Close)* 📈\n"
                             f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x*\n"
                             f"• Compound Step: *{self.sec_compound_step} / {self.sec_target_rounds}* completed at 2.00x!\n"
-                            f"• Banked Profit (50%): *+{banked_profit:.2f} KES* (Total Banked: *{self.reserved_profits_banked:.2f} KES*)\n"
+                            f"• Pending Net Chain Profit: *+{_net_chain_so_far:.2f} KES* (banked on chain close)\n"
                             f"• Next Stake (Re-investing 50%): *{next_stake:.2f} KES*\n"
                             f"• Target Multiplier: *2.00x*\n"
                             f"• Current Balance: *{bal_str}*\n"
                             f"• Action: Continuing compounding sequence on next round."
                         )
-                        asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=banked_profit))
+                        asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="win", profit=profit_portion))
             else:
-                logger.warning(f"😭 [Secondary Bet LOST] Round #{round_no}: State={self.sec_state} | Target={target_mult:.2f}x | Stake={stake_sec} KES | Loss=-{stake_sec} KES (Balance: {self.current_balance:.2f} KES)")
-                self.sec_state = "FAILED"
+                _loss_state = str(self.sec_state)
+                logger.warning(f"😭 [Secondary Bet LOST] Round #{round_no}: State={_loss_state} | Target={target_mult:.2f}x | Stake={stake_sec} KES | Loss=-{stake_sec} KES (Balance: {self.current_balance:.2f} KES)")
                 self.sec_configured_multiplier = None
-                self.sec_cooldown_rounds = getattr(self, "sec_loss_cooldown_rounds", 3)
+                self.sec_consecutive_hits = 0
                 if hasattr(self, "opportunity_engine") and self.opportunity_engine:
                     self.opportunity_engine.record_settlement(won=False)
-                self.sec_consecutive_hits = 0
-                
-                alert_msg = (
-                    f"😭 *SECONDARY PANEL BET LOST* 😭\n"
-                    f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x* (Target: {target_mult:.2f}x)\n"
-                    f"• State during loss: *{self.sec_state}*\n"
-                    f"• Stake lost: *{stake_sec:.2f} KES*\n"
-                    f"• Current Balance: *{bal_str}*\n"
-                    f"• Cooldown Enforced: *{self.sec_cooldown_rounds} rounds lockout* + 2 consecutive >=2.00x hits re-qualification.\n"
-                    f"• Action: *Secondary betting STOPPED*. Pending recovery stake queued for Intelligent Layer confirmation."
-                )
-                asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="loss"))
-                
-                if self.recovery_enabled:
-                    self._pending_recovery_stake += stake_sec
-                    ctrl_cfg = self.config.get("control", {}) if isinstance(self.config.get("control"), dict) else {}
-                    unit = max(1.0, float(getattr(self.engine, "base_unit", getattr(self, "min_stake", 1.0)) or 1.0))
-                    cap_units = float(getattr(self, "sec_pending_recovery_cap_units", 3.0) or 3.0)
-                    max_rec_cap = float(ctrl_cfg.get("max_recovery_stake", 0) or 0) or max(unit * cap_units, 30.0)
-                    # Prefer dynamic unit*cap_units when auto-scaled
-                    max_rec_cap = max(max_rec_cap, unit * cap_units)
-                    if self._pending_recovery_stake > max_rec_cap:
-                        logger.info(f"🛡️ [Recovery Cap] Pending recovery stake capped from {self._pending_recovery_stake:.2f} KES to maximum ceiling {max_rec_cap:.2f} KES.")
-                        self._pending_recovery_stake = max_rec_cap
-                    logger.info(f"⏳ [Intelligent Recovery Buffer] Queued lost secondary stake of {stake_sec:.2f} KES into pending recovery (Total Pending: {self._pending_recovery_stake:.2f} KES). Awaiting high-confidence verified BET signal from Intelligent Layer.")
-                else:
-                    logger.info(f"ℹ️ [Recovery Disabled] Recovery is disabled by user command. Lost stake of {stake_sec:.2f} KES will not be absorbed into Martingale.")
-                # Hygiene: FAILED is terminal for this chain — move to IDLE so flush/activation not blocked
-                self.sec_state = "IDLE"
-                self.sec_bet_round_no = 0
-                self.sec_current_stake = 0.0
-                logger.info(f"♻️ [P2 Loss Hygiene] FAILED→IDLE | cooldown={self.sec_cooldown_rounds} lock_until={getattr(self, '_sec_loss_lock_until_round', 0)} pending_rec={self._pending_recovery_stake:.2f}")
+
+                # If a COMPOUNDING leg lost, discard unbanked chain profit (vault must NEVER rise on a losing chain!)
+                _unbanked_b1_profit = float(getattr(self, "_p2_pending_chain_profit", 0.0) or 0.0)
+                self._p2_pending_chain_profit = 0.0
+                _effective_loss = round(max(0.0, float(stake_sec) - _unbanked_b1_profit), 2) if _loss_state == "COMPOUNDING_PENDING" else float(stake_sec)
+
+                # Check bounded P2 Bet-1 recovery martingale (funded/gated by P1 resources)
+                _rec_armed = False
+                if _loss_state == "BET_1_PENDING" and bool(getattr(self, "p2_bet1_martingale_enabled", True)):
+                    _max_rec_depth = int(getattr(self, "p2_bet1_martingale_max_depth", 2) or 0)
+                    _next_step = int(getattr(self, "sec_recovery_step", 0) or 0) + 1
+                    _cum_loss = round(float(getattr(self, "sec_recovery_cum_loss", 0.0) or 0.0) + float(stake_sec), 2)
+                    _seed = max(float(getattr(self, "min_stake", 1.0) or 1.0), float(getattr(self, "sec_base_stake", stake_sec) or stake_sec))
+                    _t_rec = max(1.5, float(getattr(self, "sec_target_multiplier", 2.0) or 2.0))
+                    _needed = float(math.ceil((_cum_loss + _seed) / max(0.01, _t_rec - 1.0)))
+                    _cap_mult = float(getattr(self, "p2_bet1_martingale_max_stake_mult", 4.0) or 4.0)
+                    _cap_stake = max(_seed, round(_seed * _cap_mult, 2))
+                    _p1_gen_avail = float(getattr(self, "p2_generation_budget", 0.0) or 0.0)
+                    _wag_bal = float(self.get_wagerable_balance()) if hasattr(self, "get_wagerable_balance") else float(self.current_balance or 0.0)
+                    _p1_ok = (_p1_gen_avail >= _needed) or (_wag_bal - _needed >= 50.0 and bool(getattr(self, "panel1_enabled", True)))
+                    if (
+                        _max_rec_depth > 0
+                        and _next_step <= _max_rec_depth
+                        and _needed <= _cap_stake + 1e-9
+                        and _p1_ok
+                        and (_wag_bal - _needed) >= 5.0
+                    ):
+                        self.sec_recovery_step = _next_step
+                        self.sec_recovery_cum_loss = _cum_loss
+                        self.sec_recovery_active_on_bet = True
+                        self.sec_compounding_postponed = True
+                        self.sec_current_stake = _needed
+                        self.sec_cooldown_rounds = int(getattr(self, "p2_bet1_martingale_cooldown_rounds", 1) or 0)
+                        self.sec_state = "WAITING_BET_1"
+                        _rec_armed = True
+                        logger.info(
+                            f"🔁 [P2 Bet-1 Martingale Armed] step={_next_step}/{_max_rec_depth} | "
+                            f"cum_loss={_cum_loss:.2f} | next_stake={_needed:.2f} KES (target={_t_rec:.2f}x) | "
+                            f"compounding postponed until clean Bet-1 win"
+                        )
+                        alert_msg = (
+                            f"🔁 *SECONDARY PANEL BET 1 LOST — RECOVERY ARMED* 🔁\n"
+                            f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x* (Target: {target_mult:.2f}x)\n"
+                            f"• Stake lost: *{stake_sec:.2f} KES* (Cum Loss: *{_cum_loss:.2f} KES*)\n"
+                            f"• Recovery Step: *{_next_step} / {_max_rec_depth}* | Next Stake: *{_needed:.2f} KES*\n"
+                            f"• Compounding: *POSTPONED* until next clean Bet-1 win without martingale.\n"
+                            f"• Current Balance: *{bal_str}*"
+                        )
+                        asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="loss"))
+
+                if not _rec_armed:
+                    _total_queue = round(
+                        (float(getattr(self, "sec_recovery_cum_loss", 0.0) or 0.0) + float(_effective_loss))
+                        if _loss_state == "BET_1_PENDING"
+                        else float(_effective_loss),
+                        2,
+                    )
+                    self.sec_recovery_step = 0
+                    self.sec_recovery_cum_loss = 0.0
+                    self.sec_recovery_active_on_bet = False
+                    self.sec_compounding_postponed = True
+                    self.sec_state = "FAILED"
+                    self.sec_cooldown_rounds = getattr(self, "sec_loss_cooldown_rounds", 3)
+
+                    alert_msg = (
+                        f"😭 *SECONDARY PANEL BET LOST* 😭\n"
+                        f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x* (Target: {target_mult:.2f}x)\n"
+                        f"• State during loss: *{_loss_state}*\n"
+                        f"• Stake lost: *{stake_sec:.2f} KES* (Net chain deficit: *{_total_queue:.2f} KES*)\n"
+                        f"• Current Balance: *{bal_str}*\n"
+                        f"• Cooldown Enforced: *{self.sec_cooldown_rounds} rounds lockout* + 2 consecutive >=2.00x hits re-qualification.\n"
+                        f"• Action: *Secondary betting STOPPED*. Net deficit queued for Intelligent Layer confirmation."
+                    )
+                    asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="loss"))
+
+                    if self.recovery_enabled and _total_queue > 0:
+                        self._pending_recovery_stake += _total_queue
+                        ctrl_cfg = self.config.get("control", {}) if isinstance(self.config.get("control"), dict) else {}
+                        unit = max(1.0, float(getattr(self.engine, "base_unit", getattr(self, "min_stake", 1.0)) or 1.0))
+                        cap_units = float(getattr(self, "sec_pending_recovery_cap_units", 3.0) or 3.0)
+                        max_rec_cap = float(ctrl_cfg.get("max_recovery_stake", 0) or 0) or max(unit * cap_units, 30.0)
+                        max_rec_cap = max(max_rec_cap, unit * cap_units)
+                        if self._pending_recovery_stake > max_rec_cap:
+                            logger.info(f"🛡️ [Recovery Cap] Pending recovery stake capped from {self._pending_recovery_stake:.2f} KES to maximum ceiling {max_rec_cap:.2f} KES.")
+                            self._pending_recovery_stake = max_rec_cap
+                        logger.info(f"⏳ [Intelligent Recovery Buffer] Queued net secondary deficit of {_total_queue:.2f} KES into pending recovery (Total Pending: {self._pending_recovery_stake:.2f} KES).")
+                    elif not self.recovery_enabled:
+                        logger.info(f"ℹ️ [Recovery Disabled] Recovery is disabled by user command. Lost stake of {_total_queue:.2f} KES will not be absorbed into Martingale.")
+                    # Hygiene: FAILED is terminal for this chain — move to IDLE so flush/activation not blocked
+                    self.sec_state = "IDLE"
+                    self.sec_bet_round_no = 0
+                    self.sec_current_stake = 0.0
+                    logger.info(f"♻️ [P2 Loss Hygiene] FAILED→IDLE | cooldown={self.sec_cooldown_rounds} lock_until={getattr(self, '_sec_loss_lock_until_round', 0)} pending_rec={self._pending_recovery_stake:.2f}")
 
         elif self.sec_state == "SKIPPING_ROUND":
             # Advance after the bet-1 round (any later round_no — was exact +1 only → stuck forever)
@@ -10489,10 +10688,15 @@ class BettingManager:
                         or getattr(self.engine, "base_unit", 1.0)
                         or 1.0
                     )
-                    doubling = round(actual_start * (2 ** step), 2)
+                    prev_final = float(getattr(self.engine, "active_seq_last_stake", 0.0) or 0.0)
+                    base_double = round(actual_start * (2 ** step), 2)
+                    injected_double = round(prev_final * 2.0, 2) if (step > 0 and prev_final > 0.0) else 0.0
+                    doubling = max(base_double, injected_double)
                     dd = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
                     target_p = float(getattr(self.engine, "active_seq_target_profit", actual_start) or actual_start)
-                    recovery = float(__import__("math").ceil(dd + max(1.0, target_p)))
+                    _lk_mult = max(1.01, float(getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0))
+                    _lk_edge = max(0.01, _lk_mult - 1.0)
+                    recovery = float(math.ceil((dd + max(1.0, target_p)) / _lk_edge)) if dd > 0 else float(math.ceil(max(1.0, target_p)))
                     cont_stake = max(doubling, recovery, float(getattr(self, "min_stake", 1.0) or 1.0))
                     sig = "BET"
                     stake = cont_stake
@@ -11178,19 +11382,45 @@ class BettingManager:
                 logger.info(f"💸 Stake scaled to {stake} KES due to drawdown {drawdown_pct*100:.1f}% (min_scale={min_scale}, mult={dd_multiplier})")
 
         # --- Active Martingale Sequence Doubling Progression & Chaos Step Advisor Modulation ---
+        _req_net_pos_recovery = bool(
+            (self.config.get("capital_protection") or {}).get("require_net_positive_step_recovery", True)
+            if isinstance(getattr(self, "config", None), dict) else True
+        )
+        _active_net_pos_floor = 0.0
         if sig == "BET" and self.engine.active_bet_sequence:
             actual_start = getattr(self.engine, "active_seq_actual_start_stake", 0.0) or self.engine.martingale_start_stake
-            doubling_stake = round(actual_start * (2 ** self.engine.martingale_step), 2)
-            seq_drawdown = getattr(self.engine, "active_seq_drawdown", 0.0)
+            prev_final = float(getattr(self.engine, "active_seq_last_stake", 0.0) or 0.0)
+            base_double = round(actual_start * (2 ** self.engine.martingale_step), 2)
+            injected_double = (
+                round(prev_final * 2.0, 2)
+                if (int(self.engine.martingale_step) > 0 and prev_final > 0.0)
+                else 0.0
+            )
+            doubling_stake = max(base_double, injected_double)
+            # True realized cumulative sequence losses (sole source of truth: engine.settle())
+            seq_drawdown = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
             target_p = getattr(self.engine, "active_seq_target_profit", max(1.0, float(self.engine.base_unit)))
-            # Recovery floor: canonical ROUND_DOWN whole-KES floor (never math.ceil)
+            _p1_mult = max(1.01, float(getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0))
+            _strict_breakeven_plus_1 = float(max(1, math.ceil((seq_drawdown + 1.0) / max(0.01, _p1_mult - 1.0)))) if seq_drawdown > 0 else 1.0
+            _strict_breakeven = float(max(1, math.ceil(seq_drawdown / max(0.01, _p1_mult - 1.0)))) if seq_drawdown > 0 else 1.0
+            # Recovery floor: never below strict break-even (or break-even+1 when net-positive recovery enabled)
             min_recovery_floor = float(max(1, floor_kes_int(seq_drawdown + max(1.0, target_p / 2.0))))
             full_recovery_stake = float(max(1, floor_kes_int(seq_drawdown + max(1.0, target_p))))
+            if seq_drawdown > 0:
+                _be_floor = _strict_breakeven_plus_1 if _req_net_pos_recovery else _strict_breakeven
+                min_recovery_floor = max(min_recovery_floor, _be_floor)
+                full_recovery_stake = max(full_recovery_stake, _be_floor)
+                _active_net_pos_floor = _be_floor
+            if int(self.engine.martingale_step) > 0:
+                # Never allow any mid-ladder stake below pure/injected doubled ladder stake
+                min_recovery_floor = max(min_recovery_floor, doubling_stake)
+                full_recovery_stake = max(full_recovery_stake, doubling_stake)
+                _active_net_pos_floor = max(_active_net_pos_floor, doubling_stake)
             nominal_step_stake = max(doubling_stake, full_recovery_stake)
             expected_step_stake = nominal_step_stake
 
             # Deep Step Intelligent Secondary Recovery Injection:
-            # During deep ongoing steps (step >= 2), if balance allows, inject secondary loss directly into sequence drawdown
+            # Never overwrite nominal_step_stake downward or mutate active_seq_drawdown pre-settlement!
             if self._pending_recovery_stake > 0 and self.recovery_enabled and self.panel1_enabled:
                 avail_bal = float(
                     self.dry_run_balance if self.dry_run
@@ -11199,8 +11429,8 @@ class BettingManager:
                 _rec = self.compute_p2_recovery_injection(
                     martingale_step=int(self.engine.martingale_step),
                     current_M=int(self.engine.current_M),
-                    start_stake=float(getattr(self.engine, "martingale_start_stake", doubling_stake) or doubling_stake),
-                    doubling_stake=float(doubling_stake),
+                    start_stake=float(getattr(self.engine, "martingale_start_stake", nominal_step_stake) or nominal_step_stake),
+                    doubling_stake=float(nominal_step_stake),
                     seq_drawdown=float(seq_drawdown),
                     balance=avail_bal,
                     pending=float(self._pending_recovery_stake),
@@ -11208,14 +11438,18 @@ class BettingManager:
                 absorbed_rec = float(_rec.get("absorbed", 0.0) or 0.0)
                 if absorbed_rec >= 1.0:
                     self._pending_recovery_stake = float(_rec["new_pending"])
-                    self.engine.active_seq_drawdown = round(
-                        getattr(self.engine, "active_seq_drawdown", 0.0) + absorbed_rec, 2
-                    )
-                    seq_drawdown = self.engine.active_seq_drawdown
-                    expected_step_stake = float(_rec["new_stake"])
+                    # Keep active_seq_drawdown strictly equal to ACTUAL realized losses (no pre-settlement double-count!)
+                    expected_step_stake = max(nominal_step_stake, float(_rec["new_stake"]))
                     nominal_step_stake = expected_step_stake
-                    min_recovery_floor = float(max(1, floor_kes_int(seq_drawdown + max(1.0, target_p / 2.0))))
-                    full_recovery_stake = float(_rec.get("full_clear_stake", expected_step_stake))
+                    min_recovery_floor = max(
+                        _active_net_pos_floor,
+                        expected_step_stake,
+                        float(max(1, floor_kes_int(seq_drawdown + absorbed_rec + max(1.0, target_p / 2.0)))),
+                    )
+                    full_recovery_stake = max(
+                        expected_step_stake,
+                        float(_rec.get("full_clear_stake", expected_step_stake)),
+                    )
                     reason += f" | P2Rec +{absorbed_rec:.0f} KES [{_rec.get('reason','')}]"
                     logger.info(
                         f"🚀 [P2→P1 Recovery] Deep-step absorbed {absorbed_rec:.2f} KES | "
@@ -11223,77 +11457,15 @@ class BettingManager:
                         f"{_rec.get('reason','')}"
                     )
 
-            # 1. Chaos Step Intelligence & Attractor Modulation (Steps 2, 3, ...)
-            active_step_num = self.engine.martingale_step + 1
-            if hasattr(self, "chaos_step_classifier") and self.chaos_step_classifier and len(self.recent_classes) >= self.chaos_step_classifier.min_ngram:
-                try:
-                    comp = getattr(self.engine, "last_composite", None) or {}
-                    eti_val = comp.get("eti", {}).get("eti", 0.0) if isinstance(comp.get("eti"), dict) else 0.0
-                    crashes = list(self.engine.recent_crashes)
-                    sma5_val = sum(crashes[-5:]) / 5.0 if len(crashes) >= 5 else 1.5
-                    action_val = str(comp.get("action", "STANDARD"))
-                    conf_cfg = {
-                        **(self.config.get("confidence", {}) if isinstance(self.config.get("confidence"), dict) else {}),
-                        **(self.config.get("chaos", {}) if isinstance(self.config.get("chaos"), dict) else {})
-                    }
-                    round_no = getattr(self, "current_round_no", 0)
-
-                    chaos_advice = self.chaos_step_classifier.advise_step_stake(
-                        step=active_step_num,
-                        proposed_stake=expected_step_stake,
-                        available_balance=self.current_balance,
-                        base_unit=self.engine.base_unit,
-                        max_M=self.engine.current_M,
-                        classes_seq=list(self.recent_classes),
-                        current_round=round_no,
-                        eti=eti_val,
-                        sma5=sma5_val,
-                        action=action_val,
-                        stake_floor=min_recovery_floor,
-                        max_start_stake_cap=self.max_bet_amount,
-                        cfg=conf_cfg,
-                        recovery_floor=min_recovery_floor,
-                        locked_mult=getattr(self, "_seq_size_mult", None),
-                    )
-                    adv_stake = float(chaos_advice.get("advised_stake", expected_step_stake))
-                    self._last_dampen_tier = str(chaos_advice.get("tier") or chaos_advice.get("mode") or "none")
-                    if adv_stake != expected_step_stake:
-                        old_stk = expected_step_stake
-                        # PRECISION: never raise above pure-double path; soft-double may reduce only
-                        pure = float(doubling_stake)
-                        capped = min(float(adv_stake), pure) if adv_stake > pure else float(adv_stake)
-                        expected_step_stake = max(min_recovery_floor, capped)
-                        if getattr(self, "_seq_size_mult", None) is None:
-                            try:
-                                self._seq_size_mult = float(chaos_advice.get("multiplier") or 1.0)
-                            except Exception:
-                                pass
-                        reason += f" | ChaosStepAdv {chaos_advice.get('mode')} [{old_stk}->{expected_step_stake} KES]"
-                        logger.info(f"🦋 [Chaos Step Advisor] Step {active_step_num}: {chaos_advice.get('explanation')}")
-                except Exception as csc_adv_err:
-                    logger.debug(f"Chaos active step modulation note: {csc_adv_err}")
-            
-            # 2. Sequential Pattern Soft-Doubling Fallback Check
-            elif hasattr(self, "seq_pattern_tracker") and self.seq_pattern_tracker and len(self.recent_classes) >= self.seq_pattern_tracker.min_ngram:
-                try:
-                    conf_cfg = self.config.get("confidence", {}) if isinstance(self.config.get("confidence"), dict) else {}
-                    seq_rec = self.seq_pattern_tracker.get_stake_scale_recommendation(
-                        list(self.recent_classes),
-                        depth=self.engine.martingale_step + 1,
-                        step_in_martingale=self.engine.martingale_step,
-                        cfg=conf_cfg
-                    )
-                    if seq_rec.get("mode") == "SOFT_DOUBLE_HALF_STEP":
-                        soft_mult = float(seq_rec.get("multiplier", 0.75))
-                        old_stk = expected_step_stake
-                        soft_stake = max(min_recovery_floor, round(expected_step_stake * soft_mult, 2))
-                        if float(self.engine.base_unit).is_integer():
-                            soft_stake = float(max(int(min_recovery_floor), floor_kes_int(soft_stake)))
-                        expected_step_stake = soft_stake
-                        reason += f" | SoftDouble {soft_mult:.2f}x (p={seq_rec.get('probability', 0.0):.2f}, n={seq_rec.get('samples', 0)})"
-                        logger.info(f"🧠 [Sequential Pattern Intelligence] Applied Soft-Doubling ({soft_mult:.2f}x): stake {old_stk}->{expected_step_stake} KES (Floor={min_recovery_floor} KES)")
-                except Exception as seq_err:
-                    logger.debug(f"Sequential soft-doubling calculation note: {seq_err}")
+            # Mid-Martingale Dampening DISABLED by policy:
+            # Stake dampening is strictly restricted to the starting seed stake (Step 1).
+            # Mid-ladder steps must double the prior final stake (including any injector boost)
+            # and strictly clear cumulative realized losses without downward dampening.
+            if int(self.engine.martingale_step) > 0:
+                self._seq_size_mult = None
+                self._last_dampen_tier = "disabled_mid_ladder"
+                if injected_double > base_double + 1e-9:
+                    reason += f" | InjDouble 2x{prev_final:.0f}→{doubling_stake:.0f}"
 
             stake = expected_step_stake
 
@@ -11329,6 +11501,7 @@ class BettingManager:
             self.engine.martingale_step = 0
             self.engine.martingale_start_stake = stake
             self.engine.active_seq_actual_start_stake = stake
+            self.engine.active_seq_last_stake = 0.0
             self.engine.active_seq_target_profit = max(1.0, stake)
             self.engine.active_seq_drawdown = 0.0
             self._seq_entry_T = self.engine.current_T
@@ -11393,6 +11566,7 @@ class BettingManager:
                             self.engine.martingale_step = 0
                             self.engine.martingale_start_stake = stake
                             self.engine.active_seq_actual_start_stake = stake
+                            self.engine.active_seq_last_stake = 0.0
                             self.engine.active_seq_drawdown = 0.0
                             near_t_fired = True
                             logger.info(f"🚀 [P2→P1 Near-T Recovery] {reason}")
@@ -11465,23 +11639,27 @@ class BettingManager:
             except Exception as _t2e:
                 logger.debug(f"T2 unit recovery note: {_t2e}")
 
-            # Soft size mult (≤1.0); lock for sequence
+            # Soft size mult (<=1.0): STRICTLY limited to starting seed stake (Step 1 / martingale_step == 0).
+            # Never dampen mid-Martingale steps!
             try:
-                kn = self._compute_soft_knobs()
-                sm = float(kn.get("size_mult", 1.0) or 1.0)
-                sm = max(0.90, min(1.0, sm))
-                if bool(getattr(self.engine, "active_bet_sequence", False)) and getattr(
-                    self, "_seq_size_mult", None
-                ) is not None:
-                    sm = float(self._seq_size_mult)
-                elif sm < 1.0 - 1e-9:
-                    old = float(stake)
-                    stake = max(float(getattr(self, "min_stake", 1.0) or 1.0), round(stake * sm, 2))
-                    if getattr(self, "_seq_size_mult", None) is None:
-                        self._seq_size_mult = sm
-                    reason += f" | SizeKnob {sm:.2f}x [{old}->{stake}]"
+                if int(getattr(self.engine, "martingale_step", 0) or 0) == 0:
+                    kn = self._compute_soft_knobs()
+                    sm = float(kn.get("size_mult", 1.0) or 1.0)
+                    sm = max(0.90, min(1.0, sm))
+                    if sm < 1.0 - 1e-9:
+                        old = float(stake)
+                        stake = max(float(getattr(self, "min_stake", 1.0) or 1.0), round(stake * sm, 2))
+                        self.engine.martingale_start_stake = stake
+                        self.engine.active_seq_actual_start_stake = stake
+                        reason += f" | SizeKnob {sm:.2f}x [{old}->{stake}]"
+                self._seq_size_mult = None
             except Exception as _sk:
                 logger.debug(f"size knob note: {_sk}")
+
+            # Enforce net-positive recovery / doubled-ladder floor during active sequences
+            if _active_net_pos_floor > 0 and stake < _active_net_pos_floor:
+                reason += f" | RecFloor {_active_net_pos_floor:.0f}"
+                stake = _active_net_pos_floor
 
             # Single integerization — place basis == settle basis
             stake = self._finalize_place_stake(stake, floor=float(getattr(self, "min_stake", 1.0) or 1.0))
@@ -11557,15 +11735,39 @@ class BettingManager:
                             f"🛑 [Capital Authority LATE] Blocked active-sequence: {cra_decision.reason}"
                         )
                     elif cra_decision.max_stake > 0 and stake > cra_decision.max_stake:
-                        logger.info(
-                            f"🛡️ [Capital Authority LATE] Capped active stake: "
-                            f"{stake:.2f} -> {cra_decision.max_stake:.2f} KES"
+                        _cra_dd = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
+                        _cra_mult = max(1.01, float(getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0))
+                        _cra_cap_int = float(floor_kes_int(cra_decision.max_stake, minimum_kes=0))
+                        _cra_gain = _cra_cap_int * max(0.01, _cra_mult - 1.0)
+                        _cra_loses = _cra_dd > 0.0 and (
+                            (_cra_gain <= _cra_dd + 1e-9)
+                            if _req_net_pos_recovery
+                            else (_cra_gain + 1e-9 < _cra_dd)
                         )
-                        stake = cra_decision.max_stake
-                        reason = self._tag_reason(
-                            getattr(cra_decision, "reason_code", "CRA_STAKE_CAP"),
-                            reason,
-                        )
+                        if _cra_loses:
+                            logger.warning(
+                                f"🛑 [NO_LOSS_LADDER_CRA_CAP] Refused capped mid-ladder stake "
+                                f"{stake:.2f} -> {_cra_cap_int:.0f} KES (gain {_cra_gain:.2f} vs loss {_cra_dd:.2f} KES)"
+                            )
+                            sig = "WAIT"
+                            stake = 0.0
+                            reason = self._tag_reason(
+                                "NO_LOSS_LADDER_CRA_CAP",
+                                (
+                                    f"CRA cap {cra_decision.max_stake:.2f} KES cannot recover cumulative loss "
+                                    f"{_cra_dd:.2f} KES at {_cra_mult:.2f}x — refusing guaranteed-losing bet"
+                                ),
+                            )
+                        else:
+                            logger.info(
+                                f"🛡️ [Capital Authority LATE] Capped active stake: "
+                                f"{stake:.2f} -> {cra_decision.max_stake:.2f} KES"
+                            )
+                            stake = cra_decision.max_stake
+                            reason = self._tag_reason(
+                                getattr(cra_decision, "reason_code", "CRA_STAKE_CAP"),
+                                reason,
+                            )
                 else:
                     if (
                         not cra_decision.allow_new_sequence
@@ -11911,6 +12113,7 @@ class BettingManager:
                         self.engine.martingale_start_stake = 0.0
                         self.engine.active_seq_drawdown = 0.0
                         self.engine.active_seq_actual_start_stake = 0.0
+                        self.engine.active_seq_last_stake = 0.0
                         setattr(self.engine, "active_seq_M", 0)
                         self.engine.current_streak = 0
                         self.engine.in_cooldown = True
@@ -12238,39 +12441,47 @@ class BettingManager:
                     logger.debug(f"P2 gate note: {_p2g}")
 
                 if self.sec_state == "WAITING_BET_1":
-                    p1_s = float(getattr(self.engine, "base_unit", 1.0) or 1.0)
-                    p2_s = 0.0
-                    # Re-sync stake to live bankroll before wager placement
-                    if hasattr(self.engine, "compute_dual_panel_parameters"):
+                    if int(getattr(self, "sec_recovery_step", 0) or 0) > 0 and float(getattr(self, "sec_current_stake", 0.0) or 0.0) > 0:
+                        # Preserve active P2 Bet-1 recovery martingale stake (do NOT overwrite with base p2_s)
+                        self.sec_recovery_active_on_bet = True
+                        logger.info(
+                            f"🔁 [P2 Recovery Active] Preserving recovery stake={self.sec_current_stake:.2f} KES "
+                            f"(step={self.sec_recovery_step}, cum_loss={self.sec_recovery_cum_loss:.2f})"
+                        )
+                    else:
+                        p1_s = float(getattr(self.engine, "base_unit", 1.0) or 1.0)
+                        p2_s = 0.0
+                        # Re-sync stake to live bankroll before wager placement
+                        if hasattr(self.engine, "compute_dual_panel_parameters"):
+                            try:
+                                p1_s, p2_s, _, _, _, _ = self.engine.compute_dual_panel_parameters(
+                                    self.get_wagerable_balance()
+                                )
+                            except Exception:
+                                p2_s = 0.0
+                            if p2_s and p2_s > 0:
+                                self.sec_base_stake = p2_s
+                                self.sec_current_stake = p2_s
+                        # Scale P2 seed as fraction of P1 unit (not orphan 2 KES)
                         try:
-                            p1_s, p2_s, _, _, _, _ = self.engine.compute_dual_panel_parameters(
-                                self.get_wagerable_balance()
+                            prec = self._precision_cfg()
+                            ratio = float(prec.get("p2_unit_ratio", 0.35) or 0.35)
+                            p1u = float(p1_s or getattr(self.engine, "base_unit", 1.0) or 1.0)
+                            scaled = max(float(self.min_stake), round(p1u * ratio, 2))
+                            p2_cap = float(prec.get("p2_max_seed", 50.0) or 50.0)
+                            self.sec_current_stake = min(
+                                p2_cap, max(float(self.sec_current_stake or 0), scaled)
                             )
+                            self.sec_base_stake = self.sec_current_stake
                         except Exception:
-                            p2_s = 0.0
-                        if p2_s and p2_s > 0:
-                            self.sec_base_stake = p2_s
-                            self.sec_current_stake = p2_s
-                    # Scale P2 seed as fraction of P1 unit (not orphan 2 KES)
-                    try:
-                        prec = self._precision_cfg()
-                        ratio = float(prec.get("p2_unit_ratio", 0.35) or 0.35)
-                        p1u = float(p1_s or getattr(self.engine, "base_unit", 1.0) or 1.0)
-                        scaled = max(float(self.min_stake), round(p1u * ratio, 2))
-                        p2_cap = float(prec.get("p2_max_seed", 50.0) or 50.0)
-                        self.sec_current_stake = min(
-                            p2_cap, max(float(self.sec_current_stake or 0), scaled)
-                        )
-                        self.sec_base_stake = self.sec_current_stake
-                    except Exception:
-                        pass
+                            pass
 
-                    # Apply scaling factor if primary sequence is running concurrently in early step
-                    if primary_step > 0:
-                        stake_factor = getattr(self, "sec_primary_active_stake_mult", 0.50)
-                        self.sec_current_stake = max(
-                            self.min_stake, round(self.sec_current_stake * stake_factor, 2)
-                        )
+                        # Apply scaling factor if primary sequence is running concurrently in early step
+                        if primary_step > 0:
+                            stake_factor = getattr(self, "sec_primary_active_stake_mult", 0.50)
+                            self.sec_current_stake = max(
+                                self.min_stake, round(self.sec_current_stake * stake_factor, 2)
+                            )
 
                     logger.info(
                         f"⚡ [Secondary Panel] Metrics align! Preparing to place Bet 1 "
@@ -12608,11 +12819,8 @@ class BettingManager:
                         self.last_injection_stake = _committed_inj_f
                         primary_stake = primary_stake + _committed_inj_f
 
-                        # Defer active_seq_drawdown mutation until physical placement succeeds (tracked for rollback).
-                        self._pending_inj_drawdown_delta = _committed_inj_f
-                        self.engine.active_seq_drawdown = round(
-                            getattr(self.engine, "active_seq_drawdown", 0.0) + _committed_inj_f, 2
-                        )
+                        # Do NOT mutate active_seq_drawdown pre-settlement: engine.settle() records actual_stake (incl. injection) once on loss!
+                        self._pending_inj_drawdown_delta = 0.0
                     else:
                         self.last_base_stake = primary_stake
                         self.last_injection_stake = 0.0
@@ -12713,7 +12921,7 @@ class BettingManager:
                                 primary_stake = float(primary_stake + _add)
                                 inj_amount = Decimal(str(int(_add)))
                                 self.last_injection_stake = _add
-                                self._pending_inj_drawdown_delta = _add
+                                self._pending_inj_drawdown_delta = 0.0
                                 logger.info(
                                     f"💉 [Injector Fallback Committed] step={_step1} trigger={_trig.get('trigger')} "
                                     f"+{_add:.0f} KES → stake {primary_stake:.0f} | p={_pressure:.2f} | {_trig.get('reason')}"
@@ -12725,7 +12933,43 @@ class BettingManager:
             _final_p1_app = finalise_stake_int(primary_stake, (), minimum_kes=max(1, int(getattr(self, "min_stake", 1) or 1)))
             if _final_p1_app.approved:
                 primary_stake = float(_final_p1_app.approved_int)
-                self.last_stake = primary_stake
+                # Pre-solvency no-loss ladder guard: never place a mid-ladder bet that loses even if won
+                if bool(getattr(self.engine, "active_bet_sequence", False)):
+                    _nl_dd = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
+                    if _nl_dd > 0.0:
+                        _nl_mult = max(
+                            1.01,
+                            float(
+                                getattr(self, "_turbo_target_p1", 2.0)
+                                if bool(getattr(self, "_turbo_owns_p1", False))
+                                else (getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0)
+                            ),
+                        )
+                        _nl_gain = primary_stake * max(0.01, _nl_mult - 1.0)
+                        _nl_req_pos = bool(
+                            (self.config.get("capital_protection") or {}).get("require_net_positive_step_recovery", True)
+                            if isinstance(getattr(self, "config", None), dict)
+                            else True
+                        )
+                        if (_nl_gain <= _nl_dd + 1e-9) if _nl_req_pos else (_nl_gain + 1e-9 < _nl_dd):
+                            logger.warning(
+                                f"🛑 [NO_LOSS_LADDER_GUARD] Blocked mid-ladder P1 bet {primary_stake:.0f} KES "
+                                f"at {_nl_mult:.2f}x (gain {_nl_gain:.2f} vs loss {_nl_dd:.2f} KES)"
+                            )
+                            primary_action = "WAIT"
+                            primary_stake = 0.0
+                            self.last_stake = 0.0
+                            if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
+                                try:
+                                    self.injector.abort_sequence("NO_LOSS_LADDER_GUARD")
+                                except Exception:
+                                    pass
+                        else:
+                            self.last_stake = primary_stake
+                    else:
+                        self.last_stake = primary_stake
+                else:
+                    self.last_stake = primary_stake
             else:
                 primary_action = "WAIT"
                 primary_stake = 0.0
@@ -12762,6 +13006,9 @@ class BettingManager:
                         self.engine.active_bet_sequence = False
                         self.engine.martingale_step = 0
                         self.engine.martingale_start_stake = 0.0
+                        self.engine.active_seq_actual_start_stake = 0.0
+                        self.engine.active_seq_last_stake = 0.0
+                        self.engine.active_seq_drawdown = 0.0
                     self.sec_state = "IDLE"
 
         # ---------------------------------------------------------------------

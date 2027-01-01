@@ -294,28 +294,40 @@ def parse_jsonl_record(line: str) -> Optional[Dict[str, Any]]:
     if crash <= 0.0 or not np.isfinite(crash):
         return None
 
-    raw_bets = rec.get("total_bets_placed")
+    def _parse_vol_num(val):
+        if val is None or val == "":
+            return None
+        if isinstance(val, (int, float)):
+            return float(val)
+        s = str(val).strip()
+        if not s:
+            return None
+        if "/" in s:
+            s = s.split("/", 1)[0].strip()
+        s = s.replace(",", "")
+        try:
+            return float(s)
+        except (TypeError, ValueError):
+            return None
+
+    raw_bets = None
+    total_bets_f = 0.0
+    for _bk in ("total_bets_placed", "total_bets", "live_bets_peak", "bets_count_raw_last"):
+        _cand = rec.get(_bk)
+        _parsed = _parse_vol_num(_cand)
+        if _parsed is not None and np.isfinite(_parsed) and _parsed > 0.0:
+            raw_bets = _cand
+            total_bets_f = _parsed
+            break
     if raw_bets is None:
-        raw_bets = rec.get("total_bets")
-    if raw_bets is None:
-        raw_bets = rec.get("live_bets_peak")
+        raw_bets = rec.get("total_bets_placed") if rec.get("total_bets_placed") is not None else rec.get("total_bets")
 
     raw_players = rec.get("player_count_final")
     if raw_players is None:
         raw_players = rec.get("player_count_peak")
 
-    try:
-        total_bets_f = float(raw_bets) if raw_bets is not None else 0.0
-    except (TypeError, ValueError):
-        total_bets_f = 0.0
-    if not np.isfinite(total_bets_f) or total_bets_f < 0.0:
-        total_bets_f = 0.0
-
-    try:
-        players_f = float(raw_players) if raw_players is not None else 0.0
-    except (TypeError, ValueError):
-        players_f = 0.0
-    if not np.isfinite(players_f) or players_f < 0.0:
+    players_f = _parse_vol_num(raw_players)
+    if players_f is None or not np.isfinite(players_f) or players_f < 0.0:
         players_f = 0.0
 
     # Dropout detection: missing fields or simultaneous 0-bets/0-players scraper dropout

@@ -430,8 +430,21 @@ JS_GET_BETS_LIST = r"""() => {
 }"""
 
 JS_GET_BETS_COUNTS = r"""() => {
-    const el = document.querySelector('span.bets-count');
-    return el ? el.innerText.trim() : '';
+    const selectors = [
+        'span.bets-count',
+        '.bets-count',
+        '[class*="bets-count"]',
+        '[class*="bet-count"]',
+        '.all-bets-block .count',
+    ];
+    for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        if (el) {
+            const txt = String(el.innerText || el.textContent || '').trim();
+            if (txt && /\d/.test(txt)) return txt;
+        }
+    }
+    return '';
 }"""
 
 # Deduplicated payout-bubble reader: avoids double-counting nested <div class="payout"><app-bubble-multiplier> elements.
@@ -1410,18 +1423,21 @@ class AviatorScraper:
                 await asyncio.sleep(0.5)
                 continue
             # Sample quickly at the start of a round so even 1.00x-1.50x crashes retain bets volume.
-            sleep_sec = 0.35 if self.live_bets_peak == 0 else 0.85
+            sleep_sec = 0.20 if self.live_bets_peak == 0 else 0.75
             await asyncio.sleep(sleep_sec)
             if not self.round_active:
                 continue
             try:
                 raw_text = await safe_frame_eval(self.game_frame, JS_GET_BETS_COUNTS, default="")
-                if raw_text and "/" in raw_text:
+                if raw_text:
                     self.last_raw_bets_string = raw_text
-                    numerator = int(raw_text.split("/")[0].replace(",", "").strip())
-                    if numerator > self.live_bets_peak:
-                        self.live_bets_peak = numerator
-                    self.live_bets_at_crash = numerator
+                    head = raw_text.split("/", 1)[0] if "/" in raw_text else raw_text
+                    digits = "".join(ch for ch in head if ch.isdigit())
+                    if digits:
+                        numerator = int(digits)
+                        if numerator > self.live_bets_peak:
+                            self.live_bets_peak = numerator
+                        self.live_bets_at_crash = numerator
             except Exception:
                 pass
 

@@ -896,10 +896,22 @@ def _parse_line(line: str):
             dt = pd.to_datetime(ts_str, format="%Y%m%d_%H%M%S")
         except Exception:
             return None
-    total_bets = (rec.get("total_bets_placed")
-                  or rec.get("total_bets")
-                  or rec.get("live_bets_peak")
-                  or 0)
+    total_bets = 0.0
+    for _bk in ("total_bets_placed", "total_bets", "live_bets_peak", "bets_count_raw_last"):
+        _cand = rec.get(_bk)
+        if _cand is None or _cand == "":
+            continue
+        _s = str(_cand).strip()
+        if "/" in _s:
+            _s = _s.split("/", 1)[0].strip()
+        _s = _s.replace(",", "")
+        try:
+            _v = float(_s)
+            if math.isfinite(_v) and _v > 0.0:
+                total_bets = _v
+                break
+        except (TypeError, ValueError):
+            continue
     players = rec.get("player_count_final") or rec.get("player_count_peak") or 0
     session_id = rec.get("session_id")
 
@@ -1766,6 +1778,7 @@ class AGMEngine:
         self.martingale_start_stake = 0.0
         self.active_seq_drawdown = 0.0
         self.active_seq_actual_start_stake = 0.0
+        self.active_seq_last_stake = 0.0
         self.active_seq_target_profit = 1.0
         self.active_seq_target_mult = 2.0
 
@@ -3373,7 +3386,10 @@ class AGMEngine:
             actual_start = getattr(self, "active_seq_actual_start_stake", 0.0) or self.martingale_start_stake
             if not actual_start or actual_start <= 0:
                 actual_start = float(getattr(self, "martingale_start_stake", 0.0) or getattr(self, "base_unit", 1.0) or 1.0)
-            doubling_stake = round(actual_start * (2 ** self.martingale_step), 2)
+            prev_final = float(getattr(self, "active_seq_last_stake", 0.0) or 0.0)
+            base_double = round(actual_start * (2 ** self.martingale_step), 2)
+            injected_double = round(prev_final * 2.0, 2) if (self.martingale_step > 0 and prev_final > 0.0) else 0.0
+            doubling_stake = max(base_double, injected_double)
             seq_drawdown = float(getattr(self, "active_seq_drawdown", 0.0) or 0.0)
             target_p = float(getattr(self, "active_seq_target_profit", max(1.0, float(getattr(self, "base_unit", 1.0) or 1.0))))
             target_mult = float(getattr(self, "active_seq_target_mult", 2.0) or 2.0)
@@ -3446,6 +3462,7 @@ class AGMEngine:
                 self.martingale_start_stake = 0.0
                 self.active_seq_drawdown = 0.0
                 self.active_seq_actual_start_stake = 0.0
+                self.active_seq_last_stake = 0.0
                 self.active_seq_M = 0
                 self.current_streak = 0
                 self.in_cooldown = True
@@ -3539,7 +3556,7 @@ class AGMEngine:
                     and compressed_stake <= step_lim + 1e-6
                     and raw_bal >= compressed_stake
                     and compressed_stake >= doubling_stake
-                    and (not req_net_pos or net_if_win > 0.0)
+                    and (net_if_win > 0.0 if req_net_pos else net_if_win >= 0.0)
                 ):
                     final_stake = min(final_stake, compressed_stake)
                     if bool(getattr(self, "active_seq_is_x12", False)) and getattr(self, "shadow_event_logger", None) is not None:
@@ -3884,6 +3901,7 @@ class AGMEngine:
                         self.martingale_step = 0
                         self.martingale_start_stake = float(_x12_cand.unit)
                         self.active_seq_actual_start_stake = float(_x12_cand.unit)
+                        self.active_seq_last_stake = 0.0
                         self.active_seq_target_profit = max(_stake_fl, float(_x12_cand.unit))
                         self.active_seq_drawdown = 0.0
                         self.active_seq_target_mult = 2.0
@@ -4102,6 +4120,7 @@ class AGMEngine:
             self.martingale_step = 0
             self.martingale_start_stake = final_stake
             self.active_seq_actual_start_stake = final_stake
+            self.active_seq_last_stake = 0.0
             self.active_seq_target_profit = max(stake_floor, final_stake)
             self.active_seq_drawdown = 0.0
             self.active_seq_target_mult = 2.0
@@ -4897,6 +4916,7 @@ class AGMEngine:
             self.active_seq_drawdown = 0.0
             self.active_seq_M = 0
             self.active_seq_actual_start_stake = 0.0
+            self.active_seq_last_stake = 0.0
 
             if getattr(self, "pure_martingale", False):
                 self.in_cooldown = False
@@ -4912,6 +4932,7 @@ class AGMEngine:
             # Increment martingale step (uses actual risked stake for exact loss-free recovery drawdown)
             if self.active_bet_sequence:
                 self.active_seq_drawdown = prior_dd + float(actual_stake)
+                self.active_seq_last_stake = float(actual_stake)
                 self.martingale_step += 1
                 seq_M = int(getattr(self, "active_seq_M", self.current_M) or self.current_M)
                 if self.martingale_step >= seq_M:
@@ -4952,6 +4973,7 @@ class AGMEngine:
                     self.active_seq_drawdown = 0.0
                     self.active_seq_M = 0
                     self.active_seq_actual_start_stake = 0.0
+                    self.active_seq_last_stake = 0.0
 
         _append_csv(BETS_LOG_PATH, {
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -8190,23 +8212,33 @@ def _update_chart_impl(n, threshold, indicators, ma_period, rsi_period, macd_fas
             # Map df_calc indices to directional colors aligned to plot_idx
             calc_pos = {idx: pos for pos, idx in enumerate(df_calc.index)}
             bar_cols = [vol_colors_full[calc_pos[idx]] for idx in plot_idx]
+            vol_plot_y = vol_clean.loc[plot_idx] if vol_clean is not None else pd.to_numeric(df_plot["total_bets"], errors="coerce")
+            has_nonzero_vol = bool(vol_plot_y.notna().any() and (vol_plot_y.fillna(0.0) > 0.0).any())
             if "VOL" in indicators:
                 fig.add_trace(go.Bar(
-                    x=x_vals, y=df_plot["total_bets"],
+                    x=x_vals, y=vol_plot_y,
                     name=f"Bets Vol ({'vs prev' if vol_compare_mode == 'prev' else 'vs next'})",
                     marker=dict(color=bar_cols, line=dict(width=0)),
                     opacity=0.82,
                     customdata=ts_text,
                     hovertemplate="Round %{x} | %{customdata}<br>Bets: %{y:,.0f}<extra></extra>",
                 ), row=vol_row, col=1)
-            if vol_ma_full is not None:
+            if vol_ma_full is not None and has_nonzero_vol:
                 fig.add_trace(go.Scattergl(
                     x=x_vals, y=vol_ma_full.loc[plot_idx],
                     mode="lines", name=f"Volume MA ({vol_ma_period})",
                     line=dict(color="#f59e0b", width=1.6),
                     connectgaps=False,
                 ), row=vol_row, col=1)
-            fig.update_yaxes(title_text="Bets Vol", side="right", row=vol_row, col=1, gridcolor=t["grid"])
+            if not has_nonzero_vol:
+                fig.add_annotation(
+                    text="No non-zero Bets Vol captured in this window (check scraper bets-count telemetry)",
+                    xref=f"x{vol_row} domain" if vol_row > 1 else "x domain",
+                    yref=f"y{vol_row} domain" if vol_row > 1 else "y domain",
+                    x=0.5, y=0.5, showarrow=False,
+                    font=dict(size=11, color=t["subtext"]),
+                )
+            fig.update_yaxes(title_text="Bets Vol", side="right", rangemode="tozero", row=vol_row, col=1, gridcolor=t["grid"])
 
         if show_players:
             players_row = row_of["players"]

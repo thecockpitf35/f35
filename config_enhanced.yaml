@@ -205,6 +205,10 @@ control:
     near_t_min_pending_units: 2.0
     max_absorb_fraction_of_unit: 0.25
     max_absorb_fraction_step0: 0.25
+    bet1_martingale_enabled: true
+    bet1_martingale_max_depth: 2
+    bet1_martingale_max_stake_mult: 4.0
+    bet1_martingale_cooldown_rounds: 1
   balance_reconcile_delay: 2.5
   spike_detection_threshold: 25.0
   balance_spike_threshold: 0.25
