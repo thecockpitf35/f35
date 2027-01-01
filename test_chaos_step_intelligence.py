@@ -5,6 +5,8 @@ Unit and Integration Tests for MartingaleStepChaosClassifier and Dynamic Stake A
 """
 
 import os
+import shutil
+import tempfile
 import json
 import unittest
 from martingale_step_chaos_classifier import (
@@ -180,6 +182,10 @@ class TestBettingManagerIntegration(unittest.TestCase):
         from unittest.mock import AsyncMock
         bm = BettingManager()
         bm.send_telegram_alert = AsyncMock()
+        # Never let test commands rewrite the real config_enhanced.yaml
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        bm.config_file_path = shutil.copy(bm.config_file_path, tmp.name)
         
         async def run_cmds():
             # 1. /chaos_config

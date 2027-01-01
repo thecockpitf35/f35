@@ -184,6 +184,7 @@ class TurboRequest:
     close_policy: Optional[str] = None
     source: str = "telegram"
     actor: str = ""
+    guardian_override: bool = False
 
 
 @dataclass
@@ -256,6 +257,7 @@ class TurboWindow:
     close_reason: str = ""
     closed_at: float = 0.0
     veto_snapshot: Dict[str, Any] = field(default_factory=dict)
+    guardian_override: bool = False  # explicit per-window Guardian STAND-DOWN bypass
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -572,7 +574,12 @@ def parse_turbo_args(args: List[str], *, command: str = "/turbo_on") -> Tuple[Op
     if stake is None or not math.isfinite(stake) or stake <= 0:
         return None, "Missing or invalid `stake=<KES>` (must be a positive number)."
 
+    guardian_mode = kv.get("guardian", "respect").strip().lower()
+    if guardian_mode not in ("respect", "override"):
+        return None, f"Parameter `guardian` must be `respect` or `override` (got `{guardian_mode}`)."
+
     return TurboRequest(
+        guardian_override=guardian_mode == "override",
         start_stake=float(stake),
         rounds=rounds,
         wins=wins,
@@ -995,6 +1002,7 @@ class TurboEngine:
                 start_round_no=int(round_no),
                 source=req.source,
                 actor=req.actor,
+                guardian_override=req.guardian_override,
                 veto_snapshot=veto.to_dict(),
             )
             self.active_window = win
@@ -1004,6 +1012,7 @@ class TurboEngine:
                 f"⚡ [TurboEngine] ACTIVATED window={win.window_id} mode={win.mode} "
                 f"stake={win.start_stake} T={win.T} M={win.M} target={win.target:.2f}x "
                 f"max_rounds={win.max_rounds} target_wins={win.target_wins} "
+                f"guardian_override={win.guardian_override} "
                 f"sl={win.stop_loss:.2f} ttl={win.ttl_sec:.0f}s policy={win.close_policy} "
                 f"p_seq_bust={veto.p_seq_bust*100:.3f}% p_win_ruin={veto.p_window_ruin*100:.3f}%"
             )
@@ -1093,6 +1102,9 @@ class TurboEngine:
                     self._request_close_unlocked("SEQUENCE_MAX_DEPTH_REACHED", primary_seq_active=False, force=True)
                     return "STOP", 0.0, f"Turbo max depth M={win.M} reached", False, win.target
                 t_stake = float(steps[martingale_step])
+                if win.window_pnl - t_stake < -abs(win.stop_loss) - 1e-9:
+                    self._request_close_unlocked("STOP_LOSS_GUARD", primary_seq_active=False, force=True)
+                    return "STOP", 0.0, f"Turbo stop-loss: next step {t_stake:.0f} would exceed -{win.stop_loss:.0f}", False, win.target
                 if balance < t_stake + self.cfg.reserve_floor:
                     self._request_close_unlocked("CAPITAL_INSOLVENT", primary_seq_active=False, force=True)
                     return "STOP", 0.0, f"Turbo insolvent (need {t_stake:.0f}+{self.cfg.reserve_floor:.0f}, bal={balance:.0f})", False, win.target
@@ -1105,6 +1117,9 @@ class TurboEngine:
             # Entry gate: fire when cold streak >= Turbo T (respecting solvency for step 0 + reserve)
             if int(current_streak) >= win.T:
                 t_stake = float(steps[0])
+                if win.window_pnl - t_stake < -abs(win.stop_loss) - 1e-9:
+                    self._request_close_unlocked("STOP_LOSS_GUARD", primary_seq_active=False, force=True)
+                    return "WAIT", 0.0, "Turbo stop-loss leaves no room for a new entry", False, win.target
                 if balance < t_stake + self.cfg.reserve_floor:
                     self._request_close_unlocked("CAPITAL_INSOLVENT", primary_seq_active=False, force=True)
                     return "WAIT", 0.0, "Turbo insolvent for new entry", False, win.target

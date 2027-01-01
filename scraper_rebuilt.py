@@ -16,6 +16,7 @@ import logging
 import shutil
 import random
 import gc
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urlunsplit
 from typing import Optional
@@ -940,7 +941,13 @@ class AviatorScraper:
         self.live_bets_at_crash = 0
         self.last_raw_bets_string = ""
         self._current_server_round_id = ""
+        # Skip the just-finished round's leftover on-screen totals
+        self._counter_resume_at = time.monotonic() + 2.0
         return snap
+
+    def _can_poll_counters(self) -> bool:
+        """Poll during a tracked round, or between strip-detected crashes after a short settle."""
+        return bool(self.round_active) or time.monotonic() >= getattr(self, "_counter_resume_at", 0.0)
 
     def _on_bluebox_frame(self, payload, ws=None):
         now = datetime.now()
@@ -1419,13 +1426,13 @@ class AviatorScraper:
     async def _monitor_live_bets_counter(self):
         """Passively polls the live bets header; captures fast rounds promptly to avoid VolDrop."""
         while self._running:
-            if not self.round_active:
+            if not self._can_poll_counters():
                 await asyncio.sleep(0.5)
                 continue
             # Sample quickly at the start of a round so even 1.00x-1.50x crashes retain bets volume.
             sleep_sec = 0.20 if self.live_bets_peak == 0 else 0.75
             await asyncio.sleep(sleep_sec)
-            if not self.round_active:
+            if not self._can_poll_counters():
                 continue
             try:
                 raw_text = await safe_frame_eval(self.game_frame, JS_GET_BETS_COUNTS, default="")
@@ -2321,11 +2328,11 @@ class AviatorScraper:
     async def _monitor_player_count(self):
         while self._running:
             await asyncio.sleep(2.0)
-            if not self.round_active:
+            if not self._can_poll_counters():
                 continue
             try:
                 count = await safe_frame_eval(self.game_frame, JS_GET_PLAYER_COUNT, default=0)
-                if count > 0 and self.round_active:
+                if count > 0 and self._can_poll_counters():
                     if count > self.player_count_peak:
                         self.player_count_peak           = count
                         self.peak_reached                = True
@@ -2339,11 +2346,11 @@ class AviatorScraper:
     async def _monitor_total_win(self):
         while self._running:
             await asyncio.sleep(2.0)
-            if not self.round_active:
+            if not self._can_poll_counters():
                 continue
             try:
                 val = await safe_frame_eval(self.game_frame, JS_GET_TOTAL_WIN, default=0.0)
-                if self.round_active and val > self.total_win_peak:
+                if self._can_poll_counters() and val > self.total_win_peak:
                     self.total_win_peak = val
             except Exception:
                 pass

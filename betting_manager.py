@@ -1065,9 +1065,11 @@ class BettingManager:
 
             try:
                 self.engine = AGMEngine(**agm_kwargs)
+                self.engine.feed_guardian = True
             except TypeError:
                 agm_kwargs.pop("min_stake", None)
                 self.engine = AGMEngine(**agm_kwargs)
+                self.engine.feed_guardian = True
         self.engine.profit_target = profit_target
         self.engine.stop_loss = stop_loss
         self.configured_stop_loss = stop_loss if (stop_loss is not None and stop_loss < 0) else None
@@ -5083,6 +5085,14 @@ class BettingManager:
         )
         if closed:
             self._apply_turbo_close_policy(closed)
+        _win = te.active_window
+        if _win is not None and getattr(self, "_guardian_blocks_new_entry", lambda: False)():
+            reply += (
+                "\n\n⚠️ Guardian is in STAND-DOWN. "
+                + ("This window OVERRIDES it." if _win.guardian_override else
+                   "New entries are blocked while it lasts; rounds and TTL keep counting. "
+                   "To bypass, abort and re-arm with `guardian=override`.")
+            )
         return reply
 
     def get_turbo_control_status(self) -> Dict[str, Any]:
@@ -5162,6 +5172,9 @@ class BettingManager:
                     logger.error(f"🛑 [OPERATOR HALT] Injector abort error: {inj_err}")
                     inj_result = {"present": True, "error": str(inj_err)}
 
+            self.sec_recovery_step = 0
+            self.sec_recovery_cum_loss = 0.0
+
             te = getattr(self, "turbo_engine", None)
             turbo_result: Dict[str, Any] = {"present": te is not None, "state": "UNAVAILABLE"}
             if te is not None:
@@ -5211,6 +5224,63 @@ class BettingManager:
                 "turbo_control": self.get_turbo_control_status(),
                 "limitations": "In-process halt blocks new orders & armed injections; it cannot kill an external OS process or cancel an already-accepted exchange bet.",
             }
+
+    def _open_turbo_sequence(self, stake: float) -> None:
+        """Mark a placed Turbo entry as an active sequence so a loss advances its ladder."""
+        te = getattr(self, "turbo_engine", None)
+        win = getattr(te, "active_window", None) if te is not None else None
+        eng = self.engine
+        if win is None or int(getattr(eng, "martingale_step", 0) or 0) > 0:
+            return
+        eng.active_bet_sequence = True
+        eng.active_seq_is_x12 = False
+        eng.martingale_step = 0
+        eng.martingale_start_stake = float(stake)
+        eng.active_seq_actual_start_stake = float(stake)
+        eng.active_seq_last_stake = 0.0
+        eng.active_seq_drawdown = 0.0
+        eng.active_seq_target_profit = max(1.0, float(stake))
+        eng.active_seq_target_mult = float(win.target)
+        eng.active_seq_T = int(win.T)
+        eng.active_seq_M = eng.current_M = int(win.M)
+        eng.active_seq_locked_cap = 0.0
+        self._turbo_seq_open = True
+
+    def _drop_engine_sequence(self) -> None:
+        eng = self.engine
+        eng.active_bet_sequence = False
+        eng.martingale_step = 0
+        eng.martingale_start_stake = 0.0
+        eng.active_seq_actual_start_stake = 0.0
+        eng.active_seq_last_stake = 0.0
+        eng.active_seq_drawdown = 0.0
+        eng.active_seq_M = 0
+
+    def _release_turbo_sequence(self) -> bool:
+        """Drop a Turbo ladder whose window has closed, so nothing else continues it."""
+        if not getattr(self, "_turbo_seq_open", False):
+            return False
+        if not getattr(self.engine, "active_bet_sequence", False):
+            self._turbo_seq_open = False
+            return False
+        te = getattr(self, "turbo_engine", None)
+        if te is not None and te.active_window is not None:
+            return False
+        self._drop_engine_sequence()
+        self._turbo_seq_open = False
+        return True
+
+    def _guardian_blocks_new_entry(self) -> bool:
+        """True while BackboneGuardian is in STAND-DOWN. Fails closed if it cannot be read."""
+        try:
+            import chartpro995
+            guardian = chartpro995._GUARDIAN
+            if guardian is None:
+                return False
+            return guardian.get_status().get("posture") == chartpro995.POSTURE_STAND_DOWN
+        except Exception as exc:
+            logger.error(f"Guardian status unavailable, blocking new entry: {exc}")
+            return True
 
     def _clear_operator_halt(self, *, reason: str = "operator_reset", actor: str = "") -> Tuple[bool, str, Dict[str, Any]]:
         """Explicit operator reset of persistent halt. Refuses if UNKNOWN order or FROZEN injector remains."""
@@ -10654,6 +10724,7 @@ class BettingManager:
 
         self.engine.current_balance = getattr(self, "current_balance", None) or 10000.0
         stake_floor = getattr(self, "min_stake", 1.0)
+        self._release_turbo_sequence()
         try:
             sig, stake, reason = self.engine.observe(
                 crash_val, round_no, player_count=player_count, total_win=total_win, total_bets=total_bets
@@ -12175,7 +12246,10 @@ class BettingManager:
         self._turbo_owns_p1 = False
         self._turbo_target_p1 = 2.0
         _te_eval = getattr(self, "turbo_engine", None)
-        _t_seq_active = bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False))
+        # A step-0 sequence that has not lost a bet is not yet a ladder Turbo must continue
+        _t_seq_active = bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False)) and int(
+            getattr(self.engine, "martingale_step", 0) or 0
+        ) > 0
         if _te_eval is not None and _te_eval.is_active(primary_seq_active=_t_seq_active):
             try:
                 _t_bal = float(self.current_balance or 0.0)
@@ -12186,6 +12260,8 @@ class BettingManager:
                 )
                 if _t_closed_tick:
                     self._apply_turbo_close_policy(_t_closed_tick)
+                    if self._release_turbo_sequence():
+                        sig, stake, reason = "WAIT", 0.0, "Turbo window closed"
                     try:
                         await self.send_telegram_alert(
                             self._format_turbo_close_alert(_t_closed_tick),
@@ -12204,6 +12280,16 @@ class BettingManager:
                         martingale_step=int(getattr(self.engine, "martingale_step", 0) or 0),
                         balance=_t_bal,
                     )
+                    if sig == "BET" and not _t_seq_active and self._guardian_blocks_new_entry():
+                        _win = _te_eval.active_window
+                        if _win is not None and _win.guardian_override is True:
+                            reason = f"{reason} | GUARDIAN OVERRIDE (operator)"
+                            logger.warning(f"⚠️ [Turbo] Entering during Guardian STAND-DOWN by operator override ({_win.window_id})")
+                        else:
+                            sig, stake, _t_owns = "WAIT", 0.0, False
+                            reason = "Guardian STAND-DOWN: Turbo entry blocked"
+                    if sig != "BET" and not _t_seq_active and getattr(self.engine, "active_bet_sequence", False):
+                        self._drop_engine_sequence()
                     self._turbo_owns_p1 = bool(_t_owns)
                     self._turbo_target_p1 = float(_t_target or 2.0)
                     self.last_signal = sig
@@ -13121,6 +13207,8 @@ class BettingManager:
                     self._p1_bet_active = True
                     self._pending_p1_stake = float(primary_stake)
                     self._p1_bet_is_turbo = _t_owns_cur
+                    if _t_owns_cur:
+                        self._open_turbo_sequence(float(primary_stake))
                     self._pending_p1_target = _t_mult_cur
                     self._pending_inj_drawdown_delta = 0.0
                     if _t_owns_cur and getattr(self, "turbo_engine", None) is not None:

@@ -2028,6 +2028,21 @@ class AGMEngine:
         return True, f"Approved: insufficient deep-cold evidence to block lower T. {reg_reason}"
 
 
+    def _feed_guardian(self, crash: float, ts_epoch: Optional[float] = None, gap_sec: Optional[float] = None) -> None:
+        """Feed BackboneGuardian from the live betting engine (opt-in via feed_guardian).
+
+        Without this only dashboard callbacks feed the Guardian, so STAND-DOWN never
+        fires in the betting process. Uses its own monotonic index because the
+        Guardian ignores indices that do not increase.
+        """
+        if _GUARDIAN is None or not getattr(self, "feed_guardian", False):
+            return
+        try:
+            last = int(_GUARDIAN.get_status().get("last_round_idx", 0) or 0)
+            _GUARDIAN.observe(crash, last + 1, ts_epoch=ts_epoch, gap_sec=gap_sec)
+        except Exception as exc:
+            logger.warning(f"Guardian feed failed: {exc}")
+
     def warm_start(self, crashes: list):
         """
         Warms up the engine's statistical indicators (recent_crashes, streak_history,
@@ -2049,6 +2064,9 @@ class AGMEngine:
                 d.clear()
             for d in self.hot_class_gaps.values():
                 d.clear()
+
+            for past_crash in crashes[-600:]:
+                self._feed_guardian(past_crash)
 
             # Feed crashes sequentially
             for i, crash in enumerate(crashes, start=1):
@@ -3064,6 +3082,8 @@ class AGMEngine:
     def observe(self, crash: float, round_no: int, player_count=None, total_win=None,
                 total_bets: Optional[float] = None,
                 ts_epoch: Optional[float] = None, gap_sec: Optional[float] = None):
+        self._feed_guardian(crash, ts_epoch=ts_epoch, gap_sec=gap_sec)
+
         # 1. Record pre-outcome NRO state strictly BEFORE round_no's crash updates any observer.
         self.neural_optimizer.record_state(round_no, self)
 
