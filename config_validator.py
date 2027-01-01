@@ -807,6 +807,56 @@ def validate_config(
                     f"Set kelly.{_kk} within safe bounds",
                 ))
 
+    _turbo = cfg.get("turbo")
+    if isinstance(_turbo, dict):
+        _t_bad = []
+        _t_hmr = _turbo.get("hard_max_rounds")
+        if _t_hmr is not None and (not _is_number(_t_hmr) or int(_t_hmr) < 1):
+            _t_bad.append(f"hard_max_rounds={_t_hmr} (must be >= 1)")
+        _t_hmw = _turbo.get("hard_max_wins")
+        if _t_hmw is not None and (not _is_number(_t_hmw) or int(_t_hmw) < 1):
+            _t_bad.append(f"hard_max_wins={_t_hmw} (must be >= 1)")
+        _t_srp = _turbo.get("max_seq_ruin_prob")
+        if _t_srp is not None and (not _is_number(_t_srp) or not (0.0 < float(_t_srp) <= 0.25)):
+            _t_bad.append(f"max_seq_ruin_prob={_t_srp} (must be in (0, 0.25])")
+        _t_wrp = _turbo.get("max_window_ruin_prob")
+        if _t_wrp is not None and (not _is_number(_t_wrp) or not (0.0 < float(_t_wrp) <= 0.50)):
+            _t_bad.append(f"max_window_ruin_prob={_t_wrp} (must be in (0, 0.50])")
+        _t_mbf = _turbo.get("max_balance_frac")
+        if _t_mbf is not None and (not _is_number(_t_mbf) or not (0.10 < float(_t_mbf) <= 0.95)):
+            _t_bad.append(f"max_balance_frac={_t_mbf} (must be in (0.10, 0.95])")
+        _t_dttl = _turbo.get("default_ttl_sec")
+        _t_mttl = _turbo.get("max_ttl_sec")
+        if _t_dttl is not None and _t_mttl is not None and _is_number(_t_dttl) and _is_number(_t_mttl):
+            if not (30.0 <= float(_t_dttl) <= float(_t_mttl)):
+                _t_bad.append(f"default_ttl_sec={_t_dttl} / max_ttl_sec={_t_mttl} (require 30 <= default <= max)")
+        elif _t_dttl is not None and (not _is_number(_t_dttl) or float(_t_dttl) < 30.0):
+            _t_bad.append(f"default_ttl_sec={_t_dttl} (must be >= 30)")
+        elif _t_mttl is not None and (not _is_number(_t_mttl) or float(_t_mttl) < 30.0):
+            _t_bad.append(f"max_ttl_sec={_t_mttl} (must be >= 30)")
+        _t_dcp = _turbo.get("default_close_policy")
+        if _t_dcp is not None and str(_t_dcp).upper() not in ("RESTORE", "STOP"):
+            _t_bad.append(f"default_close_policy={_t_dcp} (must be RESTORE or STOP)")
+        _t_iv = _turbo.get("intelligence_vetoes")
+        if isinstance(_t_iv, dict):
+            for _pk in ("block_on_cold_prob_c9", "block_on_cold_prob_c12"):
+                _pv = _t_iv.get(_pk)
+                if _pv is not None and (not _is_number(_pv) or not (0.0 <= float(_pv) <= 1.0)):
+                    _t_bad.append(f"intelligence_vetoes.{_pk}={_pv} (must be in [0.0, 1.0])")
+            _ss = _t_iv.get("block_on_spell_sigma")
+            if _ss is not None and (not _is_number(_ss) or not (0.0 <= float(_ss) <= 10.0)):
+                _t_bad.append(f"intelligence_vetoes.block_on_spell_sigma={_ss} (must be in [0.0, 10.0])")
+            _hl = _t_iv.get("block_on_hazard_levels")
+            if _hl is not None and not isinstance(_hl, (list, tuple)):
+                _t_bad.append(f"intelligence_vetoes.block_on_hazard_levels must be a list")
+        if _t_bad:
+            findings.append(ConfigFinding(
+                "CFG-TURBO-001", "ERROR", "turbo.*",
+                "; ".join(_t_bad),
+                "Invalid Turbo Engine safety bound, ruin cap, or window close configuration",
+                "Keep finite window bounds, ruin caps in range, balance fraction <= 0.95, and 30 <= default_ttl_sec <= max_ttl_sec",
+            ))
+
     # 4. Spell shadow mode vs apply flags
     if spell.get("shadow_mode") is True and (spell.get("apply_to_injector") is True or spell.get("apply_t_floor_hint") is True):
         findings.append(ConfigFinding(

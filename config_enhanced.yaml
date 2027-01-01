@@ -525,6 +525,36 @@ capital_risk_authority:
   reserve_floor: 100.0
   active_inject_headroom_frac: 0.4
 
+turbo:
+  enabled: true
+  default_T: 5
+  default_M: 11
+  default_target: 2.0
+  hard_max_rounds: 200
+  hard_max_wins: 25
+  wins_backstop_rounds_per_win: 25
+  default_ttl_sec: 1800
+  max_ttl_sec: 7200
+  max_stake_cap: 500.0
+  max_balance_frac: 0.85
+  max_seq_ruin_prob: 0.01
+  max_window_ruin_prob: 0.05
+  require_full_cover_veto: true
+  close_on_restart: true
+  defer_close_until_seq_idle: true
+  default_close_policy: RESTORE
+  allow_stake_override_up: false
+  intelligence_vetoes:
+    enabled: true
+    block_on_cold_trap: true
+    block_on_cold_prob_c9: 0.20
+    block_on_cold_prob_c12: 0.08
+    block_on_governor_defensive: true
+    block_on_governor_session_critical: true
+    block_on_spell_sigma: 2.0
+    block_on_fusion_hard_veto: true
+    block_on_hazard_levels: [HIGH, CRITICAL]
+
 nro:
   enabled: true
   tier3_enabled: true

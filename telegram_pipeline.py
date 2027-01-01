@@ -477,7 +477,7 @@ _SLEEP_CMDS = {"/sleep"}
 _TURBO_ABORT_CMDS = {"/turbo_off", "/turbo_abort", "/turbo_exit", "/turbo_halt"}
 _TURBO_ACTIVATE_CMDS = {"/turbo_on", "/turbo_boost", "/turbo_arm", "/turbo_activate", "/boost"}
 _TURBO_CONFIG_CMDS = {"/turbo_set", "/turbo_exit_target", "/turbo_target", "/turbo_config"}
-_TURBO_READ_CMDS = {"/turbo_status", "/turbo_info", "/turbo_state"}
+_TURBO_READ_CMDS = {"/turbo_status", "/turbo_info", "/turbo_state", "/turbo_check", "/turbo_history"}
 
 _RISK_PARAM_CMDS = {
     "/set_stake", "/set_start_stake",
@@ -606,7 +606,7 @@ def classify_command(cmd_text: str, ttls: Optional[Dict[str, float]] = None) -> 
             safety_halt=True, is_turbo_abort=True,
             conflict_group="turbo_state", outbound_priority=OutboundPriority.EXPRESS, category="safety_halt",
         )
-    if cmd in _TURBO_READ_CMDS or (cmd == "/turbo" and a0 in ("status", "info", "state", "help")):
+    if cmd in _TURBO_READ_CMDS or (cmd == "/turbo" and a0 in ("status", "info", "state", "help", "check", "history")):
         return CommandPolicy(
             command=cmd, lane=CommandLane.TURBO_PRIORITY, ttl_seconds=t["turbo_read"],
             coalesce_key="turbo_status", outbound_priority=OutboundPriority.EXPRESS, category="turbo_read",

@@ -113,6 +113,7 @@ from martingale_step_chaos_classifier import MartingaleStepChaosClassifier
 from cold_prehit_monitor import ColdPreHitMonitor
 from config_manager import preserve_update_yaml, update_config_file_preserving_format
 from final_stake_injector import FinalStakeInjector, InjectorState
+from turbo_engine import TurboEngine, TurboState
 from iid_evidence_engine import IIDStreakEvidenceEngine
 from sequence_hazard_engine import SequenceHazardEngine
 from capital_trajectory_analyzer import CapitalTrajectoryAnalyzer
@@ -1292,6 +1293,26 @@ class BettingManager:
         except Exception as e:
             logger.error(f"💉 [Injector] Failed to initialize FinalStakeInjector: {e}")
             self.injector = None
+
+        # Standalone closed-window Turbo Engine (separate from FinalStakeInjector)
+        self._p1_bet_is_turbo = False
+        self._pending_p1_target = 2.0
+        self._turbo_owns_p1 = False
+        self._turbo_target_p1 = 2.0
+        try:
+            _turbo_ddir = str(data_dir(self.config))
+        except Exception:
+            _turbo_ddir = "."
+        try:
+            self.turbo_engine = TurboEngine(
+                self.config.get("turbo", {}),
+                root_config=self.config,
+                state_path=os.path.join(_turbo_ddir, "p0_state", "turbo_state.json"),
+            )
+            self.register_turbo_command_handler(self._handle_turbo_engine_command)
+        except Exception as te_err:
+            logger.error(f"⚡ [TurboEngine] Failed to initialize TurboEngine: {te_err}")
+            self.turbo_engine = None
 
         # P0 unified authorities + strictly shadow-gated research/health stack
         self._p0_initialized = False
@@ -4851,21 +4872,209 @@ class BettingManager:
             "integrity_threat_model": "SHA-256 detects corruption/accidental edits only; it does not stop an attacker with host write access.",
         }
 
-    def get_turbo_control_status(self) -> Dict[str, Any]:
-        """Explicitly separate Turbo command-lane hook from FinalStakeInjector."""
+    def _apply_turbo_close_policy(self, closed_win: Optional[Dict[str, Any]]) -> None:
+        """Apply closing side effects when a Turbo window finishes."""
+        if not closed_win:
+            return
+        if str(closed_win.get("close_policy", "RESTORE")).upper() == "STOP":
+            self.auto_bet_enabled = False
+            if isinstance(getattr(self, "config", None), dict):
+                self.config.setdefault("bot", {})["auto_bet"] = False
+            scraper = getattr(self, "scraper", None)
+            if scraper is not None:
+                try:
+                    scraper.system_mode = "STOPPED"
+                except Exception:
+                    pass
+            try:
+                self.save_config_file()
+                self.save_status()
+            except Exception:
+                pass
+
+    def _format_turbo_close_alert(self, closed_win: Dict[str, Any]) -> str:
+        return (
+            "🏁 *TURBO WINDOW CLOSED*\n\n"
+            f"• Window: `{closed_win.get('window_id', 'n/a')}` | Mode: `{closed_win.get('mode', 'n/a')}`\n"
+            f"• Close Reason: `{closed_win.get('close_reason', 'CLOSED')}`\n"
+            f"• Close Policy: `{closed_win.get('close_policy', 'RESTORE')}`\n"
+            f"• Rounds: `{closed_win.get('rounds_elapsed', 0)}/{closed_win.get('max_rounds', 0)}` | "
+            f"Wins: `{closed_win.get('wins_achieved', 0)}`\n"
+            f"• Window PnL: `{float(closed_win.get('window_pnl', 0.0) or 0.0):+.2f} KES` | "
+            f"Peak Step: `{closed_win.get('max_step_reached', 0)}`"
+        )
+
+    def _build_turbo_intel_snapshot(self) -> Dict[str, Any]:
+        """Gather live market-regime intelligence signals for Turbo activation/check vetoes."""
+        snap: Dict[str, Any] = {}
+        round_no = int(getattr(self, "last_round_processed", 0) or 0)
+        eng = getattr(self, "engine", None)
+
+        # 1. ColdPreHitMonitor (cold-streak cycle / false-flag trap)
+        cm = getattr(self, "cold_monitor", None)
+        if cm is not None and bool(getattr(cm, "enabled", True)) and eng is not None:
+            try:
+                c_eval = cm.evaluate_cold_risk(eng, round_no)
+                if isinstance(c_eval, dict):
+                    snap["cold"] = c_eval
+            except Exception as _ce:
+                logger.debug(f"[TurboIntel] cold_monitor note: {_ce}")
+
+        # 2. AdaptiveGovernor (CSG/HSG posture & session stop-loss buffer)
+        gov = getattr(self, "governor", None)
+        if gov is not None and bool(getattr(gov, "enabled", True)):
+            try:
+                posture = str(
+                    getattr(gov, "current_posture", None)
+                    or (gov._current_posture(gov.csg.fired, gov.hsg.fired) if hasattr(gov, "_current_posture") else "BASELINE")
+                )
+                sess = gov.session_risk_state() if hasattr(gov, "session_risk_state") else {}
+                snap["governor"] = {
+                    "posture": posture,
+                    "session_critical": bool(sess.get("critical", False)),
+                    "buffer_used_fraction": float(sess.get("buffer_used_fraction", 0.0) or 0.0),
+                }
+            except Exception as _ge:
+                logger.debug(f"[TurboIntel] governor note: {_ge}")
+
+        # 3. SpellEngine (overdue dry-spell deviation sigma)
+        se = getattr(self, "spell_engine", None)
+        if se is not None and bool(getattr(se, "enabled", True)):
+            try:
+                st = se.get_stats()
+                adv = se.get_advice() or {}
+                snap["spell"] = {
+                    "ready": bool(adv.get("ready", False)),
+                    "deviation_sigma": float(getattr(st, "deviation_sigma", 0.0) or 0.0),
+                    "current_dry_spell": int(getattr(st, "current_dry_spell", 0) or 0),
+                    "tags": list(adv.get("tags") or []),
+                }
+            except Exception as _se:
+                logger.debug(f"[TurboIntel] spell_engine note: {_se}")
+
+        # 4. ModuleFusion hard veto
+        fus = getattr(self, "_last_fusion", None)
+        if isinstance(fus, dict) and fus:
+            snap["fusion"] = {
+                "hard_veto": bool(fus.get("hard_veto", False)),
+                "veto_reason": str(fus.get("veto_reason", "") or ""),
+                "score": float(fus.get("score", 0.0) or 0.0),
+            }
+
+        # 5. SequenceHazardEngine (capital-aware hazard level)
+        haz = getattr(self, "sequence_hazard", None) or getattr(self, "hazard_engine", None)
+        if haz is not None:
+            try:
+                if hasattr(haz, "compute_hazard"):
+                    h_eval = haz.compute_hazard(
+                        current_step=int(getattr(eng, "martingale_step", 0) or 0) if eng is not None else 0,
+                        current_streak=int(getattr(eng, "current_streak", 0) or 0) if eng is not None else 0,
+                        bankroll=float(getattr(self, "current_balance", 0.0) or 0.0),
+                        base_unit=float(getattr(eng, "base_stake", 1.0) or 1.0) if eng is not None else 1.0,
+                        max_allowed_steps=int(getattr(eng, "current_M", 11) or 11) if eng is not None else 11,
+                        target_T=int(getattr(eng, "current_T", 5) or 5) if eng is not None else 5,
+                        round_no=round_no,
+                    )
+                else:
+                    h_eval = haz.evaluate(
+                        depth=int(getattr(eng, "martingale_step", 0) or 0) if eng is not None else 0,
+                        cold_streak=int(getattr(eng, "current_streak", 0) or 0) if eng is not None else 0,
+                    )
+                if isinstance(h_eval, dict):
+                    snap["hazard"] = h_eval
+            except Exception as _he:
+                logger.debug(f"[TurboIntel] sequence_hazard note: {_he}")
+
+        return snap
+
+    def _get_turbo_cra_blocked_reason(self) -> str:
+        """Mirror _final_execution_gate's exact CRA blocking semantics at Turbo activation time."""
+        cra_mod = getattr(self, "capital_risk", None)
+        if cra_mod is not None and bool(getattr(cra_mod, "shadow_mode", False)):
+            return ""
+        cra = getattr(self, "last_capital_risk_decision", None)
+        if cra is not None:
+            raw_act = getattr(cra, "action", None)
+            act_name = str(getattr(raw_act, "value", None) or getattr(raw_act, "name", None) or raw_act or "").upper()
+            rsn = str(getattr(cra, "reason", "") or act_name or "CRA blocked entry")
+            if act_name in ("STOP", "FREEZE", "NO_NEW_SEQUENCE"):
+                return f"{act_name} ({rsn})"
+            max_stk = getattr(cra, "max_stake", None)
+            if max_stk is not None:
+                try:
+                    if float(max_stk) <= 0.0:
+                        return f"ZERO_MAX_STAKE ({rsn})"
+                except (TypeError, ValueError):
+                    pass
+            return ""
+        # Legacy fallback attribute if a stub/caller only sets _last_cra_decision
+        legacy = getattr(self, "_last_cra_decision", None)
+        if legacy is not None and not bool(getattr(legacy, "allowed", True)):
+            return str(getattr(legacy, "reason", "") or "CRA blocked entry")
+        return ""
+
+    def _handle_turbo_engine_command(
+        self,
+        command: str,
+        args: List[str],
+        chat_id: Any = None,
+        token: Any = None,
+    ) -> Optional[str]:
+        """Dedicated callback wiring Telegram /turbo* and /boost commands to TurboEngine."""
+        te = getattr(self, "turbo_engine", None)
+        if te is None:
+            return None
         pl = getattr(self, "_tg_pipeline", None)
         inj = getattr(self, "injector", None)
+        inj_summary = "UNAVAILABLE"
+        if inj is not None:
+            inj_st = inj.state.value if hasattr(getattr(inj, "state", None), "value") else "UNKNOWN"
+            inj_summary = f"enabled={bool(getattr(inj, 'enabled', False))}, state={inj_st}"
+        cra_blocked = self._get_turbo_cra_blocked_reason()
+        intel_snap = self._build_turbo_intel_snapshot()
+        reply, closed = te.handle_command(
+            command,
+            args,
+            balance=float(getattr(self, "current_balance", 0.0) or 0.0),
+            round_no=int(getattr(self, "last_round_processed", 0) or 0),
+            operator_halted=bool(getattr(self, "_operator_halt_active", False)),
+            primary_seq_active=bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False)),
+            cra_blocked_reason=cra_blocked,
+            intel_snapshot=intel_snap,
+            abort_epoch=int(getattr(pl, "turbo_abort_epoch", 0) or 0) if pl is not None else 0,
+            safety_epoch=int(getattr(pl, "safety_halt_epoch", 0) or 0) if pl is not None else 0,
+            injector_summary=inj_summary,
+            actor=str(chat_id or ""),
+        )
+        if closed:
+            self._apply_turbo_close_policy(closed)
+        return reply
+
+    def get_turbo_control_status(self) -> Dict[str, Any]:
+        """Report standalone TurboEngine status separately from FinalStakeInjector."""
+        pl = getattr(self, "_tg_pipeline", None)
+        inj = getattr(self, "injector", None)
+        te = getattr(self, "turbo_engine", None)
+        te_status = te.get_status_dict() if te is not None else {}
         return {
-            "separate_turbo_mode_present": False,
+            "separate_turbo_mode_present": te is not None,
+            "turbo_state": te_status.get("state", "UNAVAILABLE"),
+            "active_window": te_status.get("active_window"),
+            "last_closed_window": te_status.get("last_closed_window"),
+            "limits": te_status.get("limits"),
             "handler_attached": bool(callable(getattr(self, "_turbo_command_handler", None))),
             "abort_epoch": int(getattr(pl, "turbo_abort_epoch", 0) or 0) if pl is not None else 0,
             "safety_halt_epoch": int(getattr(pl, "safety_halt_epoch", 0) or 0) if pl is not None else 0,
-            "mapped_execution_module": "FinalStakeInjector",
+            "mapped_execution_module": "TurboEngine" if te is not None else "FinalStakeInjector",
             "injector_enabled": bool(getattr(inj, "enabled", False)) if inj is not None else False,
             "injector_state": (
                 inj.state.value if (inj is not None and hasattr(getattr(inj, "state", None), "value")) else "UNAVAILABLE"
             ),
-            "note": "No independent Turbo engine registered; 'Turbo Exploit' maps to FinalStakeInjector.",
+            "note": (
+                "Standalone closed-window TurboEngine active (separate from FinalStakeInjector)."
+                if te is not None
+                else "No independent Turbo engine registered; 'Turbo Exploit' maps to FinalStakeInjector."
+            ),
         }
 
     def _engage_operator_halt(
@@ -4918,6 +5127,15 @@ class BettingManager:
                     logger.error(f"🛑 [OPERATOR HALT] Injector abort error: {inj_err}")
                     inj_result = {"present": True, "error": str(inj_err)}
 
+            te = getattr(self, "turbo_engine", None)
+            turbo_result: Dict[str, Any] = {"present": te is not None, "state": "UNAVAILABLE"}
+            if te is not None:
+                try:
+                    turbo_result = {"present": True, **te.abort(reason=f"operator_halt:{reason}")}
+                except Exception as te_err:
+                    logger.error(f"🛑 [OPERATOR HALT] TurboEngine abort error: {te_err}")
+                    turbo_result = {"present": True, "error": str(te_err)}
+
             persisted = self._persist_operator_halt(
                 active=True,
                 reason=self._operator_halt_reason,
@@ -4939,7 +5157,8 @@ class BettingManager:
                 not bool(getattr(inj, "enabled", False))
                 and not bool(inj.is_active_sequence() if hasattr(inj, "is_active_sequence") else False)
             )
-            applied = bool(self._operator_halt_active) and (not bool(self.auto_bet_enabled)) and inj_safe
+            turbo_safe = (te is None) or (not bool(te.is_active()))
+            applied = bool(self._operator_halt_active) and (not bool(self.auto_bet_enabled)) and inj_safe and turbo_safe
             verified = bool(applied and persisted and readback_disk_active)
             return {
                 "received": True,
@@ -4953,6 +5172,7 @@ class BettingManager:
                 "scraper_attached": scraper_attached,
                 "system_mode": str(getattr(scraper, "system_mode", "NO_SCRAPER")) if scraper_attached else "NO_SCRAPER",
                 "injector": inj_result,
+                "turbo": turbo_result,
                 "turbo_control": self.get_turbo_control_status(),
                 "limitations": "In-process halt blocks new orders & armed injections; it cannot kill an external OS process or cancel an already-accepted exchange bet.",
             }
@@ -9349,7 +9569,8 @@ class BettingManager:
         settled_p1_stake = 0.0
         actual_settle = 0.0
         if had_active_bet:
-            won = (crash_val >= 2.0)
+            _p1_target = float(getattr(self, "_pending_p1_target", 2.0) or 2.0)
+            won = (crash_val >= _p1_target)
             # Prefer committed place stake (post-injector) over any later mutation of last_stake
             _committed = float(getattr(self, "_pending_p1_stake", 0.0) or 0.0)
             if _committed <= 0:
@@ -9438,8 +9659,8 @@ class BettingManager:
             if won:
                 self._seq_size_mult = None
 
-            profit_change = round(actual_settle * (2.0 - 1.0), 2) if won else -round(actual_settle, 2)
-            payout = round(actual_settle * 2.0, 2) if won else 0.0
+            profit_change = round(actual_settle * (_p1_target - 1.0), 2) if won else -round(actual_settle, 2)
+            payout = round(actual_settle * _p1_target, 2) if won else 0.0
             bet_depth = self.engine.martingale_step + 1  # 1-indexed step for DepthWinTracker
 
             # Settle primary engine with mathematically isolated base_stake for martingale progression ladder,
@@ -9468,10 +9689,34 @@ class BettingManager:
                 except Exception as inj_err:
                     logger.error(f"💉 [Injector] Settlement error: {inj_err}", exc_info=True)
 
+            # Settle standalone TurboEngine window if this P1 bet belonged to Turbo
+            if getattr(self, "_p1_bet_is_turbo", False) and getattr(self, "turbo_engine", None) is not None:
+                try:
+                    _t_closed = self.turbo_engine.record_bet_settlement(
+                        won=bool(won),
+                        actual_stake=float(actual_settle),
+                        pnl_delta=float(profit_change),
+                        primary_seq_active=bool(getattr(self.engine, "active_bet_sequence", False)),
+                    )
+                    if _t_closed:
+                        self._apply_turbo_close_policy(_t_closed)
+                        try:
+                            await self.send_telegram_alert(
+                                self._format_turbo_close_alert(_t_closed),
+                                is_automatic=True,
+                                alert_type="turbo",
+                            )
+                        except Exception:
+                            pass
+                except Exception as _te_set_err:
+                    logger.error(f"⚡ [TurboEngine] Settlement error: {_te_set_err}")
+            self._p1_bet_is_turbo = False
+            self._pending_p1_target = 2.0
+
             # Feed empirical bet outcome ONLY for real settled places (was wrongly under else:)
             if hasattr(self.engine, "pattern_tracker") and self.engine.pattern_tracker:
                 try:
-                    self.engine.pattern_tracker.record_bet_outcome(2.0, won)
+                    self.engine.pattern_tracker.record_bet_outcome(_p1_target, won)
                 except Exception as pt_err:
                     logger.debug(f"Could not record primary bet outcome in pattern tracker: {pt_err}")
 
@@ -11722,6 +11967,57 @@ class BettingManager:
                     self.real_bet_placed_in_current_round = False
 
         # ─────────────────────────────────────────────────────────────────
+        # Standalone Closed-Window Turbo Engine evaluation
+        # ─────────────────────────────────────────────────────────────────
+        self._turbo_owns_p1 = False
+        self._turbo_target_p1 = 2.0
+        _te_eval = getattr(self, "turbo_engine", None)
+        _t_seq_active = bool(getattr(getattr(self, "engine", None), "active_bet_sequence", False))
+        if _te_eval is not None and _te_eval.is_active(primary_seq_active=_t_seq_active):
+            try:
+                _t_bal = float(self.current_balance or 0.0)
+                _t_closed_tick = _te_eval.on_round_tick(
+                    int(round_no),
+                    balance=_t_bal,
+                    primary_seq_active=_t_seq_active,
+                )
+                if _t_closed_tick:
+                    self._apply_turbo_close_policy(_t_closed_tick)
+                    try:
+                        await self.send_telegram_alert(
+                            self._format_turbo_close_alert(_t_closed_tick),
+                            is_automatic=True,
+                            alert_type="turbo",
+                        )
+                    except Exception:
+                        pass
+                if _te_eval.is_active(primary_seq_active=_t_seq_active):
+                    sig, stake, reason, _t_owns, _t_target = _te_eval.evaluate_signal(
+                        sig,
+                        stake,
+                        reason,
+                        current_streak=int(getattr(self.engine, "current_streak", 0) or 0),
+                        active_seq=_t_seq_active,
+                        martingale_step=int(getattr(self.engine, "martingale_step", 0) or 0),
+                        balance=_t_bal,
+                    )
+                    self._turbo_owns_p1 = bool(_t_owns)
+                    self._turbo_target_p1 = float(_t_target or 2.0)
+                    self.last_signal = sig
+                    self.last_stake = stake
+                    self.last_reason = reason
+                    if _t_owns:
+                        self.last_base_stake = stake
+                        self.last_injection_stake = 0.0
+                    elif sig != "BET":
+                        self.last_base_stake = 0.0
+                        self.last_injection_stake = 0.0
+            except Exception as _te_err:
+                logger.error(f"⚡ [TurboEngine] Round evaluation error: {_te_err}")
+                self._turbo_owns_p1 = False
+                self._turbo_target_p1 = 2.0
+
+        # ─────────────────────────────────────────────────────────────────
         # Phase 1.5 — Pre-Flight Observability Log & Stratified T Status
         # Records the full gate state on every round where an entry is considered.
         # ─────────────────────────────────────────────────────────────────
@@ -12492,13 +12788,15 @@ class BettingManager:
                     self._emit_diag(DiagnosticSeverity.LEVEL_3_CRITICAL, "P1", "UNKNOWN_LOCK_HOLD", _p1_why, round_no=round_no + 1, panel_id="P1")
                     return
 
+                _t_owns_cur = bool(getattr(self, "_turbo_owns_p1", False))
+                _t_mult_cur = float(getattr(self, "_turbo_target_p1", 2.0) if _t_owns_cur else 2.0)
                 _p1_entry = self.bet_ledger.propose(
                     round_id=int(round_no) + 1,
                     panel_id="P1",
-                    strategy_id="AGM_PRIMARY",
+                    strategy_id="TURBO_WINDOW" if _t_owns_cur else "AGM_PRIMARY",
                     proposed_base=primary_stake,
                     proposed_injection=float(getattr(self, "last_injection_stake", 0.0) or 0.0),
-                    target_multiplier=2.0,
+                    target_multiplier=_t_mult_cur,
                     event_id=_p1_rid,
                 )
                 # Final Execution Gate: absolute last safety barrier + durable reservation
@@ -12518,6 +12816,8 @@ class BettingManager:
                     p1_placed = False
                     self._p1_bet_active = False
                     self._pending_p1_stake = 0.0
+                    self._p1_bet_is_turbo = False
+                    self._pending_p1_target = 2.0
                     self._last_p1_authorized_stake = 0.0
                     self.last_signal = "WAIT"
                     self.last_stake = 0.0
@@ -12550,6 +12850,11 @@ class BettingManager:
                 else:
                     self.bet_ledger.mark_submitted(_p1_entry.event_id, int(primary_stake), f"order={_p1_rid}")
 
+                if _t_owns_cur and not self.dry_run and abs(_t_mult_cur - 2.0) > 1e-6:
+                    try:
+                        await self.setup_auto_cashout(0, _t_mult_cur)
+                    except Exception as _ac_err:
+                        logger.warning(f"⚡ [TurboEngine] auto-cashout setup note for {_t_mult_cur:.2f}x: {_ac_err}")
                 logger.info(f"🎯 Placer: Signal is BET! Initiating bet execution for stake {primary_stake:.2f} KES on panel #1...")
                 success = await self.execute_bet(0, primary_stake, order_id=_p1_rid)
                 _exec_out = str(getattr(self, "_last_exec_outcome", "REJECTED"))
@@ -12568,7 +12873,14 @@ class BettingManager:
                     p1_placed = True
                     self._p1_bet_active = True
                     self._pending_p1_stake = float(primary_stake)
+                    self._p1_bet_is_turbo = _t_owns_cur
+                    self._pending_p1_target = _t_mult_cur
                     self._pending_inj_drawdown_delta = 0.0
+                    if _t_owns_cur and getattr(self, "turbo_engine", None) is not None:
+                        try:
+                            self.turbo_engine.record_bet_placed(step=int(self.engine.martingale_step + 1))
+                        except Exception as _te_pl_err:
+                            logger.debug(f"TurboEngine record_bet_placed note: {_te_pl_err}")
                     # Register SG identity ONLY after gate approval AND successful placement (source of truth)
                     try:
                         self.sg_register_place("P1", float(primary_stake), int(round_no + 1))
@@ -12584,7 +12896,7 @@ class BettingManager:
                             round_no=round_no + 1,
                             panel_index=0,
                             stake=primary_stake,
-                            target_multiplier=2.00,
+                            target_multiplier=_t_mult_cur,
                             outcome="pending",
                             profit=0.0,
                             step=self.engine.martingale_step + 1
@@ -12621,6 +12933,8 @@ class BettingManager:
                     p1_placed = False
                     self._p1_bet_active = False
                     self._pending_p1_stake = 0.0
+                    self._p1_bet_is_turbo = False
+                    self._pending_p1_target = 2.0
                     self._last_p1_authorized_stake = 0.0
                     self.last_signal = "FAILED_CLICK"
                     self.last_stake = 0.0
@@ -12645,6 +12959,8 @@ class BettingManager:
                     logger.info("🛑 Pending bet cancelled successfully on panel #1!")
                 self._p1_bet_active = False
                 self._pending_p1_stake = 0.0
+                self._p1_bet_is_turbo = False
+                self._pending_p1_target = 2.0
 
         async def run_secondary_task():
             nonlocal p2_placed, target_to_configure, secondary_stake
@@ -16094,12 +16410,35 @@ class BettingManager:
                     f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
                     "• Only abort/status actions are allowed until `/halt_reset` succeeds."
                 )
-                if sub_peek not in ("status", "") or command in ("/turbo_on", "/turbo_start", "/boost"):
+                if sub_peek not in ("status", "info", "state", "config", "history", "check", "help", "") or command in (
+                    "/turbo_on", "/turbo_boost", "/turbo_arm", "/turbo_activate", "/turbo_start", "/boost"
+                ):
                     await self.send_telegram_alert(
                         halt_msg, target_chat_id=chat_id, is_automatic=False,
                         custom_token=token, alert_type="turbo",
                     )
                     return halt_msg
+            if is_turbo_abort:
+                pl = getattr(self, "_tg_pipeline", None)
+                if pl is not None:
+                    pl.turbo_abort_epoch = int(getattr(pl, "turbo_abort_epoch", 0) or 0) + 1
+                inj = getattr(self, "injector", None)
+                if inj is not None:
+                    try:
+                        if hasattr(inj, "disable"):
+                            inj.disable(reason="turbo_abort_command")
+                        else:
+                            inj.enabled = False
+                            inj.abort_sequence("turbo_abort_command")
+                    except Exception:
+                        pass
+                if isinstance(getattr(self, "config", None), dict):
+                    self.config.setdefault("injector", {})["enabled"] = False
+                    try:
+                        self.save_config_file()
+                        self.save_status()
+                    except Exception:
+                        pass
             turbo_handler = getattr(self, "_turbo_command_handler", None)
             if callable(turbo_handler):
                 try:
@@ -16126,8 +16465,6 @@ class BettingManager:
             sub = sub_peek
             if is_turbo_abort:
                 pl = getattr(self, "_tg_pipeline", None)
-                if pl is not None:
-                    pl.turbo_abort_epoch = int(getattr(pl, "turbo_abort_epoch", 0) or 0) + 1
                 new_epoch_rb = int(getattr(pl, "turbo_abort_epoch", 0) or 0) if pl is not None else 0
                 inj_res: Dict[str, Any] = {"enabled": False, "state": "UNAVAILABLE", "verified": True}
                 if inj is not None:
@@ -16214,6 +16551,12 @@ class BettingManager:
                 f"  • `/unblock_panel <1|2|both>` - Unblock betting on Panel 1, Panel 2, or both\n"
                 f"  • `/set_sec_target <3x|5x|auto>` - Dynamic range target (e.g. 3x evaluates 1.5x-3.0x)\n"
                 f"  • `/set_sec_range <min> <max>` - Custom min and max bounds (e.g. 1.5 3.0)\n\n"
+                f"⚡ *Turbo Window Engine Commands (Closed-Window & Ruin-Vetoed):*\n"
+                f"  • `/turbo_on rounds=25 stake=5 [T=5 M=11 target=2.0 sl=200 tp=100 ttl=1800 close=restore]`\n"
+                f"  • `/turbo_on wins=3 stake=5 [max_rounds=75 close=stop]` (shorthand: `25r 5`, `3w 5`)\n"
+                f"  • `/turbo_check <args>` - Dry-run capital survival & ruin veto preview\n"
+                f"  • `/turbo_off` / `/turbo_abort` - Abort active Turbo window & disable injector\n"
+                f"  • `/turbo_status` | `/turbo_config` | `/turbo_history` | `/turbo_set <k=v>`\n\n"
                 f"🚀 *Compounding & Capital Doubling Commands:*\n"
                 f"  • `/stake_scaling [on/off]` - Toggle automatic stake doubling upon balance tripling\n"
                 f"  • `/set_max_scaled_stake <value>` - Set maximum allowed starting stake cap (e.g. 50.0 KES)\n"
