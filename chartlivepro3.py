@@ -2295,7 +2295,7 @@ class AGMEngine:
 
         # Cost calculations
         cost_target_m = s_base * ((2 ** M_target) - 1)
-        needed_m_for_15 = max(1, 15 - T_entry)
+        needed_m_for_15 = max(6, MAX_HISTORICAL_COLD_STREAK - T_entry + 1)
         cost_for_15_streak = s_base * ((2 ** needed_m_for_15) - 1)
         p2_reserve = sec_res_rounds * s_base
 
@@ -2364,12 +2364,12 @@ class AGMEngine:
 
         formula_min_balance = (((2 ** (M_target + 2)) - 1) * s_base) + (sec_res_rounds * s_base)
 
-        # High Safety (15 rounds coverage: M = max(1, 15 - T_entry))
-        m_high = max(1, 15 - T_entry)
+        # High Safety (full 15-round cold cover: M = max(6, 15 - T_entry + 1))
+        m_high = max(6, 15 - T_entry + 1)
         high_safety_min = (s_base * ((2 ** m_high) - 1)) + (sec_res_rounds * s_base) + (s_base * 50.0)
 
-        # Bulletproof (17 rounds coverage: M = max(1, 17 - T_entry))
-        m_bulletproof = max(1, 17 - T_entry)
+        # Bulletproof (full 17-round cold cover: M = max(6, 17 - T_entry + 1))
+        m_bulletproof = max(6, 17 - T_entry + 1)
         bulletproof_min = (s_base * ((2 ** m_bulletproof) - 1)) + (sec_res_rounds * s_base) + (s_base * 100.0)
 
         return {

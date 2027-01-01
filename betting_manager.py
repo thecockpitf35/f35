@@ -1128,10 +1128,11 @@ class BettingManager:
         self.tripling_anchor_balance = float(bot_cfg.get("dry_run_balance", 1000.0)) if self.dry_run else 2500.0
         self.tripling_count = 0
         self.tripling_step_counter = 0
-        self.chaos_enabled = True
-        self.soft_double_enabled = True
-        self.soft_double_min_step = 4
-        self.soft_double_multiplier = 0.70
+        _ch_cfg = self.config.get("chaos", {}) if isinstance(getattr(self, "config", None), dict) and isinstance(self.config.get("chaos"), dict) else {}
+        self.chaos_enabled = bool(_ch_cfg.get("enabled", False))
+        self.soft_double_enabled = bool(_ch_cfg.get("soft_double_enabled", False))
+        self.soft_double_min_step = int(_ch_cfg.get("soft_double_min_step", 4) or 4)
+        self.soft_double_multiplier = float(_ch_cfg.get("soft_double_multiplier", 0.70) or 0.70)
         self._drawdown_alert_active = False
 
         if self.dry_run:
@@ -6194,11 +6195,17 @@ class BettingManager:
         score = float(fusion.get("action_score", 0.0) or 0.0)
         veto = bool(fusion.get("veto", False))
 
-        # Enforce dampen-only lock unless precision_intelligence.allow_upsize is explicitly True
+        # Enforce dampen-only lock unless ALL THREE sections explicitly set allow_upsize=True
+        # (matches cockpit_config.py 3-way AND precedence contract).
         cfg_root = self.config if isinstance(self.config, dict) else {}
         pi_cfg = cfg_root.get("precision_intelligence") if isinstance(cfg_root.get("precision_intelligence"), dict) else {}
         conf_cfg = cfg_root.get("confidence") if isinstance(cfg_root.get("confidence"), dict) else {}
-        allow_upsize = bool(pi_cfg.get("allow_upsize", conf_cfg.get("allow_upsize", False)))
+        chaos_cfg = cfg_root.get("chaos") if isinstance(cfg_root.get("chaos"), dict) else {}
+        allow_upsize = (
+            bool(conf_cfg.get("allow_upsize", False))
+            and bool(chaos_cfg.get("allow_upsize", False))
+            and bool(pi_cfg.get("allow_upsize", False))
+        )
         policy_max_m = float(pi_cfg.get("max_multiplier", conf_cfg.get("max_multiplier", 1.0)) or 1.0)
         hard_size_cap = min(1.08, max(1.0, policy_max_m)) if allow_upsize else 1.0
 
@@ -6342,7 +6349,7 @@ class BettingManager:
             return float(proposed_start)
         if T > int(prec.get("t2_max_T", 2) or 2):
             return float(proposed_start)
-        if T + M < hist:
+        if T + M < hist + 1:
             return float(proposed_start)
 
         unit = max(float(getattr(self, "min_stake", 1.0) or 1.0), float(proposed_start or 1.0))
@@ -8119,7 +8126,7 @@ class BettingManager:
           → steady growth only when capital AND estimated edge support it.
         auto_scale OFF:
           unit locked to config base_stake.
-        M stays paired to hist_max_cold - T (prefer full 15-cold cover).
+        M stays paired to hist_max_cold - T + 1 (canonical full cold-streak cover).
         """
         # Prefer wagerable (vault ring-fenced) when available
         try:
@@ -8141,7 +8148,7 @@ class BettingManager:
         hist = max(12, min(20, hist))
 
         base_T = max(min_t, min(max_t, 5))
-        base_M = max(6, hist - base_T)
+        base_M = max(6, hist - base_T + 1)
         _bot_cfg = self.config.get("bot") if isinstance(self.config.get("bot"), dict) else {}
         _strat_cfg = self.config.get("strategy") if isinstance(self.config.get("strategy"), dict) else {}
         base_unit = float(
@@ -8194,7 +8201,7 @@ class BettingManager:
                 base_M -= 1
             max_seq_cost = start_stake * ((2 ** base_M) - 1)
 
-        p1_full = base_unit * ((2 ** max(6, hist - base_T)) - 1)
+        p1_full = base_unit * ((2 ** max(6, hist - base_T + 1)) - 1)
         if auto_scale and N > 1:
             tier_name = f"KELLY-SCALE N={N} e={kelly_meta.get('edge', 0):.3f}"
         elif wag >= p1_full:
@@ -8204,7 +8211,13 @@ class BettingManager:
 
         safety_buffer = max(0.0, wag - max_seq_cost)
         profit_target = round(max(20.0, bal * 0.50), 2)
-        stop_loss = -round(max(max_seq_cost, min(bal * 0.40, max(10.0, bal - 50.0))), 2)
+        _cra_cfg = self.config.get("capital_risk_authority") if isinstance(self.config.get("capital_risk_authority"), dict) else {}
+        _freeze_dd = float(_cra_cfg.get("freeze_drawdown", 0.45) or 0.45)
+        _freeze_dd = max(0.05, min(0.95, _freeze_dd))
+        _bare_min_cfg = float(_bot_cfg.get("bare_min_balance", 100.0) or 100.0)
+        bare_min_balance = _bare_min_cfg if bal >= _bare_min_cfg else min(50.0, _bare_min_cfg)
+        stop_loss = -round(max(10.0, min(bal * _freeze_dd, max(0.0, bal - bare_min_balance))), 2)
+        peak_step_stake = float(start_stake * (2 ** max(0, base_M - 1)))
         max_start_stake = start_stake
         if max_start_cfg > 0:
             max_start_stake = min(max_start_stake, max_start_cfg)
@@ -8217,7 +8230,7 @@ class BettingManager:
             "min_stake": 1.0,
             "max_start_stake": float(max_start_stake),
             "max_scaled_stake": float(max_start_stake),
-            "max_bet_amount": float(max(1024.0, start_stake * ((2 ** base_M) - 1))),
+            "max_bet_amount": float(max(1024.0, peak_step_stake)),
             "base_T": int(base_T),
             "base_M": int(base_M),
             "total_immunity": int(base_T + base_M),
@@ -8225,7 +8238,7 @@ class BettingManager:
             "safety_buffer": float(safety_buffer),
             "profit_target": float(profit_target),
             "stop_loss": float(stop_loss),
-            "bare_min_balance": 50.0 if bal < 1250 else 100.0,
+            "bare_min_balance": float(bare_min_balance),
             "base_capital_unit": float(64.0 * N),
             "tier_name": tier_name,
             "auto_scale": auto_scale,
@@ -8299,9 +8312,12 @@ class BettingManager:
         self.start_bet_amount = p["start_stake"]
         self.min_stake = p["min_stake"]
         self.max_start_stake = p["max_start_stake"]
-        # Never re-clamp auto-scale to a tiny config ceiling (e.g. 2.0) after calibration
+        # Keep manager and engine max_start_stake_cap strictly synchronized.
+        # Only grant auto-scale headroom above max_start_stake when auto_scale is ON
+        # and no explicit auto_scale_max_start ceiling is configured.
         _cap = float(p["max_start_stake"])
-        if bool(getattr(self, "auto_scale_stake", True)):
+        _auto_max_cfg = float(getattr(self, "auto_scale_max_start", 0.0) or 0.0)
+        if bool(getattr(self, "auto_scale_stake", False)) and _auto_max_cfg <= 0.0:
             _cap = max(_cap, float(p.get("start_stake", 1.0) or 1.0), 50.0)
         self.max_start_stake_cap = _cap
         self.max_scaled_stake = p["max_scaled_stake"]
@@ -8330,7 +8346,7 @@ class BettingManager:
                 self.engine.adjuster_locked = cfg_lock
         self.engine.profit_target = p["profit_target"]
         self.engine.stop_loss = p["stop_loss"]
-        self.engine.max_start_stake_cap = p["max_start_stake"]
+        self.engine.max_start_stake_cap = _cap
         self.engine.max_scaled_stake = p["max_scaled_stake"]
         self.engine.bare_min_balance = p["bare_min_balance"]
         self.engine.base_capital_unit = p["base_capital_unit"]
@@ -8363,10 +8379,11 @@ class BettingManager:
             self.session_lock_reason = ""
             self._drawdown_alert_active = False
             self.reserved_profits_banked = 0.0
-            self.chaos_enabled = True
-            self.soft_double_enabled = True
-            self.soft_double_min_step = 4
-            self.soft_double_multiplier = 0.70
+            _ch_cfg = self.config.get("chaos", {}) if isinstance(self.config, dict) and isinstance(self.config.get("chaos"), dict) else {}
+            self.chaos_enabled = bool(_ch_cfg.get("enabled", False))
+            self.soft_double_enabled = bool(_ch_cfg.get("soft_double_enabled", False))
+            self.soft_double_min_step = int(_ch_cfg.get("soft_double_min_step", 4) or 4)
+            self.soft_double_multiplier = float(_ch_cfg.get("soft_double_multiplier", 0.70) or 0.70)
             if hasattr(self, "cold_monitor") and self.cold_monitor:
                 self.cold_monitor.enabled = True
             if getattr(self, "injector", None) is not None:
@@ -8401,10 +8418,10 @@ class BettingManager:
         if is_master_reset:
             if "chaos" not in self.config or not isinstance(self.config["chaos"], dict):
                 self.config["chaos"] = {}
-            self.config["chaos"]["enabled"] = True
-            self.config["chaos"]["soft_double_enabled"] = True
-            self.config["chaos"]["soft_double_min_step"] = 4
-            self.config["chaos"]["soft_double_multiplier"] = 0.70
+            self.config["chaos"]["enabled"] = self.chaos_enabled
+            self.config["chaos"]["soft_double_enabled"] = self.soft_double_enabled
+            self.config["chaos"]["soft_double_min_step"] = self.soft_double_min_step
+            self.config["chaos"]["soft_double_multiplier"] = self.soft_double_multiplier
 
             if "cold_monitor" not in self.config or not isinstance(self.config["cold_monitor"], dict):
                 self.config["cold_monitor"] = {}
@@ -8716,10 +8733,15 @@ class BettingManager:
             self._release_sequence_contract()
 
     def _precision_mult_bounds(self) -> tuple:
-        """Return (min_mult, max_mult) from precision_intelligence / confidence policy."""
+        """Return (min_mult, max_mult) using canonical 3-way AND allow_upsize lock."""
         pi = self.config.get("precision_intelligence") if isinstance(self.config.get("precision_intelligence"), dict) else {}
         conf = self.config.get("confidence") if isinstance(self.config.get("confidence"), dict) else {}
-        allow_up = bool(pi.get("allow_upsize", conf.get("allow_upsize", False)))
+        chaos = self.config.get("chaos") if isinstance(self.config.get("chaos"), dict) else {}
+        allow_up = (
+            bool(conf.get("allow_upsize", False))
+            and bool(chaos.get("allow_upsize", False))
+            and bool(pi.get("allow_upsize", False))
+        )
         max_m = float(pi.get("max_multiplier", conf.get("max_multiplier", 1.0)) or 1.0)
         min_m = float(pi.get("min_multiplier", conf.get("min_multiplier", 0.70)) or 0.70)
         if not allow_up:
@@ -8735,7 +8757,7 @@ class BettingManager:
     ) -> float:
         """
         Apply an intelligence multiplier under precision policy.
-        Default: defensive only (mult <= 1.0). Never unbounded upsize.
+        Default: defensive only (mult <= 1.0). Requires 3-way AND allow_upsize to exceed 1.0.
         """
         try:
             mult = float(multiplier)
@@ -8743,9 +8765,7 @@ class BettingManager:
             mult = 1.0
         min_m, max_m = self._precision_mult_bounds()
         bounded_mult = max(min_m, min(max_m, mult))
-        # Always enforce hard ceiling 1.0 unless allow_upsize
-        pi = self.config.get("precision_intelligence") if isinstance(self.config.get("precision_intelligence"), dict) else {}
-        if not bool(pi.get("allow_upsize", False)):
+        if max_m <= 1.0:
             bounded_mult = min(1.0, bounded_mult)
         old_stake = float(stake)
         new_stake = max(minimum, round(old_stake * bounded_mult, 2))
@@ -17209,8 +17229,8 @@ class BettingManager:
                 response_text = "❌ *Error:* MartingaleStepChaosClassifier not initialized on BettingManager."
         elif command in ("/chaos_config", "/chaos_settings", "/get_chaos_config"):
             c_cfg = self.config.get("chaos", {}) if isinstance(self.config.get("chaos"), dict) else {}
-            enabled_st = "🟢 ENABLED" if c_cfg.get("enabled", True) else "🔴 DISABLED"
-            sd_st = "🟢 ENABLED" if c_cfg.get("soft_double_enabled", True) else "🔴 DISABLED"
+            enabled_st = "🟢 ENABLED" if c_cfg.get("enabled", False) else "🔴 DISABLED"
+            sd_st = "🟢 ENABLED" if c_cfg.get("soft_double_enabled", False) else "🔴 DISABLED"
             response_text = (
                 f"🦋 *CHAOS & ATTRACTOR STAKING CONFIGURATION* 🦋\n\n"
                 f"• *Chaos Classifier Staking Advisory:* {enabled_st}\n"
@@ -17221,32 +17241,33 @@ class BettingManager:
                 f"• *Step 1/2 Low Conf Dampener:* `{float(c_cfg.get('step_dampen_multiplier', 0.85)):.2f}x`\n\n"
                 f"🛡️ *Active Martingale Soft-Doubling Modulation:*\n"
                 f"• *Status:* {sd_st}\n"
-                f"• *Activation Step:* Step `>= {int(c_cfg.get('soft_double_min_step', 3))}`\n"
-                f"• *Soft Multiplier:* `{float(c_cfg.get('soft_double_multiplier', 0.75)):.2f}x` (Half-step +50% vs full +100%)\n"
+                f"• *Activation Step:* Step `>= {int(c_cfg.get('soft_double_min_step', 4))}`\n"
+                f"• *Soft Multiplier:* `{float(c_cfg.get('soft_double_multiplier', 0.70)):.2f}x`\n"
                 f"• *Capital Invariant Theorem:* 🟢 *Active (guarantees balance covers all remaining steps)*"
             )
         elif command in ("/set_soft_double_mult", "/set_soft_mult", "/soft_double_mult"):
             if not args:
-                cur_m = float(self.config.get("chaos", {}).get("soft_double_multiplier", 0.75))
-                response_text = f"⚙️ *Current Soft-Doubling Multiplier:* `{cur_m:.2f}x`\nUsage: `/set_soft_double_mult <0.50 - 0.95>` (e.g. `/set_soft_double_mult 0.75`)"
+                cur_m = float(self.config.get("chaos", {}).get("soft_double_multiplier", 0.70))
+                response_text = f"⚙️ *Current Soft-Doubling Multiplier:* `{cur_m:.2f}x`\nUsage: `/set_soft_double_mult <0.50 - 0.95>` (e.g. `/set_soft_double_mult 0.70`)"
             else:
                 try:
                     mult = float(args[0])
                     if mult < 0.50 or mult > 0.95:
-                        response_text = "❌ *Error:* Multiplier must be between 0.50 and 0.95 (0.75 = half-step doubling)."
+                        response_text = "❌ *Error:* Multiplier must be between 0.50 and 0.95 (0.70 = configured soft-step default)."
                     else:
                         if "chaos" not in self.config or not isinstance(self.config["chaos"], dict):
                             self.config["chaos"] = {}
                         self.config["chaos"]["soft_double_multiplier"] = mult
+                        self.soft_double_multiplier = mult
                         self.save_config_file()
                         self.save_status()
-                        response_text = f"✅ *Soft-Doubling Multiplier updated to `{mult:.2f}x`!* Deep Martingale steps will scale by `{mult:.2f}x` during chaotic divergence."
+                        response_text = f"✅ *Soft-Doubling Multiplier updated to `{mult:.2f}x`!*"
                 except ValueError:
-                    response_text = "❌ *Error:* Multiplier must be a valid number (e.g. 0.75)."
+                    response_text = "❌ *Error:* Multiplier must be a valid number (e.g. 0.70)."
         elif command in ("/set_soft_double_step", "/soft_double_step"):
             if not args:
-                cur_s = int(self.config.get("chaos", {}).get("soft_double_min_step", 3))
-                response_text = f"⚙️ *Current Soft-Doubling Minimum Step:* Step `{cur_s}`\nUsage: `/set_soft_double_step <step>` (e.g. `/set_soft_double_step 3`)"
+                cur_s = int(self.config.get("chaos", {}).get("soft_double_min_step", 4))
+                response_text = f"⚙️ *Current Soft-Doubling Minimum Step:* Step `{cur_s}`\nUsage: `/set_soft_double_step <step>` (e.g. `/set_soft_double_step 4`)"
             else:
                 try:
                     s_num = int(args[0])
@@ -17256,9 +17277,10 @@ class BettingManager:
                         if "chaos" not in self.config or not isinstance(self.config["chaos"], dict):
                             self.config["chaos"] = {}
                         self.config["chaos"]["soft_double_min_step"] = s_num
+                        self.soft_double_min_step = s_num
                         self.save_config_file()
                         self.save_status()
-                        response_text = f"✅ *Soft-Doubling Minimum Step updated to Step `{s_num}`!* Steps >= {s_num} will evaluate chaotic divergence."
+                        response_text = f"✅ *Soft-Doubling Minimum Step updated to Step `{s_num}`!*"
                 except ValueError:
                     response_text = "❌ *Error:* Step must be a valid integer."
         elif command in ("/soft_double", "/toggle_soft_double", "/soft_doubling", "/soft_step"):
@@ -17269,16 +17291,18 @@ class BettingManager:
                 elif arg_val in ("off", "disable", "false", "0"):
                     enabled = False
                 else:
-                    enabled = not bool(self.config.get("chaos", {}).get("soft_double_enabled", True))
+                    enabled = not bool(self.config.get("chaos", {}).get("soft_double_enabled", False))
             else:
-                enabled = not bool(self.config.get("chaos", {}).get("soft_double_enabled", True))
+                enabled = not bool(self.config.get("chaos", {}).get("soft_double_enabled", False))
 
             if "chaos" not in self.config or not isinstance(self.config["chaos"], dict):
                 self.config["chaos"] = {}
             self.config["chaos"]["soft_double_enabled"] = enabled
+            self.soft_double_enabled = enabled
             self.save_config_file()
             self.save_status()
-            st_str = "🟢 *ENABLED (0.75x half-step progression during chaotic divergence)*" if enabled else "🔴 *DISABLED (Standard full doublings only)*"
+            cur_mult = float(self.config["chaos"].get("soft_double_multiplier", 0.70))
+            st_str = f"🟢 *ENABLED ({cur_mult:.2f}x soft-step config; note live recovery floor remains enforced)*" if enabled else "🔴 *DISABLED (Standard pure doubling only)*"
             response_text = f"🛡️ *Defensive Soft-Doubling Modulation:* {st_str}"
         elif command in ("/set_chaos_boost", "/set_chaos_boost_pct", "/chaos_boost"):
             if not args:

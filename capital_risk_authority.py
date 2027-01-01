@@ -408,7 +408,7 @@ class CapitalRiskAuthority:
                 reason_code = "CRA_EXTREME_FREEZE"
             else:
                 next_need = max(float(proposed_stake or 0.0), float(self.min_stake))
-                if next_need > 0 and balance >= next_need + 1.0:
+                if next_need > 0 and balance >= next_need + float(self.reserve_floor):
                     action = CapitalAction.ALLOW_REDUCED
                     max_stake = min(absolute_balance_ceiling, next_need)
                     summary_reason = (

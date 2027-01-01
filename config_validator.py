@@ -343,7 +343,12 @@ def compute_effective_runtime_view(cfg: Dict[str, Any], *, env: Optional[Dict[st
     tm_cfg = ctrl.get("tail_momentum") if isinstance(ctrl.get("tail_momentum"), dict) else {}
     sec_cfg = cfg.get("secondary_betting") if isinstance(cfg.get("secondary_betting"), dict) else {}
 
-    allow_upsize = bool(prec_i.get("allow_upsize", conf.get("allow_upsize", False)))
+    chaos = cfg.get("chaos") if isinstance(cfg.get("chaos"), dict) else {}
+    allow_upsize = (
+        bool(conf.get("allow_upsize", False))
+        and bool(chaos.get("allow_upsize", False))
+        and bool(prec_i.get("allow_upsize", False))
+    )
     raw_prec_max = float(prec.get("size_mult_max", 1.0) if _is_number(prec.get("size_mult_max")) else 1.0)
     raw_whale_mult = float(prec.get("whale_size_mult", 1.0) if _is_number(prec.get("whale_size_mult")) else 1.0)
     data_dir = str(env_map.get("F35_DATA_DIR") or cfg.get("data_dir") or bot.get("data_dir") or "round_data")
@@ -439,6 +444,15 @@ def validate_config(
     online = intel.get("online_learning") if isinstance(intel.get("online_learning"), dict) else {}
     p2h = cfg.get("p2_hunter") if isinstance(cfg.get("p2_hunter"), dict) else {}
     alerts = cfg.get("alerts") if isinstance(cfg.get("alerts"), dict) else {}
+    cap_prot = cfg.get("capital_protection") if isinstance(cfg.get("capital_protection"), dict) else {}
+    chaos = cfg.get("chaos") if isinstance(cfg.get("chaos"), dict) else {}
+    drawdown = cfg.get("drawdown") if isinstance(cfg.get("drawdown"), dict) else {}
+    kelly = cfg.get("kelly") if isinstance(cfg.get("kelly"), dict) else {}
+    inj = cfg.get("injector") if isinstance(cfg.get("injector"), dict) else {}
+    inj_intel = inj.get("intelligence") if isinstance(inj.get("intelligence"), dict) else {}
+    backtest = cfg.get("backtest") if isinstance(cfg.get("backtest"), dict) else {}
+    cold_mon = cfg.get("cold_monitor") if isinstance(cfg.get("cold_monitor"), dict) else {}
+    t_pol = cfg.get("t_regime_policy") if isinstance(cfg.get("t_regime_policy"), dict) else {}
 
     # 0. Type & range validation on safety-critical keys (only when key is present)
     for sec_name, sec_dict, key_name, expected in (
@@ -504,12 +518,23 @@ def validate_config(
             f"Require M >= {expected_m_plus1} for full historical cold-streak coverage",
         ))
 
-    if cover_rule_str and ("+ 1" in cover_rule_str or "+1" in cover_rule_str) and expected_m_plus1 != expected_m_header:
+    header_has_legacy_15_minus_t = False
+    if source_path and source_path not in ("<dict>", "synthetic") and os.path.isfile(source_path):
+        try:
+            with open(source_path, "r", encoding="utf-8") as _hf:
+                _head = "".join(_hf.readline() for _ in range(20))
+            if "15-T" in _head.replace(" ", "") and "15-T+1" not in _head.replace(" ", "") and "hist_max_cold-T+1" not in _head.replace(" ", ""):
+                header_has_legacy_15_minus_t = True
+        except OSError:
+            pass
+    if cover_rule_str and expected_m_plus1 != expected_m_header and (
+        ("+ 1" not in cover_rule_str and "+1" not in cover_rule_str) or header_has_legacy_15_minus_t
+    ):
         findings.append(ConfigFinding(
             "CFG-TM-003", "WARN", "header 'M=max(6,15-T)' vs strategy.M_cover_rule",
-            f"At T={T}, header yields M={expected_m_header}, M_cover_rule yields M={expected_m_plus1}",
-            f"Comments conflict by 1 ladder step (cost doubles: 2^{expected_m_header}-1 vs 2^{expected_m_plus1}-1)",
-            "Reconcile YAML header comment and code (betting_manager.py:7153 uses hist-T) to one canonical rule",
+            f"At T={T}, legacy '15-T' yields M={expected_m_header}, canonical '+1' rule yields M={expected_m_plus1}",
+            f"Rules conflict by 1 ladder step (cost doubles: 2^{expected_m_header}-1 vs 2^{expected_m_plus1}-1)",
+            "Align YAML header comment and strategy.M_cover_rule to max(6, hist_max_cold - T + 1)",
         ))
 
     raw_t_rng = strat.get("T_range")
@@ -554,10 +579,28 @@ def validate_config(
         if max_bet_f > 0 and active_peak > max_bet_f:
             findings.append(ConfigFinding(
                 "CFG-SOLV-002", "WARN", "strategy.M vs bot.max_bet_amount",
-                f"Step-{M} stake={active_peak:,.1f} KES > max_bet_amount={max_bet_f:,.1f} KES (which equals {start_bet_f}*1023 at M=10)",
+                f"Step-{M} peak stake={active_peak:,.1f} KES > max_bet_amount={max_bet_f:,.1f} KES",
                 "bot.max_bet_amount truncates the final recovery step of the configured M ladder",
-                f"Align bot.max_bet_amount >= {active_peak:,.1f} KES or reconcile M to match 11*1023=11,253",
+                f"Align bot.max_bet_amount >= {active_peak:,.1f} KES (peak single step for start={start_bet_f}, M={M})",
             ))
+        if inj.get("enabled") is True:
+            _inj_start = float(inj.get("start_stake", 2.0)) if _is_number(inj.get("start_stake", 2.0)) else 2.0
+            _inj_bets = int(inj.get("max_injection_bets", 4)) if _is_number(inj.get("max_injection_bets", 4)) else 4
+            _inj_ref = float(inj.get("reference_total_capital", 2500.0)) if _is_number(inj.get("reference_total_capital", 2500.0)) else 2500.0
+            _inj_scale = 1.0
+            if inj.get("scale_with_balance") is True and _inj_ref > 0:
+                _min_s = float(inj.get("min_scale", 0.5)) if _is_number(inj.get("min_scale", 0.5)) else 0.5
+                _max_s = float(inj.get("max_scale", 4.0)) if _is_number(inj.get("max_scale", 4.0)) else 4.0
+                _inj_scale = max(_min_s, min(_max_s, bal_f / _inj_ref))
+            _inj_reserve = (_inj_start * _inj_scale) * ((2 ** max(1, _inj_bets)) - 1)
+            _res_floor = float(cra.get("reserve_floor", bot.get("bare_min_balance", 0.0))) if _is_number(cra.get("reserve_floor", bot.get("bare_min_balance", 0.0))) else 0.0
+            if active_cost + _inj_reserve + _res_floor > bal_f:
+                findings.append(ConfigFinding(
+                    "CFG-SOLV-003", "WARN", "strategy.M + injector reserve vs bot.dry_run_balance",
+                    f"P1 ladder ({active_cost:,.1f}) + injector reserve ({_inj_reserve:,.1f}) + reserve_floor ({_res_floor:,.1f}) = {active_cost + _inj_reserve + _res_floor:,.1f} KES > dry_run_balance={bal_f:,.1f} KES",
+                    "Injector capital reservation reduces effective bankroll cushion outside standalone P1 solvency",
+                    "Lower start_bet_amount, raise dry_run_balance, or cap injector.max_scale/max_injection_bets",
+                ))
 
     insolvent_ts = [r["T"] for r in tm_matrix if r.get("kind") == "range_scan" and not r.get("balance_solvent_plus1") and bal_f > 0]
     if insolvent_ts:
@@ -629,6 +672,11 @@ def validate_config(
         ("game_url", cfg.get("game_url"), "browser.game_url", browser.get("game_url")),
         ("data_dir", cfg.get("data_dir"), "browser.data_dir", browser.get("data_dir")),
         ("data_dir", cfg.get("data_dir"), "bot.data_dir", bot.get("data_dir")),
+        ("strategy.min_T", strat.get("min_T"), "strategy.T_range[0]", t_range[0] if isinstance(raw_t_rng, (list, tuple)) and len(raw_t_rng) == 2 else None),
+        ("strategy.max_T", strat.get("max_T"), "strategy.T_range[1]", t_range[1] if isinstance(raw_t_rng, (list, tuple)) and len(raw_t_rng) == 2 else None),
+        ("injector.trigger_min", inj.get("trigger_min"), "injector.intelligence.trigger_min", inj_intel.get("trigger_min")),
+        ("injector.trigger_max", inj.get("trigger_max"), "injector.intelligence.trigger_max", inj_intel.get("trigger_max")),
+        ("control.profit_retain_fraction", ctrl.get("profit_retain_fraction"), "control.p1_to_vault_fraction", ctrl.get("p1_to_vault_fraction")),
     ]
     for p1, v1, p2, v2 in dup_checks:
         if v1 is not None and v2 is not None and v1 != v2:
@@ -638,6 +686,126 @@ def validate_config(
                 "Duplicated configuration keys disagree",
                 f"Consolidate or synchronize {p1} and {p2}",
             ))
+
+    # 3c. Capital protection, chaos/soft-double, drawdown ordering, reserve floors, T floors, null & Kelly bounds
+    _disable_rescale = bool(cap_prot.get("disable_profit_stake_rescaling", bot.get("disable_profit_stake_rescaling", True)))
+    if _disable_rescale and (bot.get("auto_scale_stake") is True or bot.get("stake_scaling_enabled") is True):
+        findings.append(ConfigFinding(
+            "CFG-CAP-001", "WARN", "capital_protection.disable_profit_stake_rescaling",
+            f"disable_profit_stake_rescaling=True while auto_scale_stake={bot.get('auto_scale_stake')}, stake_scaling_enabled={bot.get('stake_scaling_enabled')}",
+            "Profit-milestone rescaling is suppressed when disable_profit_stake_rescaling=True (default in cockpit_config.py)",
+            "Declare capital_protection explicitly and align bot.auto_scale_stake / stake_scaling_enabled with intent",
+        ))
+
+    _prio_m16 = bool(cap_prot.get("prioritize_m16_enabled", True))
+    _m_target = int(cap_prot.get("m_target_default", 16)) if _is_number(cap_prot.get("m_target_default", 16)) else 16
+    if _prio_m16 and _m_target > min(m_range[1], cra_max_depth):
+        findings.append(ConfigFinding(
+            "CFG-CAP-002", "WARN", "capital_protection.prioritize_m16_enabled",
+            f"prioritize_m16_enabled=True (m_target_default={_m_target}) exceeds M_range[1]={m_range[1]} / CRA.max_sequence_depth={cra_max_depth}",
+            "Adaptive M=16/17/18 default overrides configured M_range and CRA depth cap unless explicitly disabled",
+            "Set capital_protection.prioritize_m16_enabled=false (or raise M_range, CRA.max_sequence_depth, and max_bet_amount)",
+        ))
+
+    if chaos.get("soft_double_enabled") is True:
+        _req_net_pos = bool(cap_prot.get("require_net_positive_step_recovery", True))
+        _clamp_pure = bool(prec_i.get("clamp_mid_ladder_to_pure_double", True))
+        if chaos.get("enabled") is False or _req_net_pos or _clamp_pure:
+            findings.append(ConfigFinding(
+                "CFG-CHAOS-001", "WARN", "chaos.soft_double_enabled",
+                f"soft_double_enabled=True with chaos.enabled={chaos.get('enabled')}, require_net_positive_step_recovery={_req_net_pos}, clamp_mid_ladder_to_pure_double={_clamp_pure}",
+                "Soft-doubling conflicts with disabled chaos module, pure-double clamp, and net-positive recovery floor",
+                "Set chaos.soft_double_enabled=false or disable conflicting recovery/clamp flags explicitly",
+            ))
+
+    _dd_thr = float(drawdown["threshold"]) if _is_number(drawdown.get("threshold")) else None
+    _cra_elev = float(cra["elevated_drawdown"]) if _is_number(cra.get("elevated_drawdown")) else None
+    _cra_high = float(cra["high_drawdown"]) if _is_number(cra.get("high_drawdown")) else None
+    _cra_frz = float(cra["freeze_drawdown"]) if _is_number(cra.get("freeze_drawdown")) else None
+    _ctrl_dd = float(ctrl["drawdown_threshold"]) if _is_number(ctrl.get("drawdown_threshold")) else None
+    _sl_frac = (abs(float(strat["stop_loss"])) / bal_f) if (bal_f > 0 and _is_number(strat.get("stop_loss"))) else None
+    _dd_bad = []
+    if _cra_elev is not None and _cra_high is not None and _cra_elev > _cra_high:
+        _dd_bad.append(f"elevated({_cra_elev}) > high({_cra_high})")
+    if _cra_high is not None and _cra_frz is not None and _cra_high > _cra_frz:
+        _dd_bad.append(f"high({_cra_high}) > freeze({_cra_frz})")
+    if _dd_thr is not None and _cra_elev is not None and _dd_thr > _cra_elev:
+        _dd_bad.append(f"drawdown.threshold({_dd_thr}) > elevated({_cra_elev})")
+    if _sl_frac is not None and _cra_frz is not None and _sl_frac > _cra_frz + 1e-4:
+        _dd_bad.append(f"|stop_loss|/bal({_sl_frac:.3f}) > freeze({_cra_frz})")
+    if _ctrl_dd is not None and _cra_frz is not None and _ctrl_dd > _cra_frz + 1e-4:
+        _dd_bad.append(f"control.drawdown_threshold({_ctrl_dd}) > freeze({_cra_frz})")
+    if _dd_bad:
+        findings.append(ConfigFinding(
+            "CFG-DD-001", "WARN", "drawdown / CRA / stop_loss ordering",
+            "; ".join(_dd_bad),
+            "Drawdown thresholds across strategy, control, drawdown, and CRA are out of order",
+            "Order: drawdown.threshold <= CRA.elevated <= CRA.high <= |stop_loss|/bal <= CRA.freeze",
+        ))
+
+    _bare_min = float(bot["bare_min_balance"]) if _is_number(bot.get("bare_min_balance")) else None
+    _cra_res = float(cra["reserve_floor"]) if _is_number(cra.get("reserve_floor")) else None
+    _inj_buf = float(inj["safety_buffer"]) if _is_number(inj.get("safety_buffer")) else None
+    _res_bad = []
+    if _bare_min is not None and _cra_res is not None and _cra_res < _bare_min:
+        _res_bad.append(f"CRA.reserve_floor({_cra_res}) < bot.bare_min_balance({_bare_min})")
+    if _bare_min is not None and _inj_buf is not None and _inj_buf < _bare_min:
+        _res_bad.append(f"injector.safety_buffer({_inj_buf}) < bot.bare_min_balance({_bare_min})")
+    if _res_bad:
+        findings.append(ConfigFinding(
+            "CFG-RES-001", "WARN", "reserve_floor / bare_min_balance / injector.safety_buffer",
+            "; ".join(_res_bad),
+            "Inconsistent balance reserve floors across subsystems",
+            "Align capital_risk_authority.reserve_floor and injector.safety_buffer >= bot.bare_min_balance",
+        ))
+
+    _t_floors = {}
+    if _is_number(strat.get("min_T")):
+        _t_floors["strategy.min_T"] = int(strat["min_T"])
+    if isinstance(raw_t_rng, (list, tuple)) and len(raw_t_rng) == 2:
+        _t_floors["strategy.T_range[0]"] = int(raw_t_rng[0])
+    _bt_t_rng = backtest.get("T_range")
+    if isinstance(_bt_t_rng, (list, tuple)) and len(_bt_t_rng) == 2 and _is_number(_bt_t_rng[0]):
+        _t_floors["backtest.T_range[0]"] = int(_bt_t_rng[0])
+    if _is_number(cold_mon.get("min_safe_t")):
+        _t_floors["cold_monitor.min_safe_t"] = int(cold_mon["min_safe_t"])
+    if _is_number(t_pol.get("low_T_floor")):
+        _t_floors["t_regime_policy.low_T_floor"] = int(t_pol["low_T_floor"])
+    if _is_number(t_pol.get("hot_floor")):
+        _t_floors["t_regime_policy.hot_floor"] = int(t_pol["hot_floor"])
+    if len(set(_t_floors.values())) > 1:
+        findings.append(ConfigFinding(
+            "CFG-TM-006", "WARN", "T floor consistency",
+            ", ".join(f"{k}={v}" for k, v in _t_floors.items()),
+            "Conflicting minimum T floors across strategy, regime policy, backtest, and cold_monitor",
+            "Align T floor values across all modules to one canonical floor",
+        ))
+
+    if "sec_target_max" in ctrl and ctrl["sec_target_max"] is None:
+        findings.append(ConfigFinding(
+            "CFG-CTRL-001", "WARN", "control.sec_target_max",
+            "control.sec_target_max=null (silently falls back to 3.0 in cockpit_config.py)",
+            "Implicit null fallback obscures effective Panel-2 multiplier ceiling",
+            "Set control.sec_target_max to an explicit numeric ceiling (e.g. 3.0)",
+        ))
+
+    for _kk, _lo, _hi, _inc_lo in (
+        ("fractional_kelly", 0.0, 0.5, False),
+        ("edge_prior", 0.0, 0.5, True),
+        ("edge_cap", 0.0, 0.5, False),
+        ("baseline_hit_prob", 0.40, 0.55, True),
+        ("ladder_coverage", 0.75, 1.0, True),
+    ):
+        if _kk in kelly and kelly[_kk] is not None and _is_number(kelly[_kk]):
+            _kv = float(kelly[_kk])
+            _ok = (_kv > _lo if not _inc_lo else _kv >= _lo) and (_kv <= _hi)
+            if not _ok:
+                findings.append(ConfigFinding(
+                    "CFG-KELLY-001", "ERROR", f"kelly.{_kk}",
+                    f"value={_kv}",
+                    f"Expected {'(' if not _inc_lo else '['}{_lo}, {_hi}]",
+                    f"Set kelly.{_kk} within safe bounds",
+                ))
 
     # 4. Spell shadow mode vs apply flags
     if spell.get("shadow_mode") is True and (spell.get("apply_to_injector") is True or spell.get("apply_t_floor_hint") is True):

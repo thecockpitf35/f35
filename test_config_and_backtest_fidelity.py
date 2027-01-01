@@ -52,38 +52,78 @@ class TestConfigValidatorExpanded(unittest.TestCase):
         self.assertTrue(rep.valid)
         self.assertEqual(sum(1 for f in rep.findings if f.severity == "ERROR"), 0)
         codes = {f.finding_id for f in rep.findings}
-        for expected in (
+        for cleared in (
             "CFG-TM-003",
-            "CFG-TM-004",
-            "CFG-TM-005",
+            "CFG-TM-006",
             "CFG-SOLV-001",
             "CFG-SOLV-002",
+            "CFG-SOLV-003",
             "CFG-UNIT-001",
             "CFG-SCALE-001",
             "CFG-SIZE-002",
+            "CFG-CAP-001",
+            "CFG-CAP-002",
+            "CFG-CHAOS-001",
+            "CFG-DD-001",
+            "CFG-RES-001",
+            "CFG-CTRL-001",
+            "CFG-KELLY-001",
         ):
-            self.assertIn(expected, codes, f"Missing expected finding {expected}")
+            self.assertNotIn(cleared, codes, f"Expected finding {cleared} to be resolved")
+        # Structural solvency/NRO guard warnings stay transparent
+        self.assertIn("CFG-TM-004", codes)
+        self.assertIn("CFG-TM-005", codes)
 
-        # Raw YAML vs effective runtime view
-        self.assertGreater(rep.raw_summary["precision_size_mult_max"], 1.0)
+        # Raw YAML vs effective runtime view (dampen-only lock aligned to 1.0)
+        self.assertEqual(rep.raw_summary["precision_size_mult_max"], 1.0)
         self.assertEqual(rep.effective_runtime["precision_size_mult_max_effective"], 1.0)
         self.assertEqual(rep.effective_runtime["precision_whale_size_mult_effective"], 1.0)
         self.assertTrue(rep.effective_runtime["dry_run"])
         self.assertFalse(rep.effective_runtime["allow_missing_secondary_panel_sim"])
 
+    def test_new_policy_conflict_rules_detected(self):
+        cfg = _load_real_cfg()
+        cfg["bot"]["auto_scale_stake"] = True
+        cfg["capital_protection"]["prioritize_m16_enabled"] = True
+        cfg["capital_protection"]["m_target_default"] = 16
+        cfg["chaos"]["soft_double_enabled"] = True
+        cfg["control"]["drawdown_threshold"] = 0.75
+        cfg["control"]["sec_target_max"] = None
+        cfg["capital_risk_authority"]["reserve_floor"] = 5.0
+        cfg["cold_monitor"]["min_safe_t"] = 2
+        cfg["kelly"]["fractional_kelly"] = 0.9
+        cfg["strategy"]["base_stake"] = 10.0
+        cfg["bot"]["start_bet_amount"] = 10.0  # 10*2047=20,470 > 20,100 triggers SOLV-001 & SOLV-003
+
+        rep = config_validator.validate_config(cfg, source_path="synthetic")
+        codes = {f.finding_id for f in rep.findings}
+        for expected in (
+            "CFG-CAP-001",
+            "CFG-CAP-002",
+            "CFG-CHAOS-001",
+            "CFG-DD-001",
+            "CFG-CTRL-001",
+            "CFG-RES-001",
+            "CFG-TM-006",
+            "CFG-KELLY-001",
+            "CFG-SOLV-001",
+            "CFG-SOLV-003",
+        ):
+            self.assertIn(expected, codes, f"Expected new finding {expected}")
+
     def test_tm_matrix_covers_t_range_and_nro_deltas(self):
         rep = config_validator.validate_config(_load_real_cfg(), source_path=str(REAL_CONFIG_PATH))
         matrix = rep.tm_matrix
-        self.assertTrue(len(matrix) >= 6)
+        self.assertTrue(len(matrix) >= 4)
         t_vals = {row["T"] for row in matrix if row.get("kind") == "range_scan"}
-        self.assertEqual(t_vals, {2, 3, 4, 5, 6, 7})
+        self.assertEqual(t_vals, {4, 5, 6, 7})
         t5 = next(row for row in matrix if row.get("kind") == "range_scan" and row["T"] == 5)
         self.assertEqual(t5["M_plus1_rule"], 11)
         self.assertEqual(t5["M_header_rule"], 10)
-        self.assertFalse(t5["balance_solvent_plus1"])
+        self.assertTrue(t5["balance_solvent_plus1"])
         self.assertTrue(t5["balance_solvent_header"])
-        self.assertEqual(t5["cost_header_kes"], 11253.0)
-        self.assertEqual(t5["cost_plus1_kes"], 22517.0)
+        self.assertEqual(t5["cost_header_kes"], 8184.0)
+        self.assertEqual(t5["cost_plus1_kes"], 16376.0)
         nro_rows = [row for row in matrix if str(row.get("kind", "")).startswith("nro_delta")]
         self.assertTrue(len(nro_rows) >= 1)
 
@@ -150,10 +190,17 @@ class TestDampenOnlyCap(unittest.TestCase):
         knobs = self._exec_real_compute_soft_knobs(_DummyBot(cfg))
         self.assertLessEqual(float(knobs["size_mult"]), 1.0)
 
-        # Positive control: when allow_upsize=True and max_multiplier=1.05, upsize IS permitted up to cap
-        cfg_up = copy.deepcopy(cfg)
-        cfg_up["precision_intelligence"]["allow_upsize"] = True
-        cfg_up["precision_intelligence"]["max_multiplier"] = 1.05
+        # Partial allow_upsize (only precision_intelligence=True) must STAY clamped at 1.0
+        cfg_partial = copy.deepcopy(cfg)
+        cfg_partial["precision_intelligence"]["allow_upsize"] = True
+        cfg_partial["precision_intelligence"]["max_multiplier"] = 1.05
+        knobs_partial = self._exec_real_compute_soft_knobs(_DummyBot(cfg_partial))
+        self.assertLessEqual(float(knobs_partial["size_mult"]), 1.0)
+
+        # Positive control: when ALL THREE allow_upsize=True and max_multiplier=1.05, upsize IS permitted up to cap
+        cfg_up = copy.deepcopy(cfg_partial)
+        cfg_up["confidence"]["allow_upsize"] = True
+        cfg_up["chaos"]["allow_upsize"] = True
         knobs_up = self._exec_real_compute_soft_knobs(_DummyBot(cfg_up))
         self.assertAlmostEqual(float(knobs_up["size_mult"]), 1.04, places=4)
 
@@ -364,7 +411,7 @@ class TestBacktestStakesWalkForwardAndProductionReplay(unittest.TestCase):
     def test_backtest_governor_load_config_reads_yaml_file(self):
         loaded = backtest_governor.load_config(str(REAL_CONFIG_PATH))
         self.assertEqual(loaded["strategy"]["T"], 5)
-        self.assertEqual(loaded["strategy"]["base_stake"], 11.0)
+        self.assertEqual(loaded["strategy"]["base_stake"], 8.0)
         # Legacy zero-arg behavior preserved
         legacy = backtest_governor.load_config()
         self.assertEqual(legacy["strategy"]["T"], 7)

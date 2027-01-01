@@ -4149,9 +4149,7 @@ class AGMEngine:
             or getattr(self, "min_stake", 1.0)
             or 1.0
         ))
-        # Hierarchy unit is "packs" of 1.0 KES min ladder; if config base is high, treat as min stake floor only
-        if base_unit > 2.0 and bool(getattr(self, "auto_scale_stake", True)):
-            base_unit = 1.0
+        # Canonical P0 SCALE PIN: honor configured base_unit (never silently rewrite >2.0 to 1.0)
         disable_rescaling = bool(getattr(self, "disable_profit_stake_rescaling", True))
         if _CONFIG_MGR is not None:
             disable_rescaling = bool(_CONFIG_MGR.live.disable_profit_stake_rescaling)
@@ -4468,7 +4466,7 @@ class AGMEngine:
 
         # Calculate Primary Martingale Depth for Maximum Survival
         # GOD-MODE: NEVER shrink M for convenience. Full cold-cover depth is mandatory.
-        # target_M already = hist_max_cold - T (e.g. T=5 → M=10).
+        # target_M already = max(6, hist_max_cold - T + 1) (e.g. T=5 → M=11).
         # If capital is tight, LOWER START STAKE toward min_stake before touching M.
         # Only if even stake_floor cannot fund full M do we reduce M (last resort).
         effective_M = max(1, int(target_M))
@@ -4695,12 +4693,12 @@ class AGMEngine:
         # Formula requirement: ((2 ** (M + 2) - 1) * start_stake) + (sec_reserve_rounds * start_stake)
         formula_min_balance = (((2 ** (M_target + 2)) - 1) * s_base) + (sec_res_rounds * s_base)
 
-        # High Safety (15 rounds coverage: M = max(1, 15 - T_entry))
-        m_high = max(1, 15 - T_entry)
+        # High Safety (full 15-round cold cover: M = max(6, 15 - T_entry + 1))
+        m_high = max(6, 15 - T_entry + 1)
         high_safety_min = (s_base * ((2 ** m_high) - 1)) + (sec_res_rounds * s_base) + (s_base * 50.0)
 
-        # Bulletproof (17 rounds coverage: M = max(1, 17 - T_entry))
-        m_bulletproof = max(1, 17 - T_entry)
+        # Bulletproof (full 17-round cold cover: M = max(6, 17 - T_entry + 1))
+        m_bulletproof = max(6, 17 - T_entry + 1)
         bulletproof_min = (s_base * ((2 ** m_bulletproof) - 1)) + (sec_res_rounds * s_base) + (s_base * 100.0)
 
         return {
