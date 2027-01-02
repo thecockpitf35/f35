@@ -221,6 +221,14 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     processes: list[subprocess.Popen] = []
     streams: list[object] = []
+    scraper_proc: subprocess.Popen | None = None
+    scraper_stream: object | None = None
+    scraper_restarts: list[float] = []
+    scraper_restart_at: float | None = None
+    try:
+        max_scraper_restarts = max(0, int(os.environ.get("F35_SCRAPER_MAX_RESTARTS", "5")))
+    except ValueError:
+        max_scraper_restarts = 5
 
     def save_manifest() -> None:
         security_dir.mkdir(parents=True, exist_ok=True)
@@ -251,8 +259,8 @@ def main() -> int:
             urls.append(f"http://{host}:{chart_pro_port}")
 
         if args.with_scraper:
-            proc, log = _spawn("Round scraper", "scraper_rebuilt.py", log_dir, env)
-            processes.append(proc); streams.append(log)
+            scraper_proc, scraper_stream = _spawn("Round scraper", "scraper_rebuilt.py", log_dir, env)
+            processes.append(scraper_proc); streams.append(scraper_stream)
             save_manifest()
 
         print("F-35 local services are ready:")
@@ -274,9 +282,38 @@ def main() -> int:
                     pass
                 print("\nAuthenticated stop request received. Stopping F-35 services…")
                 return 0
+            now_mono = time.monotonic()
+            # Restart only the scraper with bounded backoff if it exits unexpectedly.
+            if scraper_restart_at is not None and now_mono >= scraper_restart_at:
+                scraper_restart_at = None
+                try:
+                    if scraper_stream is not None:
+                        scraper_stream.close()
+                except Exception:
+                    pass
+                scraper_proc, scraper_stream = _spawn("Round scraper", "scraper_rebuilt.py", log_dir, env)
+                processes.append(scraper_proc); streams.append(scraper_stream)
+                save_manifest()
             failed = [(proc, proc.returncode) for proc in processes if proc.poll() is not None]
-            if failed:
-                proc, code = failed[0]
+            for proc, code in failed:
+                if scraper_proc is not None and proc is scraper_proc:
+                    processes = [p for p in processes if p is not scraper_proc]
+                    scraper_proc = None
+                    scraper_restarts = [t for t in scraper_restarts if (now_mono - t) < 1800.0]
+                    if len(scraper_restarts) >= max_scraper_restarts:
+                        raise RuntimeError(
+                            f"Round scraper exited repeatedly (code {code}); restart limit "
+                            f"({max_scraper_restarts}/30m) reached. Check {log_dir / 'scraper_rebuilt.log'}."
+                        )
+                    scraper_restarts.append(now_mono)
+                    delay = min(60.0, 5.0 * (2 ** (len(scraper_restarts) - 1)))
+                    scraper_restart_at = now_mono + delay
+                    print(
+                        f"⚠️ Round scraper exited unexpectedly (PID {proc.pid}, code {code}). "
+                        f"Restarting scraper only in {delay:.0f}s (attempt {len(scraper_restarts)}/{max_scraper_restarts} in 30m)..."
+                    )
+                    save_manifest()
+                    continue
                 raise RuntimeError(f"A supervised service exited unexpectedly (PID {proc.pid}, code {code}). Check its log in {log_dir}.")
             time.sleep(0.5)
     except KeyboardInterrupt:

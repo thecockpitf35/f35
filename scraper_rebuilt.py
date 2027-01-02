@@ -795,13 +795,26 @@ class AviatorScraper:
         self._lost_rounds_log = os.path.join(DATA_DIR, "lost_rounds.jsonl")
 
         self._reloading = False
+        self._recovery_lock: Optional[asyncio.Lock] = None
         self._action_lock = asyncio.Lock()
         self._last_action_end = 0.0
         self._failed_starts = 0
         self._last_login_attempt = None
+        self._login_submits = 0
+        self._login_alert_sent = False
         self._load_error = None
         self._load_error_url: Optional[str] = None
         self._response_context_bound = False
+        self._close_context_bound = False
+        self._browser_closed_event = False
+        self._intentional_page_close = False
+        self._browser_relaunch_count = 0
+        self._last_browser_relaunch_ts = 0.0
+        self._recovery_paused_betting = False
+        self._recovery_pause_reason = ""
+        self._recovery_confirm_rounds = 0
+        self._recovery_confirm_rounds_required = int(CFG.get("recovery_confirm_rounds", 2) or 2)
+        self._recovery_interrupted_seq_alerted = False
         self._last_recovery_ts = 0.0
         self._recovery_retries = 0
         self._last_drift_check_ts = 0.0
@@ -1360,7 +1373,7 @@ class AviatorScraper:
                 if save_round(record):
                     self._diag["rounds_persisted"] += 1
 
-            if self.betting_manager:
+            if self.betting_manager and not self._should_hold_betting_after_recovery(is_live_round=True):
                 try:
                     await self.betting_manager.handle_round_end(
                         crash_mult,
@@ -1414,9 +1427,204 @@ class AviatorScraper:
         finally:
             self._last_crash_time = datetime.now()
 
+    def _is_target_closed_error(self, exc: BaseException) -> bool:
+        """True when Playwright indicates a tab, context, or browser process is dead."""
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        return any(
+            token in msg
+            for token in (
+                "target page, context or browser has been closed",
+                "targetclosederror",
+                "browser has been closed",
+                "context has been closed",
+                "connection closed",
+                "page crashed",
+                "browser disconnected",
+            )
+        )
+
+    def _is_context_alive(self) -> bool:
+        """Check whether the Playwright BrowserContext is genuinely usable (not a dead handle)."""
+        ctx = getattr(self, "context", None)
+        if ctx is None:
+            return False
+        if bool(getattr(self, "_browser_closed_event", False)):
+            return False
+        try:
+            browser = getattr(ctx, "browser", None)
+            if browser is not None:
+                is_conn = getattr(browser, "is_connected", None)
+                if callable(is_conn) and not is_conn():
+                    return False
+            # Accessing .pages fails on some closed handles; list check stays lightweight.
+            _ = ctx.pages
+            return True
+        except Exception:
+            return False
+
+    def _pause_betting_for_recovery(self, reason: str, announce: bool = True) -> None:
+        """Hold new live bets during recovery until fresh rounds arrive and session is verified."""
+        was_paused = bool(getattr(self, "_recovery_paused_betting", False))
+        self._recovery_paused_betting = True
+        self._recovery_pause_reason = str(reason or "recovery")
+        self._recovery_confirm_rounds = 0
+        if not was_paused:
+            logger.warning(f"⏸️ Betting paused during browser recovery ({self._recovery_pause_reason}). Round scraping continues once restored.")
+        if announce and not getattr(self, "_recovery_interrupted_seq_alerted", False):
+            bm = getattr(self, "betting_manager", None)
+            eng = getattr(bm, "engine", None) if bm is not None else None
+            seq_active = bool(
+                eng is not None and (getattr(eng, "active_bet_sequence", False) or int(getattr(eng, "martingale_step", 0) or 0) > 0)
+            )
+            if seq_active and bm is not None:
+                self._recovery_interrupted_seq_alerted = True
+                step_num = int(getattr(eng, "martingale_step", 0) or 0)
+                msg = (
+                    "🚨 *[RECOVERY SAFETY HOLD]* 🚨\n\n"
+                    f"• Browser recovery triggered (`{self._recovery_pause_reason}`) while a martingale sequence was active (step={step_num}).\n"
+                    "• New bets are *PAUSED* during recovery and will wait for fresh rounds + reconciliation.\n"
+                    "• Please verify open bets/balance on SportPesa before resuming automated wagering."
+                )
+                try:
+                    self._spawn_background(bm.send_telegram_alert(msg))
+                except Exception:
+                    pass
+
+    def _should_hold_betting_after_recovery(self, is_live_round: bool = True) -> bool:
+        """Return True while post-recovery safety confirmation is still pending."""
+        if bool(getattr(self, "_reloading", False)) or bool(getattr(self, "_recovery_in_progress", False)):
+            return True
+        if not bool(getattr(self, "_recovery_paused_betting", False)):
+            return False
+        if not is_live_round:
+            return True
+        if not self._is_context_alive() or not self.ws_connected:
+            self._recovery_confirm_rounds = 0
+            return True
+        req = max(1, int(getattr(self, "_recovery_confirm_rounds_required", 2) or 2))
+        self._recovery_confirm_rounds = int(getattr(self, "_recovery_confirm_rounds", 0) or 0) + 1
+        if self._recovery_confirm_rounds < req:
+            logger.info(
+                f"⏳ [Recovery Gate] Confirming fresh live stream before resuming betting "
+                f"({self._recovery_confirm_rounds}/{req})."
+            )
+            return True
+        # Check if an interrupted martingale sequence existed — keep hold active for operator verification.
+        reason = str(getattr(self, "_recovery_pause_reason", "") or "recovery")
+        interrupted_seq = bool(getattr(self, "_recovery_interrupted_seq_alerted", False))
+        if interrupted_seq:
+            logger.warning(
+                f"⚠️ [Recovery Gate] Fresh stream confirmed ({req} rounds) after '{reason}', "
+                "but an active martingale sequence was interrupted — keeping betting hold active until operator reconciles/resumes."
+            )
+            return True
+        self._recovery_paused_betting = False
+        self._recovery_pause_reason = ""
+        self._recovery_confirm_rounds = 0
+        self._recovery_interrupted_seq_alerted = False
+        logger.info(f"✅ [Recovery Gate] Fresh stream confirmed ({req} rounds) after '{reason}'. Betting gate released.")
+        bm = getattr(self, "betting_manager", None)
+        if bm is not None:
+            try:
+                self._spawn_background(bm.send_telegram_alert(
+                    f"🟢 *AUTO-RECOVERY COMPLETE* 🟢\n\n"
+                    f"• Cause: `{reason}`\n"
+                    f"• Stream confirmed live with *{req}* fresh rounds.\n"
+                    f"• Automated monitoring/betting gate released."
+                ))
+            except Exception:
+                pass
+        return False
+
+    def _on_context_closed(self, *_args):
+        """Playwright BrowserContext 'close' event — schedule immediate browser relaunch."""
+        self._browser_closed_event = True
+        self.ws_connected = False
+        self.game_frame = None
+        if not self._running:
+            return
+        if self._reloading or self._recovery_in_progress:
+            logger.info("ℹ️ Browser context closed during active recovery; supervisor will handle relaunch.")
+            return
+        logger.error("🚨 Browser context closed unexpectedly! Scheduling automatic relaunch (profile preserved)...")
+        self._pause_betting_for_recovery("browser_context_closed")
+        try:
+            self._spawn_background(
+                self._request_recovery("browser_context_closed", level=3, preserve_profile=True)
+            )
+        except Exception as e:
+            logger.error(f"Failed to schedule browser relaunch on context close: {e}")
+
+    def _on_page_closed(self, *_args):
+        """Playwright Page 'close' event — escalate immediately if not intentionally closed."""
+        if not self._running or getattr(self, "_intentional_page_close", False):
+            return
+        if self._reloading or self._recovery_in_progress:
+            return
+        self.ws_connected = False
+        self.game_frame = None
+        if not self._is_context_alive():
+            self._on_context_closed()
+            return
+        logger.warning("⚠️ Active game tab closed unexpectedly! Scheduling tab/browser recovery...")
+        self._pause_betting_for_recovery("page_closed_unexpectedly", announce=False)
+        try:
+            self._spawn_background(
+                self._request_recovery("page_closed_unexpectedly", level=2, preserve_profile=True)
+            )
+        except Exception as e:
+            logger.error(f"Failed to schedule recovery on page close: {e}")
+
+    def _on_page_crashed(self, *_args):
+        """Playwright Page 'crash' event — tab renderer died; recover via new tab or relaunch."""
+        self.ws_connected = False
+        self.game_frame = None
+        if not self._running or self._reloading or self._recovery_in_progress:
+            return
+        logger.error("🚨 Browser tab crashed! Scheduling immediate recovery...")
+        self._pause_betting_for_recovery("page_crashed")
+        try:
+            self._spawn_background(
+                self._request_recovery("page_crashed", level=2, preserve_profile=True)
+            )
+        except Exception as e:
+            logger.error(f"Failed to schedule recovery on page crash: {e}")
+
+    def _bind_browser_events(self):
+        """Attach close/crash/ws/response listeners once per context and page."""
+        if self.context is not None:
+            if not getattr(self, "_close_context_bound", False):
+                try:
+                    self.context.on("close", self._on_context_closed)
+                    self._close_context_bound = True
+                except Exception:
+                    pass
+            if not getattr(self, "_ws_context_bound", False):
+                try:
+                    self.context.on("websocket", self._on_bluebox_ws)
+                    self._ws_context_bound = True
+                except Exception:
+                    pass
+            if not self._response_context_bound:
+                try:
+                    self.context.on("response", self._log_bad_response)
+                    self._response_context_bound = True
+                except Exception:
+                    pass
+        if self.page is not None:
+            try:
+                self.page.on("close", self._on_page_closed)
+                self.page.on("crash", self._on_page_crashed)
+                self.page.on("websocket", self._on_bluebox_ws)
+                self.page.on("framenavigated", self._on_frame_navigated)
+                if not self._response_context_bound:
+                    self.page.on("response", self._log_bad_response)
+            except Exception:
+                pass
+
     async def _is_browser_responsive(self) -> bool:
         """Lightweight responsiveness check to avoid aggressive false-positive reloads."""
-        if not self.page:
+        if not self._is_context_alive() or not self.page or self.page.is_closed():
             return False
         try:
             val = await asyncio.wait_for(self.page.evaluate("1 + 1"), timeout=4.0)
@@ -1559,71 +1767,181 @@ class AviatorScraper:
             else:
                 self._health_fail_streak = 0
 
-    async def _force_reload(self):
-        if self._reloading:
-            return
-        now = datetime.now()
-        if self._reload_time and (now - self._reload_time).total_seconds() < 55.0:
-            logger.warning(f"⚠️ Reload suppressed by rate-limiter (last reload was only {(now - self._reload_time).total_seconds():.0f}s ago). Protecting session.")
-            return
-        self._reloading = True
-        self._recently_reloaded = True
-        self._reload_time = now
-        self._last_reload_completed_time = now
-        logger.info("🔄 Re-initializing target environment layout...")
-        try:
-            if self.context is None:
-                logger.warning("⚠️ Browser context is None during reload — restarting browser via _init_browser(fresh=False)...")
-                await self._init_browser(fresh=False)
-                return
+    def _get_recovery_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_recovery_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._recovery_lock = lock
+        return lock
 
-            if self.page and not self.page.is_closed():
+    async def _relaunch_browser(self, reason: str, preserve_profile: bool = True) -> bool:
+        """Discard dead Playwright handles and launch a fresh browser (preserving profile on crashes)."""
+        now_ts = time.monotonic()
+        last_ts = float(getattr(self, "_last_browser_relaunch_ts", 0.0) or 0.0)
+        if last_ts and (now_ts - last_ts) > 1800.0:
+            self._browser_relaunch_count = 0
+        self._browser_relaunch_count = int(getattr(self, "_browser_relaunch_count", 0) or 0) + 1
+        self._last_browser_relaunch_ts = now_ts
+        max_relaunch = max(3, int(CFG.get("recovery_max_retries", 3) or 3) + 2)
+        if self._browser_relaunch_count > max_relaunch:
+            backoff = min(300.0, 30.0 * (self._browser_relaunch_count - max_relaunch))
+            logger.error(
+                f"🛑 Browser relaunch attempt #{self._browser_relaunch_count} exceeded soft cap ({max_relaunch}) "
+                f"for '{reason}'. Backing off {backoff:.0f}s before retrying."
+            )
+            bm = getattr(self, "betting_manager", None)
+            if bm is not None and self._browser_relaunch_count == max_relaunch + 1:
                 try:
-                    self._load_error = None
-                    await asyncio.wait_for(
-                        self._act("page.reload", lambda: self.page.reload(wait_until="domcontentloaded")),
-                        timeout=CFG["reload_cmd_timeout"],
-                    )
-                except Exception as e:
-                    logger.warning(f"⚠️ Page reload threw error: {e}. Escalating to page recreation...")
-                    await self._recreate_page()
-                    if not await self._ensure_game_ready(timeout=45.0):
-                        logger.warning("⚠️ _recreate_page did not restore stream – restarting browser.")
-                        await self._close_browser_resources()
-                        await self._init_browser(fresh=False)
-                    return
-            else:
-                await self._recreate_page()
+                    self._spawn_background(bm.send_telegram_alert(
+                        "🚨 *[CRITICAL: BROWSER RELAUNCH BACKOFF]* 🚨\n\n"
+                        f"• Cause: `{reason}`\n"
+                        f"• Relaunch attempts: *{self._browser_relaunch_count}*\n"
+                        f"• Retrying automatically with backoff ({backoff:.0f}s). Check `scraper.log` for details."
+                    ))
+                except Exception:
+                    pass
+            await asyncio.sleep(backoff)
 
-            if not await self._ensure_game_ready(timeout=30.0):
-                logger.warning("⚠️ WebSocket did not reconnect after reload – recreating page...")
-                try:
-                    await self._recreate_page()
-                except Exception as e:
-                    logger.error(f"Recreating page failed: {e}")
-
-                if not await self._ensure_game_ready(timeout=45.0):
-                    logger.warning("⚠️ _recreate_page failed to restore stream – restarting browser.")
-                    await self._close_browser_resources()
-                    await self._init_browser(fresh=False)
-                    return
-
-            self._spawn_background(self._recover_missed_rounds())
+        logger.warning(
+            f"🚀 Relaunching browser (attempt #{self._browser_relaunch_count}, reason={reason}, "
+            f"preserve_profile={preserve_profile})..."
+        )
+        self._pause_betting_for_recovery(reason)
+        await self._close_browser_resources()
+        ok = await self._init_browser(fresh=not preserve_profile)
+        if ok:
+            self._browser_closed_event = False
+            self._browser_relaunch_count = 0
+            self._recovery_retries = 0
+            self._login_submits = 0
+            self._login_alert_sent = False
             self._last_crash_time = datetime.now()
-            self._reload_time = datetime.now()  # grace period starts once loaded
+            self._reload_time = datetime.now()
             self._last_ws_activity = datetime.now()
             self._last_poll_success = datetime.now()
-            if self.round_active and not self._round_ended:
-                self._record_lost_round(reason="reload_override")
-                self.round_active = False
-                self._round_ended = True
-                self.ws_tracker["in_round"] = False
-                self.ws_tracker["round_settled"] = True
+            self._spawn_background(self._recover_missed_rounds())
+            logger.info(f"✅ Browser relaunch succeeded ({reason}). Waiting for fresh rounds to release betting gate.")
+        else:
+            logger.error(f"❌ Browser relaunch failed ({reason}); Python process remains alive and will retry.")
+        return bool(ok)
 
-        except Exception as e:
-            logger.error(f"Reload system exception: {e}", exc_info=True)
-        finally:
-            self._reloading = False
+    async def _request_recovery(
+        self,
+        reason: str = "unspecified",
+        level: int = 1,
+        preserve_profile: bool = True,
+        manual: bool = False,
+    ) -> bool:
+        """
+        Single unified recovery supervisor.
+        Coordinates health monitor, heartbeat monitor, round timeouts, memory flushes,
+        Telegram /reload, and Playwright close/crash events under one lock.
+        Escalates cleanly: L1 page reload -> L2 new tab -> L3 clean browser relaunch.
+        """
+        lock = self._get_recovery_lock()
+        if self._reloading or self._recovery_in_progress or lock.locked():
+            logger.info(f"ℹ️ Recovery request '{reason}' skipped — another recovery is already running.")
+            return False
+
+        now = datetime.now()
+        context_dead = not self._is_context_alive()
+        # Rate-limit soft automatic stall reloads, NEVER block a manual /reload or dead browser relaunch.
+        if (
+            not manual
+            and not context_dead
+            and level < 3
+            and self._reload_time
+            and (now - self._reload_time).total_seconds() < 55.0
+        ):
+            logger.warning(
+                f"⚠️ Reload suppressed by rate-limiter (last reload was only "
+                f"{(now - self._reload_time).total_seconds():.0f}s ago). Protecting session."
+            )
+            return False
+
+        async with lock:
+            if self._reloading or self._recovery_in_progress:
+                return False
+            self._reloading = True
+            self._recovery_in_progress = True
+            self._recently_reloaded = True
+            self._reload_time = now
+            self._last_reload_completed_time = now
+            logger.info(
+                f"🔄 [Recovery Supervisor] Handling '{reason}' (level=L{level}, "
+                f"context_alive={not context_dead}, preserve_profile={preserve_profile}, manual={manual})"
+            )
+            try:
+                if self.round_active and not self._round_ended:
+                    self._record_lost_round(reason=f"recovery:{reason}")
+                    self.round_active = False
+                    self._round_ended = True
+                    self.ws_tracker["in_round"] = False
+                    self.ws_tracker["round_settled"] = True
+
+                # Dead or missing browser context: skip straight to clean L3 browser relaunch.
+                if not self._is_context_alive() or level >= 3:
+                    return await self._relaunch_browser(
+                        reason=reason if not self._is_context_alive() else f"L3:{reason}",
+                        preserve_profile=preserve_profile,
+                    )
+
+                restored = False
+                # L1: Reload existing open tab when requested.
+                if level <= 1 and self.page and not self.page.is_closed():
+                    try:
+                        self._load_error = None
+                        await asyncio.wait_for(
+                            self._act("page.reload", lambda: self.page.reload(wait_until="domcontentloaded")),
+                            timeout=CFG["reload_cmd_timeout"],
+                        )
+                        restored = await self._ensure_game_ready(timeout=30.0)
+                    except Exception as e:
+                        logger.warning(f"⚠️ L1 page reload failed ({e}). Escalating to L2 new tab...")
+                        if self._is_target_closed_error(e) or not self._is_context_alive():
+                            return await self._relaunch_browser(reason=f"L1_closed:{reason}", preserve_profile=True)
+
+                # L2: Recreate tab inside living browser context.
+                if not restored:
+                    if not self._is_context_alive():
+                        return await self._relaunch_browser(reason=f"context_dead_before_L2:{reason}", preserve_profile=True)
+                    try:
+                        await self._recreate_page(verify_ready=False)
+                        restored = await self._ensure_game_ready(timeout=45.0)
+                    except Exception as e:
+                        logger.warning(f"⚠️ L2 _recreate_page failed ({e}). Escalating to L3 browser relaunch...")
+                        return await self._relaunch_browser(reason=f"L2_failed:{reason}", preserve_profile=True)
+
+                # L3 fallback: Context is still alive but stream didn't recover after L1+L2.
+                if not restored:
+                    logger.warning("⚠️ L1/L2 did not restore live stream — escalating to L3 browser relaunch (profile preserved).")
+                    return await self._relaunch_browser(reason=f"L2_stream_timeout:{reason}", preserve_profile=preserve_profile)
+
+                self._spawn_background(self._recover_missed_rounds())
+                self._last_crash_time = datetime.now()
+                self._reload_time = datetime.now()  # grace period starts once loaded
+                self._last_ws_activity = datetime.now()
+                self._last_poll_success = datetime.now()
+                self._last_recovery_ts = asyncio.get_running_loop().time()
+                return True
+            except Exception as e:
+                logger.error(f"Recovery supervisor exception ({reason}): {e}", exc_info=True)
+                return False
+            finally:
+                self._reloading = False
+                self._recovery_in_progress = False
+                self._intentional_page_close = False
+
+    async def _force_reload(self, reason: str = "force_reload", manual: bool = False):
+        """Backwards-compatible entry point routed through the unified recovery supervisor."""
+        is_manual = bool(manual or getattr(self, "_manual_reload_in_progress", False))
+        start_level = 3 if not self._is_context_alive() else 1
+        return await self._request_recovery(
+            reason="manual_reload" if is_manual else reason,
+            level=start_level,
+            preserve_profile=True,
+            manual=is_manual,
+        )
 
     def _verify_manual_reload_live(self):
         if hasattr(self, "_manual_reload_in_progress") and self._manual_reload_in_progress:
@@ -1691,30 +2009,62 @@ class AviatorScraper:
                 not self.ws_connected and last_reload_ts and (now - last_reload_ts).total_seconds() > SILENCE_THRESHOLD
             )
 
-            if is_silent or self_healing_failed:
+            context_dead = not self._is_context_alive()
+            if context_dead or is_silent or self_healing_failed:
+                # Actively feed the unified recovery supervisor instead of only alerting!
+                recovery_reason = (
+                    "heartbeat_browser_closed"
+                    if context_dead
+                    else ("heartbeat_self_healing_failed" if self_healing_failed else "heartbeat_critical_silence")
+                )
+                triggered_recovery = False
+                if not self._reloading and not self._recovery_in_progress:
+                    triggered_recovery = True
+                    try:
+                        self._spawn_background(
+                            self._request_recovery(
+                                reason=recovery_reason,
+                                level=3 if context_dead else 1,
+                                preserve_profile=True,
+                            )
+                        )
+                    except Exception as _hb_rec_err:
+                        logger.error(f"Heartbeat auto-recovery scheduling error: {_hb_rec_err}")
+
                 if not self._last_heartbeat_alert_time or (now - self._last_heartbeat_alert_time).total_seconds() > 600.0:
                     self._last_heartbeat_alert_time = now
 
-                    status_reason = "SELF-HEALING FAILED" if self_healing_failed else "CRITICAL SILENCE DETECTED"
+                    if context_dead:
+                        status_reason = "BROWSER CLOSED / DISCONNECTED"
+                    else:
+                        status_reason = "SELF-HEALING FAILED" if self_healing_failed else "CRITICAL SILENCE DETECTED"
                     reload_str = last_reload_ts.strftime("%H:%M:%S") if last_reload_ts else "Never"
+                    action_line = (
+                        "🔄 *Auto-recovery supervisor has been triggered (preserving browser profile).*\n"
+                        if triggered_recovery
+                        else "⏳ *Recovery supervisor is already active — monitoring progress.*\n"
+                    )
                     footer_str = (
                         "🔴 *Auto self-healing has failed to restore the stream!*\n"
                         if (self_healing_failed or last_reload_ts)
-                        else "🟠 *No live rounds or WebSocket frames received recently (auto-reload has not triggered yet).*\n"
+                        else "🟠 *No live rounds or WebSocket frames received recently.*\n"
                     )
                     alert_msg = (
                         f"🚨 *[SYSTEM HEARTBEAT ALERT]* 🚨\n\n"
                         f"⚠️ Status: *{status_reason}*\n"
                         f"• System Mode: `{self.system_mode}`\n"
+                        f"• Browser Context Alive: *{'NO' if context_dead else 'YES'}*\n"
                         f"• Stream Connected: *{'YES' if self.ws_connected else 'NO'}*\n"
                         f"• WebSocket Idle: *{ws_idle:.0f} seconds*\n"
                         f"• Effective Stream Idle: *{effective_idle:.0f} seconds*\n"
                         f"• Last Reload: *{reload_str}*\n\n"
                         f"{footer_str}"
-                        f"Please trigger a manual recovery reload using the `/reload` Telegram command."
+                        f"{action_line}"
+                        f"Use `/reload` only if you want to force an immediate manual recovery."
                     )
                     logger.error(
-                        f"❌ Heartbeat alert: {status_reason}. WS idle={ws_idle:.1f}s, effective idle={effective_idle:.1f}s."
+                        f"❌ Heartbeat alert: {status_reason}. ContextAlive={not context_dead}, "
+                        f"WS idle={ws_idle:.1f}s, effective idle={effective_idle:.1f}s."
                     )
                     if self.betting_manager:
                         asyncio.create_task(self.betting_manager.send_telegram_alert(alert_msg))
@@ -1781,19 +2131,22 @@ class AviatorScraper:
             or self.system_mode in ("STOPPED", "SLEEP")
         )
 
-    async def _graded_recovery(self, level: int, reason: str) -> bool:
+    async def _graded_recovery(self, level: int, reason: str, preserve_profile: bool = False) -> bool:
         """
         Graded session recovery with re-entrancy protection and safety gates:
           L1 (mild):     reload page in same context
           L2 (moderate): close and recreate page in same context
-          L3 (severe):   retire session/profile (with backup if auto-login works) + fresh context
+          L3 (severe):   retire session/profile (with backup if auto-login works & not crash-recovery) + fresh context
         """
         if self._recovery_in_progress:
             logger.debug("Graded recovery L%d skipped (another recovery in progress): %s", level, reason)
             return False
+        if self._reloading:
+            logger.debug("Graded recovery L%d skipped (reload supervisor active): %s", level, reason)
+            return False
         loop_now = asyncio.get_running_loop().time()
         min_gap = 20.0 if level < 3 else 60.0
-        if self._last_recovery_ts and (loop_now - self._last_recovery_ts) < min_gap:
+        if self._is_context_alive() and self._last_recovery_ts and (loop_now - self._last_recovery_ts) < min_gap:
             logger.debug("Graded recovery L%d rate-limited (%s)", level, reason)
             return False
 
@@ -1801,6 +2154,8 @@ class AviatorScraper:
         self._last_recovery_ts = loop_now
         try:
             lvl = max(1, min(3, int(level)))
+            if not self._is_context_alive():
+                lvl = 3
             logger.warning(f"🔧 Graded recovery L{lvl}: {reason}")
             if hasattr(self, "telemetry") and self.telemetry:
                 self.telemetry.record_recovery(lvl, reason)
@@ -1828,18 +2183,23 @@ class AviatorScraper:
                 lvl = 3
 
             # Level 3: never tear down mid-round or while a bet is active.
-            if self.round_active or self._bet_busy():
+            if self._is_context_alive() and (self.round_active or self._bet_busy()):
                 logger.warning("L3 recovery deferred because round/betting is currently active: %s", reason)
                 return False
 
-            if self._can_auto_login():
+            should_rotate = (
+                (not preserve_profile)
+                and (not str(reason).startswith("browser_"))
+                and self._can_auto_login()
+            )
+            if should_rotate:
                 logger.warning("🧨 L3: rotating browser profile (backup preserved) and starting fresh session")
                 self._rotate_profile(str(PROJECT_ROOT / "profile"))
                 self.session_fingerprint = None
             else:
                 logger.warning(
-                    "🧨 L3: auto-login unavailable (no creds or SP_COOKIES_JSON set). "
-                    "Preserving manual profile and restarting browser context without wiping cookies."
+                    "🧨 L3: preserving existing browser profile cookies "
+                    f"(reason={reason}, auto_login={self._can_auto_login()})."
                 )
 
             self._recovery_retries += 1
@@ -1847,9 +2207,12 @@ class AviatorScraper:
                 logger.error("L3 recovery retry limit reached (%d); backing off.", self._recovery_retries)
                 await asyncio.sleep(min(300.0, 30.0 * self._recovery_retries))
             await self._close_browser_resources()
-            ok = await self._init_browser(fresh=True)
+            ok = await self._init_browser(fresh=should_rotate)
             if ok:
                 self._recovery_retries = 0
+                self._browser_closed_event = False
+                self._login_submits = 0
+                self._login_alert_sent = False
             return ok
         finally:
             self._recovery_in_progress = False
@@ -1872,30 +2235,20 @@ class AviatorScraper:
         self.game_frame = None
         self.ws_connected = False
         try:
-            if self.context is None:
+            if not self._is_context_alive():
                 raise RuntimeError("Browser context is unavailable; full browser re-initialization required")
             if self.page:
+                self._intentional_page_close = True
                 try:
                     await asyncio.wait_for(self.page.close(), timeout=8.0)
                 except Exception:
                     pass
+                finally:
+                    self._intentional_page_close = False
             self.page = await self.context.new_page()
             if CFG.get("apply_playwright_stealth", True):
                 await Stealth().apply_stealth_async(self.context)
-            if not self._ws_context_bound:
-                try:
-                    self.context.on("websocket", self._on_bluebox_ws)
-                    self._ws_context_bound = True
-                except Exception:
-                    pass
-            if not self._response_context_bound:
-                try:
-                    self.context.on("response", self._log_bad_response)
-                    self._response_context_bound = True
-                except Exception:
-                    self.page.on("response", self._log_bad_response)
-            self.page.on("websocket", self._on_bluebox_ws)
-            self.page.on("framenavigated", self._on_frame_navigated)
+            self._bind_browser_events()
             self._load_error = None
             self._load_error_url = None
             await self._act("page.goto", lambda: self.page.goto(CFG["game_url"], wait_until="domcontentloaded", timeout=60000))
@@ -2159,8 +2512,8 @@ class AviatorScraper:
             self._diag["crash_events_dispatched"] += 1
             self._diag["rounds_persisted"] += 1
 
-            # CRITICAL: never invoke live betting logic on catch-up backlog rounds!
-            if not is_catchup and self.betting_manager:
+            # CRITICAL: never invoke live betting logic on catch-up backlog rounds or during recovery hold!
+            if not is_catchup and self.betting_manager and not self._should_hold_betting_after_recovery(is_live_round=True):
                 try:
                     await self.betting_manager.handle_round_end(
                         float(mult),
@@ -2575,9 +2928,16 @@ class AviatorScraper:
             if any(term in curr_url for term in ["/login", "login.", "login?", "action=login", "signin", "/auth", "authenticate"]):
                 return True
 
-            pwd = await self.page.query_selector('input[type="password"]')
-            if pwd and await pwd.is_visible():
-                return True
+            for sel in (
+                '#react-login',
+                '[data-testid="login-form-phone-input"]',
+                '[data-testid="login-form-password-input"]',
+                '[data-testid="login-form-submit-button"]',
+                'input[type="password"]',
+            ):
+                el = await self.page.query_selector(sel)
+                if el and await el.is_visible():
+                    return True
 
             modal = await self.page.query_selector(
                 '.login-modal, .auth-modal, .login-popup, #login-modal, '
@@ -2663,13 +3023,41 @@ class AviatorScraper:
         while (asyncio.get_running_loop().time() - start) < timeout:
             if await self._is_login_in_progress():
                 last = self._last_login_attempt
-                if self._can_auto_login() and (not last or (datetime.now() - last).total_seconds() > 600.0):
+                submits = int(getattr(self, "_login_submits", 0) or 0)
+                cooldown = 60.0 if submits < 3 else 1800.0
+                if self._can_auto_login() and (not last or (datetime.now() - last).total_seconds() > cooldown):
                     await self._attempt_form_login()
+                elif self._can_auto_login() and submits >= 3 and not getattr(self, "_login_alert_sent", False):
+                    self._login_alert_sent = True
+                    logger.error(
+                        "🛑 Auto-login paused after 3 failed submissions (30-min lockout protection cooldown). "
+                        "Verify SP_USERNAME/SP_PASSWORD in .env or complete login manually."
+                    )
+                    bm = getattr(self, "betting_manager", None)
+                    if bm is not None:
+                        try:
+                            self._spawn_background(bm.send_telegram_alert(
+                                "🛑 *[AUTO-LOGIN LOCKOUT PROTECTION]* 🛑\n\n"
+                                "• 3 automated login submissions did not clear the SportPesa login screen.\n"
+                                "• Retrying paused for 30 minutes to prevent account lockout.\n"
+                                "• Check `SP_USERNAME` / `SP_PASSWORD` in `.env` or complete login manually in the browser."
+                            ))
+                        except Exception:
+                            pass
+                elif not self._can_auto_login():
+                    now_dbg = asyncio.get_running_loop().time()
+                    if (now_dbg - getattr(self, "_last_login_prompt_time", 0.0)) > 10.0:
+                        reason_skip = (
+                            "SP_COOKIES_JSON is set (overrides form auto-login)"
+                            if os.getenv("SP_COOKIES_JSON")
+                            else "SP_USERNAME/SP_PASSWORD missing from environment/.env"
+                        )
+                        logger.info(f"ℹ️ Auto-login skipped: {reason_skip}.")
                 start = asyncio.get_running_loop().time()
                 now = start
                 if (now - getattr(self, "_last_login_prompt_time", 0.0)) > 10.0:
                     self._last_login_prompt_time = now
-                    logger.info("🔐 [MANUAL LOGIN DETECTED] Active login form/page detected. Timer paused — take your time typing your username & password.")
+                    logger.info("🔐 [LOGIN SCREEN DETECTED] Timer paused while waiting for authentication to complete.")
                 await asyncio.sleep(2)
                 continue
 
@@ -2698,6 +3086,8 @@ class AviatorScraper:
                         ):
                             ok = await self._graded_recovery(3, "http_410_host_document")
                             if ok:
+                                self._login_submits = 0
+                                self._login_alert_sent = False
                                 return True
                         await asyncio.sleep(30.0)
                         return False
@@ -2705,6 +3095,8 @@ class AviatorScraper:
                     if self._can_auto_login() and not self._recovery_in_progress and not self.round_active and not self._bet_busy():
                         ok = await self._graded_recovery(3, "http_410_document")
                         if ok:
+                            self._login_submits = 0
+                            self._login_alert_sent = False
                             return True
                     await asyncio.sleep(15.0)
                     return False
@@ -2714,6 +3106,8 @@ class AviatorScraper:
                     if self._can_auto_login() and not self._recovery_in_progress and not self.round_active and not self._bet_busy():
                         ok = await self._graded_recovery(3, "http_403_repeated")
                         if ok:
+                            self._login_submits = 0
+                            self._login_alert_sent = False
                             return True
                 pause = 60.0 if err_status == 429 else 120.0
                 logger.error(f"Server answered HTTP {err_status} for the game. Waiting {pause:.0f}s before recovery.")
@@ -2726,6 +3120,8 @@ class AviatorScraper:
                 if self._can_auto_login() and not self._recovery_in_progress and not self.round_active and not self._bet_busy():
                     ok = await self._graded_recovery(3, "http_410_repeated")
                     if ok:
+                        self._login_submits = 0
+                        self._login_alert_sent = False
                         return True
                 return False
 
@@ -2742,6 +3138,8 @@ class AviatorScraper:
                         if self._can_auto_login() and not self._recovery_in_progress and not self.round_active and not self._bet_busy():
                             ok = await self._graded_recovery(3, "challenge_page")
                             if ok:
+                                self._login_submits = 0
+                                self._login_alert_sent = False
                                 return True
                         return False
                 except Exception:
@@ -2800,6 +3198,8 @@ class AviatorScraper:
 
             if frame_ok and ws_ok:
                 logger.info("🚀 Game Engine handshakes completed successfully. System ready.")
+                self._login_submits = 0
+                self._login_alert_sent = False
                 return True
             elapsed = int(asyncio.get_running_loop().time() - start)
             if not frame_ok:
@@ -2813,6 +3213,8 @@ class AviatorScraper:
         return False
 
     async def _close_browser_resources(self):
+        self._intentional_page_close = True
+        self._browser_closed_event = True
         if self.page:
             try:
                 await self.page.close()
@@ -2835,9 +3237,12 @@ class AviatorScraper:
             self.playwright = None
 
         self.game_frame = None
+        self.ws_connected = False
         self._dom_callback_page = None
         self._ws_context_bound = False
         self._response_context_bound = False
+        self._close_context_bound = False
+        self._intentional_page_close = False
 
         await asyncio.sleep(0.2)
 
@@ -2869,63 +3274,159 @@ class AviatorScraper:
         task.add_done_callback(self._background_tasks.discard)
         return task
 
+    async def _fill_login_field(self, el, value: str, field_name: str) -> bool:
+        """Stealth-paced, React-safe input fill that verifies the committed DOM value (never logs secrets)."""
+        try:
+            await el.click(timeout=5000)
+        except Exception:
+            pass
+        try:
+            await el.fill("")
+        except Exception:
+            pass
+        try:
+            delay_ms = random.randint(45, 95) if CFG.get("rhythm_jitter_enabled", True) else 60
+            await el.type(value, delay=delay_ms)
+        except Exception as e:
+            logger.debug(f"Typing {field_name} note: {e}")
+
+        # Verify React controlled input actually accepted the value; fallback to fill() if dropped.
+        try:
+            if hasattr(el, "input_value"):
+                current = await el.input_value()
+                if current != value:
+                    logger.debug(f"{field_name} input value mismatch after typing; applying clean fill fallback.")
+                    await el.fill(value)
+                    current = await el.input_value()
+                return current == value
+        except Exception:
+            pass
+        return True
+
     async def _attempt_form_login(self) -> Optional[bool]:
-        """Tri-state login result: True=submitted, False=failed, None=no login form / skipped."""
-        username = os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER")
-        password = os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS")
+        """
+        Tri-state login result:
+          True  = submitted AND login screen cleared (verified authenticated transition)
+          False = form found and submitted/attempted but failed or remained on login screen
+          None  = no login form present / skipped (cooldown NOT started)
+        """
+        if os.getenv("SP_COOKIES_JSON"):
+            logger.info("ℹ️ SP_COOKIES_JSON is set. Skipping automated form login.")
+            return None
+
+        username = (os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER") or "").strip()
+        password = (os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS") or "").strip()
         if not username or not password:
             logger.info("ℹ️ No SP_USERNAME/SP_PASSWORD (or AVIATOR_SITE_USER/PASS) env vars set. Skipping automated form login.")
             return None
 
-        self._last_login_attempt = datetime.now()
-        logger.info("🔐 Attempting automated form login with credentials...")
-        try:
-            await asyncio.sleep(2.5)
+        if not self.page or self.page.is_closed():
+            return None
 
-            # Only click a modal/page login trigger if the credential inputs aren't already visible
-            # (prevents prematurely submitting an empty form on /login or the landing-page header bar).
-            pwd_already_visible = False
-            try:
-                existing_pwd = await self.page.query_selector('input[type="password"]')
-                pwd_already_visible = bool(existing_pwd and await existing_pwd.is_visible())
-            except Exception:
-                pass
+        user_selectors = [
+            '#user',
+            '[data-testid="login-form-phone-input"]',
+            'input[name="user"]',
+            'input[name="username"]',
+            'input[name="phone"]',
+            'input[placeholder*="Mobile" i]',
+            'input[placeholder*="Phone" i]',
+            'input[type="tel"]',
+            'input[type="text"]#username',
+            '#username',
+            '.login-username-input',
+            'input[id*="login"]',
+            'input[id*="username"]',
+        ]
+        pass_selectors = [
+            '#password',
+            '[data-testid="login-form-password-input"]',
+            'input[name="password"]',
+            'input[type="password"]',
+            'input[placeholder*="Password" i]',
+            '.login-password-input',
+            'input[id*="password"]',
+        ]
+        submit_selectors = [
+            '[data-testid="login-form-submit-button"]',
+            '#react-login > div > main > div > form > button',
+            'button[type="submit"]',
+            'input[type="submit"]',
+            'button.login-btn',
+            '.btn-login',
+            'button:has-text("Log in")',
+            'button:has-text("Login")',
+            'button:has-text("LOG IN")',
+            'button:has-text("Submit")',
+            '#login-submit-button',
+            '[data-testid="login-submit"]',
+        ]
 
-            if not pwd_already_visible:
-                login_trigger_selectors = [
-                    "button:has-text('Login')", "button:has-text('LOG IN')",
-                    "a:has-text('Login')", "a:has-text('LOG IN')",
-                    ".login-btn", ".btn-login", "#login-button", "[data-testid='login-button']"
-                ]
-                for selector in login_trigger_selectors:
-                    try:
-                        el = await self.page.query_selector(selector)
-                        if el and await el.is_visible():
-                            text = await el.inner_text()
-                            if text and any(x in text.upper() for x in ["SUBMIT", "ENTER"]):
-                                continue
-                            logger.info(f"Clicking login trigger to open credentials panel: {selector}")
-                            await self._act("el.click", lambda: el.click())
-                            await asyncio.sleep(1.5)
-                            break
-                    except Exception:
-                        pass
-
-            user_selectors = [
-                'input[name="username"]', 'input[name="phone"]', 'input[placeholder*="Mobile" i]',
-                'input[placeholder*="Phone" i]', 'input[type="tel"]', 'input[type="text"]#username',
-                '#username', '.login-username-input', 'input[id*="login"]', 'input[id*="username"]'
-            ]
-            user_input = None
-            for selector in user_selectors:
+        async def _find_visible(selectors):
+            for selector in selectors:
                 try:
                     el = await self.page.query_selector(selector)
                     if el and await el.is_visible():
-                        user_input = el
-                        logger.info(f"Found username input field via: {selector}")
-                        break
+                        return el, selector
                 except Exception:
                     pass
+            return None, ""
+
+        logger.info("🔐 Checking for active SportPesa login form...")
+        try:
+            # Wait briefly for React SPA (#react-login) to finish mounting inputs after Play click.
+            user_input = None
+            pass_input = None
+            user_sel = ""
+            pass_sel = ""
+            form_deadline = asyncio.get_running_loop().time() + 10.0
+            while asyncio.get_running_loop().time() < form_deadline:
+                # If already inside the game frame, stop waiting for login.
+                try:
+                    if any("spribegaming" in f.url for f in self.page.frames):
+                        return None
+                except Exception:
+                    pass
+                user_input, user_sel = await _find_visible(user_selectors)
+                pass_input, pass_sel = await _find_visible(pass_selectors)
+                if user_input and pass_input:
+                    break
+                await asyncio.sleep(0.5)
+
+            # Only click a modal/page login trigger if the credential inputs aren't already visible
+            # AND we are NOT on the Aviator landing page with a Play button (follow Play -> Login flow!).
+            pwd_already_visible = bool(pass_input)
+            if not pwd_already_visible:
+                play_btn_present = False
+                try:
+                    play_el = await self.page.query_selector(
+                        "button.aviator-play-btn, button[onclick*='openAviatorPlay'], button[aria-label='Play Aviator game']"
+                    )
+                    play_btn_present = bool(play_el and await play_el.is_visible())
+                except Exception:
+                    pass
+
+                if not play_btn_present:
+                    login_trigger_selectors = [
+                        "button:has-text('Log in')", "button:has-text('Login')", "button:has-text('LOG IN')",
+                        "a:has-text('Log in')", "a:has-text('Login')", "a:has-text('LOG IN')",
+                        ".login-btn", ".btn-login", "#login-button", "[data-testid='login-button']",
+                    ]
+                    for selector in login_trigger_selectors:
+                        try:
+                            el = await self.page.query_selector(selector)
+                            if el and await el.is_visible():
+                                text = (await el.inner_text()) or ""
+                                if any(x in text.upper() for x in ["SUBMIT", "ENTER"]):
+                                    continue
+                                logger.info(f"Clicking login trigger to open credentials panel: {selector}")
+                                await self._act("el.click", lambda: el.click())
+                                await asyncio.sleep(1.5)
+                                user_input, user_sel = await _find_visible(user_selectors)
+                                pass_input, pass_sel = await _find_visible(pass_selectors)
+                                break
+                        except Exception:
+                            pass
 
             if not user_input:
                 try:
@@ -2933,23 +3434,8 @@ class AviatorScraper:
                     for inp in inputs:
                         if await inp.is_visible():
                             user_input = inp
-                            logger.info("Fallback: Selected first visible text/tel input for username.")
+                            user_sel = "fallback:input[text/tel]"
                             break
-                except Exception:
-                    pass
-
-            pass_selectors = [
-                'input[name="password"]', 'input[type="password"]', 'input[placeholder*="Password"]',
-                'input[placeholder*="password"]', '#password', '.login-password-input', 'input[id*="password"]'
-            ]
-            pass_input = None
-            for selector in pass_selectors:
-                try:
-                    el = await self.page.query_selector(selector)
-                    if el and await el.is_visible():
-                        pass_input = el
-                        logger.info(f"Found password input field via: {selector}")
-                        break
                 except Exception:
                     pass
 
@@ -2959,68 +3445,92 @@ class AviatorScraper:
                     for inp in inputs:
                         if await inp.is_visible():
                             pass_input = inp
-                            logger.info("Fallback: Selected first visible password input.")
+                            pass_sel = "fallback:input[password]"
                             break
                 except Exception:
                     pass
 
             if not user_input or not pass_input:
-                logger.info("ℹ️ Could not find visible username/password inputs. Returning None (unverified session state).")
+                logger.info("ℹ️ Login form inputs not visible yet — NOT starting login cooldown.")
                 return None
 
-            await user_input.fill("")
-            await user_input.type(username, delay=60)
-            await asyncio.sleep(0.4)
-            
-            await pass_input.fill("")
-            await pass_input.type(password, delay=60)
-            await asyncio.sleep(0.4)
+            logger.info(f"Found login inputs (user={user_sel}, password={pass_sel}). Typing credentials with human pacing...")
+            await asyncio.sleep(random.uniform(0.6, 1.2) if CFG.get("rhythm_jitter_enabled", True) else 0.5)
 
-            submit_selectors = [
-                'button[type="submit"]', 'input[type="submit"]', 'button.login-btn', '.btn-login',
-                'button:has-text("Login")', 'button:has-text("LOG IN")', 'button:has-text("Submit")',
-                '#login-submit-button', '[data-testid="login-submit"]'
-            ]
-            submit_btn = None
-            for selector in submit_selectors:
-                try:
-                    el = await self.page.query_selector(selector)
-                    if el and await el.is_visible():
-                        submit_btn = el
-                        logger.info(f"Found submit login button via: {selector}")
-                        break
-                except Exception:
-                    pass
+            user_ok = await self._fill_login_field(user_input, username, "phone/username")
+            await asyncio.sleep(random.uniform(0.4, 0.9) if CFG.get("rhythm_jitter_enabled", True) else 0.4)
+            pass_ok = await self._fill_login_field(pass_input, password, "password")
+            await asyncio.sleep(random.uniform(0.4, 0.8) if CFG.get("rhythm_jitter_enabled", True) else 0.4)
 
+            if not user_ok or not pass_ok:
+                logger.warning(f"⚠️ Login input verification incomplete (user_ok={user_ok}, pass_ok={pass_ok}). Aborting submit to avoid failed attempt.")
+                return False
+
+            submit_btn, submit_sel = await _find_visible(submit_selectors)
             if not submit_btn:
                 try:
                     buttons = await self.page.query_selector_all('button')
                     for btn in buttons:
-                        text = await btn.inner_text()
-                        if text and any(x in text.upper() for x in ["LOG IN", "LOGIN", "SUBMIT", "ENTER"]):
+                        text = (await btn.inner_text()) or ""
+                        if any(x in text.upper() for x in ["LOG IN", "LOGIN", "SUBMIT", "ENTER"]):
                             if await btn.is_visible():
                                 submit_btn = btn
-                                logger.info(f"Fallback: Selected button containing text '{text}' for login submit.")
+                                submit_sel = f"fallback:button('{text.strip()}')"
                                 break
                 except Exception:
                     pass
 
-            if submit_btn:
-                await self._act("submit_btn.click", lambda: submit_btn.click())
-                logger.info("🚀 Login details submitted. Waiting 6 seconds for routing and authentication checks...")
-                await asyncio.sleep(6)
-                return True
-            else:
+            if not submit_btn:
                 logger.error("❌ Login fields were filled but failed to identify the login submit button.")
                 return False
+
+            try:
+                is_enabled = getattr(submit_btn, "is_enabled", None)
+                if callable(is_enabled) and not await is_enabled():
+                    logger.warning("⚠️ Login submit button is currently disabled; skipping click this cycle.")
+                    return False
+            except Exception:
+                pass
+
+            # Start lockout-protection cooldown ONLY when credentials are actually submitted.
+            self._last_login_attempt = datetime.now()
+            self._login_submits = int(getattr(self, "_login_submits", 0) or 0) + 1
+            logger.info(
+                f"🚀 Submitting login form via '{submit_sel}' (attempt #{self._login_submits}/3 before 30m backoff)..."
+            )
+            await self._act("submit_btn.click", lambda: submit_btn.click())
+
+            # Confirm login outcome: wait up to 15s for login form to disappear / game frame to appear.
+            confirm_deadline = asyncio.get_running_loop().time() + 15.0
+            while asyncio.get_running_loop().time() < confirm_deadline:
+                await asyncio.sleep(1.0)
+                if not await self._is_login_in_progress():
+                    logger.info("✅ Login form cleared — authentication transition confirmed.")
+                    self._login_submits = 0
+                    self._login_alert_sent = False
+                    return True
+                try:
+                    if any("spribegaming" in f.url for f in self.page.frames):
+                        logger.info("✅ Aviator game frame detected — login succeeded.")
+                        self._login_submits = 0
+                        self._login_alert_sent = False
+                        return True
+                except Exception:
+                    pass
+
+            logger.warning(
+                f"⚠️ Login form remained visible 15s after submit (attempt #{self._login_submits}). "
+                "Will respect cooldown before retrying."
+            )
+            return False
 
         except Exception as e:
             logger.error(f"❌ Automated form login execution failed: {e}")
             return False
 
     def _can_auto_login(self) -> bool:
-        user = os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER")
-        password = os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS")
+        user = (os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER") or "").strip()
+        password = (os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS") or "").strip()
         # SP_COOKIES_JSON would put the old cookies straight back
         return bool(user and password and not os.getenv("SP_COOKIES_JSON"))
 
@@ -3329,17 +3839,9 @@ class AviatorScraper:
                 logger.error(f"❌ Failed to parse/inject SP_COOKIES_JSON: {e}")
 
         # Reuse the default tab created by launch_persistent_context to avoid an orphaned about:blank tab.
+        self._browser_closed_event = False
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
-        if not self._ws_context_bound:
-            try:
-                self.context.on("websocket", self._on_bluebox_ws)
-                self._ws_context_bound = True
-            except Exception:
-                pass
-        self.page.on("websocket",       self._on_bluebox_ws)
-        self.page.on("framenavigated",  self._on_frame_navigated)
-        if not self._response_context_bound:
-            self.page.on("response", self._log_bad_response)
+        self._bind_browser_events()
 
         # Sync stored fingerprint metadata to real native browser properties when not spoofing,
         # so self-check / drift-check never raise false mismatches against native Chrome.
@@ -3399,40 +3901,45 @@ class AviatorScraper:
             return False
 
         has_credentials = bool(
-            (os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER"))
-            and (os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS"))
+            (os.getenv("SP_USERNAME") or os.getenv("AVIATOR_SITE_USER") or "").strip()
+            and (os.getenv("SP_PASSWORD") or os.getenv("AVIATOR_SITE_PASS") or "").strip()
         )
-        if not cookies_env and has_credentials:
-            login_state = await self._attempt_form_login()
-            if login_state is False:
-                logger.warning("⚠️ Automated form login did not complete; waiting for manual login or authenticated session.")
-
-        if not cookies_env and not has_credentials:
+        # Follow the exact SportPesa site flow:
+        #   1) On Aviator landing page, click PLAY first (openAviatorPlay()).
+        #      - If cookies are valid, Play opens /casino/game/200 directly.
+        #      - If logged out (e.g. RESET_BROWSER_PROFILE=true or cookies rejected),
+        #        Play opens the #react-login form.
+        #   2) ONLY AFTER the login form appears, fill credentials and submit.
+        if not cookies_env:
             try:
-                # On SportPesa's Aviator landing page, click PLAY first so openAviatorPlay() either
-                # launches /casino/game/200 directly (if logged in) or routes cleanly to /login.
-                play_btn = await self.page.query_selector(
-                    "#aviator-landing-page > section > div > nav > button.btn.btn-outlined.btn-large.aviator-play-btn, "
-                    "button.aviator-play-btn, button[onclick*='openAviatorPlay'], button[aria-label='Play Aviator game']"
-                )
-                if play_btn and await play_btn.is_visible():
-                    logger.info("🎮 Detected Aviator PLAY button on landing page. Clicking to open login or game...")
-                    self._last_play_click_time = asyncio.get_running_loop().time()
-                    await self._act("play_btn.click", lambda: play_btn.click(timeout=5000))
-                else:
-                    pwd_el = await self.page.query_selector('input[type="password"]')
-                    if not (pwd_el and await pwd_el.is_visible()):
-                        login_btn = await self.page.query_selector("button:has-text('Login'), button:has-text('LOG IN'), a:has-text('Login'), a:has-text('LOG IN'), .btn-login, .login-btn")
+                if not await self._is_login_in_progress():
+                    play_btn = await self.page.query_selector(
+                        "#aviator-landing-page > section > div > nav > button.btn.btn-outlined.btn-large.aviator-play-btn, "
+                        "button.aviator-play-btn, button[onclick*='openAviatorPlay'], button[aria-label='Play Aviator game']"
+                    )
+                    if play_btn and await play_btn.is_visible():
+                        logger.info("🎮 Following site flow: clicking Aviator PLAY button first (launches game if logged in, or opens login page if logged out)...")
+                        self._last_play_click_time = asyncio.get_running_loop().time()
+                        await self._act("play_btn.click", lambda: play_btn.click(timeout=5000))
+                        # Give SportPesa SPA a moment to route either to /casino/game/200 or #react-login.
+                        await asyncio.sleep(2.5)
+                    elif not has_credentials:
+                        login_btn = await self.page.query_selector("button:has-text('Log in'), button:has-text('Login'), button:has-text('LOG IN'), a:has-text('Login'), a:has-text('LOG IN'), .btn-login, .login-btn")
                         if login_btn and await login_btn.is_visible():
                             logger.info("🔐 Detected SportPesa Login button. Clicking to open the login form for you...")
                             await self._act("login_btn.click", lambda: login_btn.click())
-            except Exception:
-                pass
+            except Exception as flow_err:
+                logger.debug(f"Initial Play-first flow note: {flow_err}")
 
-            if not is_headless and fresh:
-                logger.info("🔐 [LOCAL RUN] If session is not authenticated, please log in in the opened browser. Waiting for Aviator game frame...")
-            elif is_headless:
-                logger.warning("⚠️ Running in headless mode without credentials/cookies. Make sure persistent profile is pre-authenticated!")
+            if has_credentials and await self._is_login_in_progress():
+                login_state = await self._attempt_form_login()
+                if login_state is False:
+                    logger.warning("⚠️ Automated form login did not clear the login screen; _ensure_game_ready will retry within lockout-safe limits.")
+            elif not has_credentials:
+                if not is_headless and fresh:
+                    logger.info("🔐 [LOCAL RUN] If session is not authenticated, please log in in the opened browser. Waiting for Aviator game frame...")
+                elif is_headless:
+                    logger.warning("⚠️ Running in headless mode without credentials/cookies. Make sure persistent profile is pre-authenticated!")
 
         init_timeout = float(CFG.get("game_load_timeout", 300.0)) if not is_headless else max(60.0, float(CFG.get("game_load_timeout", 300.0)))
         ready = await self._ensure_game_ready(timeout=init_timeout)
