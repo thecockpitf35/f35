@@ -534,6 +534,8 @@ class RealTimeNeuralOptimizer:
         self.feature_stds = [1.0] * input_dim
         self.n_samples_seen = 0
         self.schema_dim = int(input_dim)
+        if self.threshold_heads is not None:
+            self.threshold_heads.ensure_dim(int(input_dim))
         logger.info(
             f"🧠 [NRO] Initialized MLP input_dim={input_dim} schema={self.schema_version}"
         )
@@ -543,6 +545,9 @@ class RealTimeNeuralOptimizer:
         dim = len(features)
         if self.schema_dim is None:
             self.schema_dim = dim
+            # Heads restored from disk before the schema locked may have another width
+            if self.threshold_heads is not None:
+                self.threshold_heads.ensure_dim(dim)
             self.feature_manifest = build_feature_manifest(
                 prefix_names=self.prefix_feature_names,
                 dampen_calendar=bool(getattr(self, "dampen_calendar_features", True)),

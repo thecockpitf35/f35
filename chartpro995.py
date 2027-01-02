@@ -4011,6 +4011,9 @@ class AGMEngine:
                 self.last_prediction["riskable_balance"] = prot_info["riskable_balance"]
                 if riskable_bal < float(getattr(self, "bare_min_balance", 100.0)):
                     self.active_bet_sequence = False
+                    self.active_seq_actual_start_stake = 0.0
+                    self.active_seq_last_stake = 0.0
+                    self.active_seq_drawdown = 0.0
                     self.last_signal = "WAIT"
                     self.last_reason = (
                         f"🛡️ [Principal Shield & 24h Retention] Riskable equity {riskable_bal:.2f} KES "
@@ -4035,6 +4038,9 @@ class AGMEngine:
 
             if start_stake < stake_floor or eff_M < 1:
                 self.active_bet_sequence = False
+                self.active_seq_actual_start_stake = 0.0
+                self.active_seq_last_stake = 0.0
+                self.active_seq_drawdown = 0.0
                 self.last_signal = "WAIT"
                 self.last_reason = f"🛑 [Solvency/Stop-Loss Guard] Cannot place bet: {intel_reason}"
                 return self.last_signal, 0.0, self.last_reason
@@ -4057,6 +4063,9 @@ class AGMEngine:
                         intel_reason = f"{intel_reason} | T2UnitFloor→{floor_u:.0f}"
                     elif float(start_stake) < floor_u - 1e-9:
                         self.active_bet_sequence = False
+                        self.active_seq_actual_start_stake = 0.0
+                        self.active_seq_last_stake = 0.0
+                        self.active_seq_drawdown = 0.0
                         self.last_signal = "WAIT"
                         self.last_reason = (
                             f"[R1 T2 gate] unit {start_stake:.2f} < floor {floor_u:.0f} and "
@@ -4123,6 +4132,9 @@ class AGMEngine:
                         )
                     if not c_ok:
                         self.active_bet_sequence = False
+                        self.active_seq_actual_start_stake = 0.0
+                        self.active_seq_last_stake = 0.0
+                        self.active_seq_drawdown = 0.0
                         self.last_signal = "WAIT"
                         self.last_reason = f"🛑 [Upfront Contract Lock] {c_msg} (T={self.current_T}, M={eff_M_lock}, u={final_stake:.2f})"
                         return self.last_signal, 0.0, self.last_reason

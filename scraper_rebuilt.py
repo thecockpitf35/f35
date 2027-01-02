@@ -741,6 +741,7 @@ class AviatorScraper:
         self._current_round_id   = 0
         self._active_round_id    = 0
         self._current_server_round_id = ""
+        self._counter_resume_at = 0.0
         self._last_dispatched_mult: Optional[float] = None
         self._last_dispatched_time: Optional[datetime] = None
         self._last_dispatched_server_round_id = ""

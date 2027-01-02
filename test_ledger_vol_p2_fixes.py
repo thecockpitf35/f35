@@ -565,5 +565,138 @@ class TestNoLossLadderAndInjectedDoubling(unittest.TestCase):
         self.assertIn("doubling_stake = max(base_double, injected_double)", src)
 
 
+class TestRepoPatchIntegrations(unittest.TestCase):
+    def test_telegram_sanitizer_strips_backslashes_before_quotes(self):
+        from typing import Any
+        ns = {"Any": Any}
+        rej = _load_function_from_file("betting_manager.py", "_telegram_token_rejection_reason", ns)
+        ns["_telegram_token_rejection_reason"] = rej
+        san_tok = _load_function_from_file("betting_manager.py", "_sanitize_telegram_token", ns)
+        san_cid = _load_function_from_file("betting_manager.py", "_sanitize_telegram_chat_id", ns)
+        raw_tok = r'\"123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ\"'
+        raw_cid = r"\"-100987654321\""
+        self.assertEqual(rej(raw_tok), "")
+        self.assertEqual(san_tok(raw_tok), "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        self.assertEqual(san_cid(raw_cid), "-100987654321")
+
+    def test_scraper_can_poll_counters_respects_settle_window(self):
+        import time
+        fn = _load_method_from_file("scraper_rebuilt.py", "AviatorScraper", "_can_poll_counters", {"time": time})
+        obj = SimpleNamespace(round_active=False, _counter_resume_at=time.monotonic() + 10.0)
+        self.assertFalse(fn(obj))
+        obj.round_active = True
+        self.assertTrue(fn(obj))
+        obj.round_active = False
+        obj._counter_resume_at = time.monotonic() - 1.0
+        self.assertTrue(fn(obj))
+
+    def test_turbo_sequence_lifecycle_and_guardian_override_standalone(self):
+        import os
+        import tempfile
+        from turbo_engine import TurboEngine, parse_turbo_args
+
+        with tempfile.TemporaryDirectory() as tmp:
+            te = TurboEngine({}, state_path=os.path.join(tmp, "turbo.json"))
+            req, err = parse_turbo_args(["rounds=20", "stake=5", "sl=50"])
+            self.assertIsNone(err)
+            self.assertFalse(req.guardian_override)
+            ok, veto, win = te.activate(req, balance=50000)
+            self.assertTrue(ok, veto.reasons)
+            self.assertFalse(win.guardian_override)
+
+            # Simulate minimal engine matching AGMEngine.settle behavior
+            eng = SimpleNamespace(
+                active_bet_sequence=False,
+                active_seq_is_x12=False,
+                martingale_step=0,
+                martingale_start_stake=0.0,
+                active_seq_actual_start_stake=0.0,
+                active_seq_last_stake=0.0,
+                active_seq_drawdown=0.0,
+                active_seq_target_profit=1.0,
+                active_seq_target_mult=2.0,
+                active_seq_T=5,
+                active_seq_M=11,
+                current_M=11,
+                active_seq_locked_cap=0.0,
+            )
+            bm = SimpleNamespace(engine=eng, turbo_engine=te, _turbo_seq_open=False)
+            open_seq = _load_method_from_file("betting_manager.py", "BettingManager", "_open_turbo_sequence", {})
+            drop_seq = _load_method_from_file("betting_manager.py", "BettingManager", "_drop_engine_sequence", {})
+            rel_seq = _load_method_from_file("betting_manager.py", "BettingManager", "_release_turbo_sequence", {})
+            bm._drop_engine_sequence = lambda: drop_seq(bm)
+
+            placed = []
+            for r in range(1, 7):
+                sig, stk, _, owns, _ = te.evaluate_signal(
+                    "WAIT", 0.0, "", current_streak=9, balance=50000,
+                    active_seq=eng.active_bet_sequence and eng.martingale_step > 0,
+                    martingale_step=eng.martingale_step,
+                )
+                if sig != "BET":
+                    break
+                self.assertTrue(owns)
+                open_seq(bm, stk)
+                self.assertTrue(eng.active_bet_sequence)
+                self.assertTrue(bm._turbo_seq_open)
+                # Loss updates drawdown, last_stake, and martingale_step
+                eng.active_seq_drawdown += stk
+                eng.active_seq_last_stake = stk
+                eng.martingale_step += 1
+                te.record_bet_settlement(won=False, actual_stake=stk, pnl_delta=-stk, primary_seq_active=eng.active_bet_sequence)
+                placed.append(stk)
+
+            # sl=50 blocks step 4 (40) since -35 - 40 = -75 < -50
+            self.assertEqual(placed, [5.0, 10.0, 20.0])
+            self.assertIsNone(te.active_window)
+            self.assertTrue(rel_seq(bm))
+            self.assertFalse(eng.active_bet_sequence)
+            self.assertEqual(eng.active_seq_last_stake, 0.0)
+            self.assertEqual(eng.active_seq_drawdown, 0.0)
+
+    def test_nro_threshold_heads_ensure_dim_wired(self):
+        from threshold_heads import NestedThresholdHeads
+        src = open("neural_optimizer.py", "r", encoding="utf-8").read()
+        self.assertGreaterEqual(src.count("self.threshold_heads.ensure_dim("), 2)
+        heads = NestedThresholdHeads(dim=284)
+        heads.ensure_dim(128)
+        self.assertEqual(heads.dim, 128)
+        self.assertEqual(len(heads.heads[2.0].w), 128)
+
+    def test_guardian_wiring_and_halt_reset_source_guards(self):
+        bm_src = open("betting_manager.py", "r", encoding="utf-8").read()
+        cp_src = open("chartpro995.py", "r", encoding="utf-8").read()
+        self.assertGreaterEqual(bm_src.count("self.engine.feed_guardian = True"), 2)
+        self.assertIn("self.sec_recovery_step = 0", bm_src)
+        self.assertIn("self.sec_recovery_cum_loss = 0.0", bm_src)
+        self.assertIn('"_turbo_seq_open": bool(getattr(self, "_turbo_seq_open", False))', bm_src)
+        self.assertIn('"active_seq_target_mult": float(getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0)', bm_src)
+        self.assertIn("def _feed_guardian(", cp_src)
+        self.assertIn("for past_crash in crashes[-600:]:", cp_src)
+
+    def test_turbo_isolated_from_injector_and_clear_locks_resets_sequence(self):
+        import os
+        import tempfile
+        from turbo_engine import TurboEngine, parse_turbo_args
+
+        bm_src = open("betting_manager.py", "r", encoding="utf-8").read()
+        self.assertGreaterEqual(bm_src.count('not bool(getattr(self, "_turbo_owns_p1", False))'), 2)
+        self.assertIn("self._apply_turbo_close_policy(_t_closed)\n                        self._release_turbo_sequence()", bm_src)
+        clear_idx = bm_src.index('elif command == "/clear_locks":')
+        clear_blk = bm_src[clear_idx:clear_idx + 1200]
+        self.assertIn("self.engine.active_seq_last_stake = 0.0", clear_blk)
+        self.assertIn("self.engine.active_seq_drawdown = 0.0", clear_blk)
+        self.assertIn("self._turbo_seq_open = False", clear_blk)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            te = TurboEngine({}, state_path=os.path.join(tmp, "turbo.json"))
+            req, err = parse_turbo_args(["rounds=10", "stake=5", "guardian=override"])
+            self.assertIsNone(err)
+            ok, _, _ = te.activate(req, balance=50000)
+            self.assertTrue(ok)
+            status_txt = te.format_status_message()
+            self.assertIn("Guardian: `OVERRIDE`", status_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

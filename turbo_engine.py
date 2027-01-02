@@ -1257,7 +1257,8 @@ class TurboEngine:
                 f"• Remaining: `{aw['remaining_rounds']}/{aw['max_rounds']}` rounds | `{w_rem}` wins | `{aw['remaining_ttl_sec']:.0f}s` TTL",
                 f"• PnL: `{aw['window_pnl']:+.2f} KES` | SL: `-{aw['stop_loss']:.2f}` | TP: `{aw['profit_target'] if aw['profit_target'] is not None else 'none'}`",
                 f"• Ruin Gate: `P_seq={vs.get('p_seq_bust', 0)*100:.3f}%` | `P_win={vs.get('p_window_ruin', 0)*100:.3f}%` | Ladder: `{vs.get('ladder_cost', 0):,.0f} KES`",
-                f"• Close Policy: `{aw['close_policy']}`" + (f" | Pending: `{aw['pending_close_reason']}`" if aw.get("pending_close_reason") else ""),
+                f"• Close Policy: `{aw['close_policy']}` | Guardian: `{'OVERRIDE' if aw.get('guardian_override') else 'RESPECT'}`"
+                + (f" | Pending: `{aw['pending_close_reason']}`" if aw.get("pending_close_reason") else ""),
             ])
         elif lc:
             lines.extend([
@@ -1268,7 +1269,7 @@ class TurboEngine:
             ])
         lines.extend([
             "",
-            "*Commands:* `/turbo_on rounds=<N> stake=<S>` | `/turbo_on wins=<W> stake=<S>` | `/turbo_check ...` | `/turbo_abort` | `/turbo_config` | `/turbo_history`",
+            "*Commands:* `/turbo_on rounds=<N> stake=<S> [guardian=respect|override]` | `/turbo_on wins=<W> stake=<S>` | `/turbo_check ...` | `/turbo_abort` | `/turbo_config` | `/turbo_history`",
         ])
         return "\n".join(lines)
 

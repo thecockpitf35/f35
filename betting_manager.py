@@ -463,7 +463,7 @@ def _telegram_token_rejection_reason(raw: Any) -> str:
     """Return a non-secret explanation if a token is malformed, or '' if empty/valid."""
     if raw is None:
         return ""
-    tok = str(raw).strip().strip('"').strip("'").replace("\\", "").strip()
+    tok = str(raw).replace("\\", "").strip().strip('"').strip("'").strip()
     if not tok:
         return ""
     if tok.lower() in ("dummy", "placeholder", "none", "null", "your_bot_token", "changeme"):
@@ -482,7 +482,7 @@ def _sanitize_telegram_token(raw: Any) -> str:
     """Cleanly validate and normalize a Telegram Bot API token (<bot_id>:<secret>)."""
     if raw is None:
         return ""
-    tok = str(raw).strip().strip('"').strip("'").replace("\\", "").strip()
+    tok = str(raw).replace("\\", "").strip().strip('"').strip("'").strip()
     if _telegram_token_rejection_reason(tok):
         return ""
     return tok
@@ -491,7 +491,7 @@ def _sanitize_telegram_token(raw: Any) -> str:
 def _sanitize_telegram_chat_id(raw: Any) -> str:
     if raw is None:
         return ""
-    cid = str(raw).strip().strip('"').strip("'").replace("\\", "").strip()
+    cid = str(raw).replace("\\", "").strip().strip('"').strip("'").strip()
     if not cid or cid.lower() in ("12345", "0", "dummy", "placeholder", "none", "null", "your_chat_id"):
         return ""
     return cid
@@ -2829,6 +2829,8 @@ class BettingManager:
                     "active_seq_actual_start_stake": float(getattr(self.engine, "active_seq_actual_start_stake", 0.0) or 0.0),
                     "active_seq_last_stake": float(getattr(self.engine, "active_seq_last_stake", 0.0) or 0.0),
                     "active_seq_drawdown": float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0),
+                    "active_seq_target_mult": float(getattr(self.engine, "active_seq_target_mult", 2.0) or 2.0),
+                    "_turbo_seq_open": bool(getattr(self, "_turbo_seq_open", False)),
                     "active_bet_sequence": bool(self.engine.active_bet_sequence),
                     "profit": float(self.engine.profit),
                     "session_active": bool(getattr(self.engine, "session_active", True)),
@@ -3071,6 +3073,10 @@ class BettingManager:
                     self.engine.active_seq_last_stake = float(strat["active_seq_last_stake"] or 0.0)
                 if "active_seq_drawdown" in strat:
                     self.engine.active_seq_drawdown = float(strat["active_seq_drawdown"] or 0.0)
+                if "active_seq_target_mult" in strat:
+                    self.engine.active_seq_target_mult = float(strat["active_seq_target_mult"] or 2.0)
+                if "_turbo_seq_open" in strat:
+                    self._turbo_seq_open = bool(strat["_turbo_seq_open"])
                 
                 # Recover secondary panel state
                 if "sec_state" in strat:
@@ -9863,6 +9869,7 @@ class BettingManager:
                     )
                     if _t_closed:
                         self._apply_turbo_close_policy(_t_closed)
+                        self._release_turbo_sequence()
                         try:
                             await self.send_telegram_alert(
                                 self._format_turbo_close_alert(_t_closed),
@@ -12720,7 +12727,11 @@ class BettingManager:
         inj_amount = Decimal("0")
         inj_preview = None
         avail_bal: Optional[float] = None
-        if primary_action == "BET" and getattr(self, "injector", None) is not None:
+        if (
+            primary_action == "BET"
+            and getattr(self, "injector", None) is not None
+            and not bool(getattr(self, "_turbo_owns_p1", False))
+        ):
             # Ensure injector sequence is armed whenever P1 is in an active martingale
             try:
                 if (
@@ -12964,6 +12975,7 @@ class BettingManager:
                 and primary_action == "BET"
                 and primary_stake > 0
                 and float(inj_amount or 0) <= 0
+                and not bool(getattr(self, "_turbo_owns_p1", False))
                 and bool(getattr(self.engine, "active_bet_sequence", False) or self.engine.martingale_step > 0)
             ):
                 _trig = self.compute_intelligent_injection_trigger(
@@ -18662,7 +18674,12 @@ class BettingManager:
                 self.engine.session_active = True
                 self.engine.profit = 0.0
                 self.engine.martingale_step = 0
+                self.engine.martingale_start_stake = 0.0
+                self.engine.active_seq_actual_start_stake = 0.0
+                self.engine.active_seq_last_stake = 0.0
+                self.engine.active_seq_drawdown = 0.0
                 self.engine.active_bet_sequence = False
+                self._turbo_seq_open = False
                 self.auto_bet_enabled = True
                 if "bot" in self.config:
                     self.config["bot"]["auto_bet"] = True
