@@ -1806,6 +1806,7 @@ class CapitalProtectionLedger:
         promote_expired_to_permanent: bool = True,
         require_positive_session_pnl: bool = False,
         p2_promoted: bool = True,
+        max_step_lock_fraction_of_win: float = 0.25,
     ):
         self._lock = threading.RLock()
         self.initial_principal = max(0.0, float(initial_principal or 0.0))
@@ -1821,6 +1822,7 @@ class CapitalProtectionLedger:
         self.p2_promoted = bool(p2_promoted)
         self.vault_frac = max(0.0, min(1.0, float(vault_frac)))
         self.p2_frac = max(0.0, min(1.0, float(p2_frac)))
+        self.max_step_lock_fraction_of_win = max(0.0, min(1.0, float(max_step_lock_fraction_of_win)))
 
         self.principal_shield_active: bool = False
         self.full_breakeven_shield_active: bool = False
@@ -1882,6 +1884,9 @@ class CapitalProtectionLedger:
             elif net_cycle > 0.0 and not session_ok:
                 self.deficit_skims_blocked_count += 1
 
+            # Snapshot prior combined floor before rolling 24h update so total lock increase per win stays bounded
+            _prev_total_floor = self.ring_fenced_principal + self.rolling_24h_floor
+
             # 1. True Rolling-24h Equity Curve & Permanent Realized Gain Retention
             if self.retention_enabled:
                 cutoff = now_t - self.window_sec
@@ -1920,14 +1925,18 @@ class CapitalProtectionLedger:
                     peak_24h_curve > 0.0 and win_pnl < self.rolling_24h_window_floor
                 )
 
-            # 2. Break-Even (2.0x) + Progressive Tiered Principal Shield
+            # 2. Break-Even (2.0x) + Progressive Tiered Principal Shield (smooth per-win ramp)
             if self.shield_enabled and self.initial_principal > 0.0:
                 needed_full_gain = self.initial_principal * (self.shield_trigger_mult - 1.0)
                 if self.cumulative_realized_pnl >= needed_full_gain or self.full_breakeven_shield_active:
                     self.full_breakeven_shield_active = True
                     self.principal_shield_active = True
                     self.shield_tier = "TIER_5_FULL_BREAKEVEN_2X"
-                    self.ring_fenced_principal = self.initial_principal
+                    desired_full = self.initial_principal
+                    if self.max_step_lock_fraction_of_win > 0.0 and self.ring_fenced_principal < desired_full:
+                        step_cap = max(0.0, net_cycle) * self.max_step_lock_fraction_of_win
+                        desired_full = min(desired_full, round(self.ring_fenced_principal + step_cap, 2))
+                    self.ring_fenced_principal = max(self.ring_fenced_principal, desired_full)
                 elif self.shield_tiers_enabled and self.cumulative_realized_peak > 0.0:
                     gain_ratio = self.cumulative_realized_peak / self.initial_principal
                     target_frac = 0.0
@@ -1945,8 +1954,22 @@ class CapitalProtectionLedger:
                                 cur_eq - self.min_working_runway_kes - self.rolling_24h_floor,
                             )
                             desired_lock = round(min(desired_lock, safe_headroom), 2)
+                        # Cap single-cycle floor increase to a fraction of positive net cycle win
+                        # so crossing a tier (e.g. +2.5% -> 15% of principal) never causes a ~3,000 KES cliff.
                         if desired_lock > self.ring_fenced_principal:
-                            self.ring_fenced_principal = desired_lock
+                            if net_cycle > 0.0:
+                                step_cap = round(net_cycle * self.max_step_lock_fraction_of_win, 2)
+                                if self.max_step_lock_fraction_of_win > 0.0:
+                                    desired_lock = round(
+                                        min(desired_lock, self.ring_fenced_principal + step_cap), 2
+                                    )
+                                # Keep combined locked increase (ring-fenced + rolling_24h_floor) <= 90% of win
+                                # so riskable_balance always rises smoothly on net wins.
+                                max_combined = _prev_total_floor + max(0.0, round(net_cycle * 0.90, 2))
+                                max_ring_allowed = round(max(self.ring_fenced_principal, max_combined - self.rolling_24h_floor), 2)
+                                desired_lock = round(min(desired_lock, max_ring_allowed), 2)
+                                if desired_lock > self.ring_fenced_principal:
+                                    self.ring_fenced_principal = desired_lock
                         if self.ring_fenced_principal > 0.0:
                             self.principal_shield_active = True
                             self.shield_tier = tier_name

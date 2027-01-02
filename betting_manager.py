@@ -12,6 +12,7 @@ import sys
 import json
 import csv
 import time
+import hashlib
 import urllib.request
 import urllib.parse
 import re
@@ -976,6 +977,9 @@ class BettingManager:
         # Log-audit Dec 2026: allow depth 1–2 (bet1 + optional one compound after win)
         self.p2_fixed_depth = max(1, min(2, self.p2_fixed_depth))
         self.p2_allow_compound_after_win = bool(p2c.get("allow_compound_after_win", True))
+        self.p2_compound_intel_entry_enabled = bool(p2c.get("intel_entry_enabled", True))
+        self.p2_compound_max_wait_rounds = max(1, int(p2c.get("intel_entry_max_wait_rounds", 6) or 6))
+        self.p2_compound_intel_min_hit_rate = float(p2c.get("intel_entry_min_hit_rate", 0.50) or 0.50)
         self.p2_waiting_timeout_rounds = int(p2c.get("waiting_timeout_rounds", 12) or 12)
         self.p2_unit_cap_frac = float(p2c.get("p2_unit_cap_fraction_of_p1", 0.50) or 0.50)
         self.p2_unit_max = float(p2c.get("p2_unit_max", 5.0) or 5.0)
@@ -983,11 +987,14 @@ class BettingManager:
         self.near_t_min_pending_units = float(p2r.get("near_t_min_pending_units", 2.0) or 2.0)
         self.max_absorb_frac_unit = float(p2r.get("max_absorb_fraction_of_unit", 0.50) or 0.50)
         self.max_absorb_frac_step0 = float(p2r.get("max_absorb_fraction_step0", 0.50) or 0.50)
-        # P2 Bet-1 bounded martingale recovery (funded/gated by P1 resources)
+        # P2 Bet-1 bounded martingale recovery: max_depth=5 recovery steps => 6 total steps (Bet-1 + 5 recovery)
         self.p2_bet1_martingale_enabled = bool(p2r.get("bet1_martingale_enabled", True))
-        self.p2_bet1_martingale_max_depth = max(0, min(4, int(p2r.get("bet1_martingale_max_depth", 2) or 0)))
-        self.p2_bet1_martingale_max_stake_mult = max(1.0, float(p2r.get("bet1_martingale_max_stake_mult", 4.0) or 4.0))
+        self.p2_bet1_martingale_max_depth = max(0, min(5, int(p2r.get("bet1_martingale_max_depth", 5) or 0)))
+        self.p2_bet1_martingale_max_stake_mult = max(1.0, float(p2r.get("bet1_martingale_max_stake_mult", 32.0) or 32.0))
         self.p2_bet1_martingale_cooldown_rounds = max(0, int(p2r.get("bet1_martingale_cooldown_rounds", 1) or 0))
+        self.p2_pause_on_stop_until_recovered = bool(p2r.get("pause_on_stop_until_recovered", True))
+        self.p2_reactivate_recovery_fraction = max(0.1, min(1.0, float(p2r.get("reactivate_recovery_fraction", 1.0) or 1.0)))
+        self.p2_double_cap_reserve_enabled = bool(p2r.get("double_cap_reserve_enabled", True))
         self._sec_last_chain_round = 0
         self._sec_loss_lock_until_round = 0
         self.sec_require_primary_idle = bool(control_cfg.get("sec_require_primary_idle", False))
@@ -1100,6 +1107,12 @@ class BettingManager:
         self._p1_bet_active = False
         self._p2_bet_active = False
         self._round_in_progress = False
+        self._recovery_rejoin: Optional[Dict[str, Any]] = None
+        self._rejoin_pending_after_settlement = False
+        self._rejoin_pending_reason = ""
+        self._rejoin_insolvent_alerted = False
+        self._rejoin_restart_alert_pending = False
+        self.rejoin_on_restart = bool(((self.config.get("recovery") or {}) if isinstance(self.config.get("recovery"), dict) else {}).get("rejoin_on_restart", True))
         self.config["bot"]["dry_run_balance"] = self.dry_run_balance
 
         # Capital, Balance & Equity Telemetry Tracking
@@ -1274,6 +1287,14 @@ class BettingManager:
         self.sec_recovery_active_on_bet = False
         self.sec_compounding_postponed = False
         self._p2_pending_chain_profit = 0.0
+        self._p2_compound_wait_rounds = 0
+        self.p2_own_reserve = 0.0
+        self.p2_starting_cap = 0.0
+        self.p2_cumulative_net_profit = 0.0
+        self.p2_double_cap_milestones = 0
+        self.p2_paused_for_p1_recovery = False
+        self.p2_pause_debt_remaining = 0.0
+        self.p2_pause_target_budget = 0.0
         # Exact post-gate authorized stakes from the most recent _final_execution_gate run.
         # None = gate has not overridden this round; 0.0 = gate suppressed; >0 = exact authorized KES.
         self._last_p1_authorized_stake: Optional[float] = None
@@ -1491,6 +1512,7 @@ class BettingManager:
         
         # Load saved status from status file to recover transient active martingale states across reloads
         self._load_status_from_file()
+        self._load_recovery_rejoin_state()
 
         # Synchronize injector with restored balance & reconcile pending bets
         if self.injector:
@@ -1840,6 +1862,152 @@ class BettingManager:
         except Exception:
             pass
         return True, f"quality_ok sma5={sma5:.2f} hits={hits}"
+
+    def _p2_effective_starting_cap(self) -> float:
+        """Reference starting capital for P2 reserve-doubling milestones (6-step chain cost fallback)."""
+        cap = float(getattr(self, "p2_starting_cap", 0.0) or 0.0)
+        if cap > 0.0:
+            return cap
+        seed = max(
+            float(getattr(self, "min_stake", 1.0) or 1.0),
+            float(getattr(self, "sec_base_stake", 0.0) or 0.0),
+            float(getattr(getattr(self, "engine", None), "base_unit", 1.0) or 1.0),
+        )
+        max_rec = int(getattr(self, "p2_bet1_martingale_max_depth", 5) or 0)
+        total_steps = max(1, max_rec + 1)
+        cap = round(seed * ((2 ** total_steps) - 1), 2)
+        self.p2_starting_cap = cap
+        return cap
+
+    def _record_p2_reserve_credit(self, net_win: float, source: str = "p2_win") -> None:
+        """Accumulate realized P2 net wins into P2's own stop-loss reserve buffer."""
+        win_amt = max(0.0, round(float(net_win or 0.0), 2))
+        if win_amt <= 0.0 or not bool(getattr(self, "p2_double_cap_reserve_enabled", True)):
+            return
+        self.p2_cumulative_net_profit = round(
+            float(getattr(self, "p2_cumulative_net_profit", 0.0) or 0.0) + win_amt, 2
+        )
+        self.p2_own_reserve = round(
+            float(getattr(self, "p2_own_reserve", 0.0) or 0.0) + win_amt, 2
+        )
+        start_cap = self._p2_effective_starting_cap()
+        if start_cap > 0.0:
+            milestones = int(self.p2_cumulative_net_profit // start_cap)
+            prev_m = int(getattr(self, "p2_double_cap_milestones", 0) or 0)
+            if milestones > prev_m:
+                self.p2_double_cap_milestones = milestones
+                logger.info(
+                    f"🏦 [P2 Double-Cap Reserve] Milestone #{milestones} reached via {source}! "
+                    f"net_profit={self.p2_cumulative_net_profit:.2f} >= {milestones}x cap({start_cap:.2f}) | "
+                    f"p2_own_reserve={self.p2_own_reserve:.2f} KES"
+                )
+                try:
+                    msg = (
+                        f"🏦 *PANEL 2 RESERVE MILESTONE (#{milestones}×)* 🏦\n"
+                        f"• Cumulative P2 Net Profit: *+{self.p2_cumulative_net_profit:.2f} KES*\n"
+                        f"• Starting Cap Benchmark: *{start_cap:.2f} KES*\n"
+                        f"• P2 Self-Reserve Available: *{self.p2_own_reserve:.2f} KES*\n"
+                        f"• Status: P2 can self-absorb stop losses from this reserve before pausing."
+                    )
+                    asyncio.create_task(self.send_telegram_alert(msg, alert_type="win"))
+                except Exception:
+                    pass
+
+    def _consume_p2_reserve_on_stop(self, loss_amt: float) -> Tuple[float, float]:
+        """Draw from P2's own reserve buffer to absorb a stop-loss before pausing.
+        Returns (absorbed_by_reserve, uncovered_deficit).
+        """
+        loss = max(0.0, round(float(loss_amt or 0.0), 2))
+        if loss <= 0.0 or not bool(getattr(self, "p2_double_cap_reserve_enabled", True)):
+            return 0.0, loss
+        avail = max(0.0, round(float(getattr(self, "p2_own_reserve", 0.0) or 0.0), 2))
+        if avail <= 0.0:
+            return 0.0, loss
+        absorbed = round(min(avail, loss), 2)
+        self.p2_own_reserve = round(max(0.0, avail - absorbed), 2)
+        uncovered = round(max(0.0, loss - absorbed), 2)
+        return absorbed, uncovered
+
+    def _record_p1_recovery_absorption(self, absorbed: float, source: str = "p1_rec") -> None:
+        """Track P1 recovery progress against a paused P2 debt and reactivate P2 when threshold is met."""
+        amt = max(0.0, round(float(absorbed or 0.0), 2))
+        if amt <= 0.0:
+            return
+        if not bool(getattr(self, "p2_paused_for_p1_recovery", False)):
+            return
+        debt = max(0.0, round(float(getattr(self, "p2_pause_debt_remaining", 0.0) or 0.0), 2))
+        new_debt = round(max(0.0, debt - amt), 2)
+        self.p2_pause_debt_remaining = new_debt
+        target = max(0.0, float(getattr(self, "p2_pause_target_budget", 0.0) or 0.0))
+        req_frac = max(0.1, min(1.0, float(getattr(self, "p2_reactivate_recovery_fraction", 1.0) or 1.0)))
+        reactivate_at = round(target * (1.0 - req_frac), 2)
+        if new_debt <= reactivate_at + 1e-9:
+            self.p2_paused_for_p1_recovery = False
+            self.p2_pause_debt_remaining = 0.0
+            self.p2_pause_target_budget = 0.0
+            logger.info(
+                f"▶️ [P2 REACTIVATED] P1 recovered required threshold via {source} "
+                f"(recovered={target:.2f} KES). Panel 2 resumes normal entry."
+            )
+            try:
+                msg = (
+                    f"▶️ *PANEL 2 REACTIVATED* ▶️\n"
+                    f"• Source: `{source}`\n"
+                    f"• Capital Recovered by Panel 1: *+{target:.2f} KES*\n"
+                    f"• Status: Threshold reached — Panel 2 is cleared to resume."
+                )
+                asyncio.create_task(self.send_telegram_alert(msg))
+            except Exception:
+                pass
+        else:
+            logger.info(
+                f"⏳ [P2 Pause Progress] P1 absorbed +{amt:.2f} KES ({source}) | "
+                f"remaining_debt={new_debt:.2f} / target={target:.2f} KES"
+            )
+
+    def _p2_compound_entry_ready(self, round_no: int, primary_step_now: int = 0) -> Tuple[bool, str]:
+        """Intelligence-driven entry gate for Compound Bet 1 (after clean Bet-1 win).
+        Instead of blindly firing on round r+2, waits for supportive regime/hit-rate signals
+        or defers cleanly after `p2_compound_max_wait_rounds` to protect the held Bet-1 profit.
+        """
+        if not bool(getattr(self, "p2_compound_intel_entry_enabled", True)):
+            return True, "intel_entry_disabled"
+        # Minimal stubs / warm-start without history pass through safely
+        crashes = list(getattr(getattr(self, "engine", None), "recent_crashes", []) or [])
+        if len(crashes) < 4:
+            return True, "insufficient_history_passthrough"
+        # Hard disallow when P1 is under meaningful stress
+        if int(primary_step_now or 0) >= 4:
+            return False, f"p1_step={primary_step_now}>=4"
+        # Check DeepCold lock
+        try:
+            dc = getattr(self.engine, "last_deep_cold_status", None) or {}
+            if bool(dc.get("lock_N_to_1u", False)):
+                return False, "deep_cold_lock"
+        except Exception:
+            pass
+        # Check soft-knobs quality gate if available
+        try:
+            if hasattr(self, "_compute_soft_knobs"):
+                kn = self._compute_soft_knobs() or {}
+                if not kn.get("p2_allow", True):
+                    return False, f"soft_knob_deny:{getattr(self, '_p2_deny_reason', 'hazard')}"
+        except Exception:
+            pass
+        win6 = [float(c) for c in crashes[-6:]]
+        hit_rate6 = sum(1 for c in win6 if c >= 2.0) / max(1, len(win6))
+        last_crash = float(crashes[-1])
+        min_hr = float(getattr(self, "p2_compound_intel_min_hit_rate", 0.50) or 0.50)
+        # Require positive regime OR continuation confirmation + healthy short-term hit rate
+        comp_act = str(getattr(self.engine, "last_comp_action", "") or "")
+        comp_str = float(getattr(self.engine, "last_comp_strength", 0.0) or 0.0)
+        if comp_act.startswith("EXPLOIT") and comp_str >= 0.45 and hit_rate6 >= max(0.33, min_hr - 0.17):
+            return True, f"exploit_support action={comp_act} hr6={hit_rate6:.2f}"
+        if hit_rate6 >= min_hr and last_crash >= 2.0:
+            return True, f"momentum_confirmed hr6={hit_rate6:.2f} last={last_crash:.2f}x"
+        if hit_rate6 >= 0.66:
+            return True, f"strong_window hr6={hit_rate6:.2f}"
+        return False, f"awaiting_support hr6={hit_rate6:.2f} last={last_crash:.2f}x"
 
     def compute_p2_recovery_injection(
         self,
@@ -2304,6 +2472,474 @@ class BettingManager:
             self.defensive_mode = False
             return 0.50
 
+    # -------------------------------------------------------------------------
+    # Interrupted-Sequence Rejoin Recovery (Power-Cut / Tab-Close Protection)
+    # -------------------------------------------------------------------------
+    def _recovery_rejoin_path(self) -> str:
+        try:
+            _cfg = getattr(self, "config", None) or {}
+            _ddir = str(data_dir(_cfg))
+        except Exception:
+            _ddir = "."
+        return os.path.join(_ddir, "p0_state", "recovery_rejoin_state.json")
+
+    @staticmethod
+    def _recovery_rejoin_digest(payload: Dict[str, Any]) -> str:
+        clean = {k: v for k, v in payload.items() if k != "integrity_sha256"}
+        raw = json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def _schedule_rejoin_alert(self, msg: str) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_running():
+                loop.create_task(self.send_telegram_alert(msg))
+        except Exception:
+            pass
+
+    def _persist_recovery_rejoin_state(self, state: Optional[Dict[str, Any]]) -> bool:
+        path = self._recovery_rejoin_path()
+        try:
+            if state is None:
+                with _file_lock:
+                    if os.path.exists(path):
+                        os.remove(path)
+                return True
+            payload = dict(state)
+            payload["schema_version"] = 1
+            payload["updated_at"] = datetime.now(timezone.utc).isoformat()
+            payload["integrity_sha256"] = self._recovery_rejoin_digest(payload)
+            tmp = f"{path}.{os.getpid()}_{time.time_ns()}.tmp"
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with _file_lock:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, indent=2)
+                    fh.flush()
+                    try:
+                        os.fsync(fh.fileno())
+                    except OSError:
+                        pass
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            logger.error(f"❌ [Recovery Rejoin] Failed to persist state to {path}: {exc}")
+            return False
+
+    def _load_recovery_rejoin_state(self) -> None:
+        path = self._recovery_rejoin_path()
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict):
+                    expected = data.get("integrity_sha256")
+                    actual = self._recovery_rejoin_digest(data)
+                    if expected and expected != actual:
+                        logger.error(
+                            f"🛑 [Recovery Rejoin] Integrity mismatch in {path}; ignoring corrupt payload."
+                        )
+                    elif data.get("active") is True and data.get("phase") == "WAITING_REJOIN":
+                        self._recovery_rejoin = data
+                        self._park_engine_for_rejoin()
+                        self._rejoin_restart_alert_pending = True
+                        logger.warning(
+                            f"⏳ [Recovery Rejoin] Restored WAITING_REJOIN from disk: "
+                            f"depth={data.get('interrupted_depth')} T={data.get('trigger_T')} "
+                            f"req_streak={data.get('rejoin_streak_required')} "
+                            f"drawdown={float(data.get('drawdown', 0.0) or 0.0):.2f} KES"
+                        )
+                        return
+        except Exception as exc:
+            logger.error(f"❌ [Recovery Rejoin] Failed to load {path}: {exc}")
+
+        # Power-cut / unexpected process crash protection: if status restore recovered a mid-sequence
+        # recorded loss with no in-flight bet, park it and wait for equivalent trigger + depth.
+        try:
+            if not getattr(self, "rejoin_on_restart", True):
+                return
+            eng = getattr(self, "engine", None)
+            if eng is None:
+                return
+            seq_active = getattr(eng, "active_bet_sequence", False) is True
+            step = int(getattr(eng, "martingale_step", 0) or 0)
+            dd = float(getattr(eng, "active_seq_drawdown", 0.0) or 0.0)
+            pending = float(getattr(self, "_pending_p1_stake", 0.0) or 0.0)
+            if (seq_active or step > 0) and (step >= 1 or dd > 0.0) and pending <= 0.0:
+                if self._arm_recovery_rejoin(reason="process_restart_mid_sequence", announce=False):
+                    self._rejoin_restart_alert_pending = True
+        except Exception as exc:
+            logger.debug(f"[Recovery Rejoin] Restart check skipped: {exc}")
+
+    def is_recovery_rejoin_active(self) -> bool:
+        rj = getattr(self, "_recovery_rejoin", None)
+        return isinstance(rj, dict) and rj.get("active") is True and rj.get("phase") == "WAITING_REJOIN"
+
+    def _park_engine_for_rejoin(self) -> None:
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return
+        eng.active_bet_sequence = False
+        eng.martingale_step = 0
+        eng.active_seq_drawdown = 0.0
+        eng.active_seq_last_stake = 0.0
+        eng.active_seq_actual_start_stake = 0.0
+        setattr(eng, "active_seq_M", 0)
+        self._turbo_seq_open = False
+
+    def _compute_rejoin_stake(self, rj: Dict[str, Any]) -> float:
+        depth = max(1, int(rj.get("interrupted_depth", 1) or 1))
+        actual_start = float(
+            rj.get("actual_start_stake", 0.0)
+            or rj.get("martingale_start_stake", 0.0)
+            or getattr(getattr(self, "engine", None), "base_unit", 1.0)
+            or 1.0
+        )
+        last_stake = float(rj.get("last_stake", 0.0) or 0.0)
+        dd = float(rj.get("drawdown", 0.0) or 0.0)
+        target_profit = float(rj.get("target_profit", actual_start) or actual_start)
+        target_mult = max(1.01, float(rj.get("target_mult", 2.0) or 2.0))
+        min_st = max(1.0, float(getattr(self, "min_stake", 1.0) or 1.0))
+
+        base_double = round(actual_start * (2 ** depth), 2)
+        injected_double = round(last_stake * 2.0, 2) if last_stake > 0.0 else 0.0
+        doubling = max(base_double, injected_double)
+        edge = max(0.01, target_mult - 1.0)
+        recovery = (
+            float(math.ceil((dd + max(1.0, target_profit)) / edge))
+            if dd > 0.0
+            else float(math.ceil(max(1.0, target_profit)))
+        )
+        raw_stake = max(doubling, recovery, min_st)
+        return float(math.floor(raw_stake + 1e-9))
+
+    def _effective_rejoin_target(self, rj: Dict[str, Any]) -> Tuple[int, int, int]:
+        snap_T = max(1, int(rj.get("trigger_T", 1) or 1))
+        eng = getattr(self, "engine", None)
+        live_T_raw = getattr(eng, "current_T", snap_T) if eng is not None else snap_T
+        live_T = int(live_T_raw) if isinstance(live_T_raw, (int, float)) and not isinstance(live_T_raw, bool) and int(live_T_raw) > 0 else snap_T
+        depth = max(1, int(rj.get("interrupted_depth", 1) or 1))
+        eff_T = max(snap_T, live_T)
+        return eff_T, depth, eff_T + depth
+
+    def _is_scraper_stream_confirming(self) -> bool:
+        scraper = getattr(self, "scraper", None)
+        if scraper is None:
+            return False
+        for flag in ("_reloading", "_recovery_in_progress", "_browser_closed_event"):
+            if getattr(scraper, flag, False) is True:
+                return True
+        if getattr(scraper, "ws_connected", True) is False:
+            return True
+        if getattr(scraper, "_recovery_paused_betting", False) is True:
+            cur = getattr(scraper, "_recovery_confirm_rounds", 0)
+            req = getattr(scraper, "_recovery_confirm_rounds_required", 2)
+            if (
+                isinstance(cur, (int, float))
+                and not isinstance(cur, bool)
+                and isinstance(req, (int, float))
+                and not isinstance(req, bool)
+                and int(cur) < max(1, int(req))
+            ):
+                return True
+        return False
+
+    def _arm_recovery_rejoin(
+        self,
+        reason: str,
+        round_no: Optional[int] = None,
+        announce: bool = True,
+    ) -> bool:
+        """Capture an interrupted mid-sequence loss and park the engine until trigger + depth repeats."""
+        if self.is_recovery_rejoin_active():
+            return True
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return False
+        raw_step = getattr(eng, "martingale_step", 0)
+        step = int(raw_step) if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool) else 0
+        raw_dd = getattr(eng, "active_seq_drawdown", 0.0)
+        dd = float(raw_dd) if isinstance(raw_dd, (int, float)) and not isinstance(raw_dd, bool) else 0.0
+        if step < 1 and dd <= 0.0:
+            return False
+
+        depth = max(1, step)
+        seq_M = int(getattr(eng, "active_seq_M", 0) or getattr(eng, "current_M", 10) or 10)
+        if depth >= seq_M:
+            logger.critical(
+                f"🛑 [Recovery Rejoin] Interrupted sequence already reached max depth {depth}/{seq_M} "
+                f"(reason='{reason}', dd={dd:.2f} KES). Not arming rejoin past M; operator review required."
+            )
+            if announce:
+                self._schedule_rejoin_alert(
+                    f"🛑 *[RECOVERY — MAX DEPTH REACHED]* 🛑\n\n"
+                    f"• Cause: `{reason}`\n"
+                    f"• Interrupted at Step *{depth}/{seq_M}* (`drawdown={dd:.2f} KES`).\n"
+                    "• Cannot auto-rejoin past maximum depth `M`.\n"
+                    "• Inspect SportPesa balance/history and run `/clear_locks` or `/resume_normal`."
+                )
+            return False
+
+        trigger_T = max(1, int(getattr(eng, "current_T", 1) or getattr(eng, "base_T", 1) or 1))
+        start_stake = float(getattr(eng, "martingale_start_stake", 0.0) or getattr(eng, "base_unit", 1.0) or 1.0)
+        actual_start = float(getattr(eng, "active_seq_actual_start_stake", 0.0) or start_stake)
+        last_stake = float(getattr(eng, "active_seq_last_stake", 0.0) or 0.0)
+        target_profit = float(getattr(eng, "active_seq_target_profit", actual_start) or actual_start)
+        target_mult = max(1.01, float(getattr(eng, "active_seq_target_mult", 2.0) or 2.0))
+        req_streak = trigger_T + depth
+
+        snapshot: Dict[str, Any] = {
+            "active": True,
+            "phase": "WAITING_REJOIN",
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "reason": str(reason or "interruption"),
+            "interrupted_depth": depth,
+            "trigger_T": trigger_T,
+            "seq_M": seq_M,
+            "target_mult": target_mult,
+            "martingale_start_stake": round(start_stake, 2),
+            "actual_start_stake": round(actual_start, 2),
+            "last_stake": round(last_stake, 2),
+            "drawdown": round(dd, 2),
+            "target_profit": round(target_profit, 2),
+            "turbo_seq_open": bool(getattr(self, "_turbo_seq_open", False)),
+            "rejoin_streak_required": req_streak,
+            "cycles_waited_rounds": 0,
+            "last_round_no": int(round_no or 0),
+            "last_streak": int(getattr(eng, "current_streak", 0) or 0),
+        }
+        self._recovery_rejoin = snapshot
+        self._rejoin_insolvent_alerted = False
+        self._park_engine_for_rejoin()
+        self._persist_recovery_rejoin_state(snapshot)
+
+        est_stake = self._compute_rejoin_stake(snapshot)
+        logger.warning(
+            f"⏳ [Recovery Rejoin Armed] cause='{snapshot['reason']}' | depth={depth}/{seq_M} | "
+            f"T={trigger_T} | Waiting for streak >= {req_streak} (T+D) | "
+            f"drawdown={dd:.2f} KES | est_rejoin_stake={est_stake:.2f} KES (Step {depth + 1}/{seq_M})"
+        )
+        if announce:
+            self._schedule_rejoin_alert(
+                "⏳ *[RECOVERY REJOIN MODE ACTIVE]* ⏳\n\n"
+                f"• Cause: `{snapshot['reason']}`\n"
+                f"• Interrupted Depth: *{depth} / {seq_M}* (`drawdown={dd:.2f} KES`)\n"
+                f"• Trigger T: `{trigger_T}` → Waiting for streak `>= {req_streak}` (`T + {depth}`)\n"
+                f"• Planned Rejoin Bet: Step *{depth + 1}/{seq_M}* (`~{est_stake:.0f} KES` at `{target_mult:.2f}x`)\n"
+                "• All Panel 1 & Panel 2 wagering is *PAUSED* while waiting patiently.\n"
+                "• Use `/rejoin_status` to check progress or `/resume_normal` to cancel rejoin and resume normal betting."
+            )
+        return True
+
+    def notify_recovery_interruption(self, reason: str = "recovery", round_no: Optional[int] = None) -> bool:
+        """Called by scraper on unexpected tab close/crash/context close/recovery."""
+        if self.is_recovery_rejoin_active():
+            return True
+        if getattr(self, "_p1_bet_active", False) is True or getattr(self, "_p1_unknown_order", False) is True:
+            self._rejoin_pending_after_settlement = True
+            self._rejoin_pending_reason = str(reason or "recovery")
+            logger.info(
+                f"⏳ [Recovery Rejoin] In-flight P1 bet detected during '{self._rejoin_pending_reason}'; "
+                "deferring rejoin arming until settlement completes."
+            )
+            return False
+        return self._arm_recovery_rejoin(reason=reason, round_no=round_no, announce=True)
+
+    def _evaluate_recovery_rejoin_tick(
+        self,
+        *,
+        round_no: int,
+        crash_val: float,
+        session_locked: bool,
+    ) -> Dict[str, Any]:
+        """Evaluate whether WAITING_REJOIN should continue waiting or rejoin at Step D+1."""
+        rj = getattr(self, "_recovery_rejoin", None)
+        if not isinstance(rj, dict) or rj.get("active") is not True or rj.get("phase") != "WAITING_REJOIN":
+            return {"action": "NONE"}
+
+        eng = getattr(self, "engine", None)
+        live_streak = int(getattr(eng, "current_streak", 0) or 0) if eng is not None else 0
+        eff_T, depth, req_streak = self._effective_rejoin_target(rj)
+        dd = float(rj.get("drawdown", 0.0) or 0.0)
+        seq_M = max(depth + 1, int(rj.get("seq_M", 10) or 10))
+        rj["rejoin_streak_required"] = req_streak
+        rj["cycles_waited_rounds"] = int(rj.get("cycles_waited_rounds", 0) or 0) + 1
+        rj["last_round_no"] = int(round_no or 0)
+        rj["last_streak"] = live_streak
+
+        blocked_reason = ""
+        if (
+            session_locked
+            or bool(getattr(self, "_operator_halt_active", False))
+            or bool(getattr(self, "is_profit_target_locked", False))
+            or bool(getattr(self, "is_stop_loss_locked", False))
+            or not bool(getattr(eng, "session_active", True))
+        ):
+            blocked_reason = "session_locked_or_halted"
+        elif self._is_scraper_stream_confirming():
+            blocked_reason = "stream_confirming"
+        elif live_streak < req_streak:
+            blocked_reason = f"streak {live_streak}/{req_streak}"
+
+        if blocked_reason:
+            self._park_engine_for_rejoin()
+            self._persist_recovery_rejoin_state(rj)
+            wait_msg = (
+                f"[REJOIN WAIT D={depth}] streak={live_streak}/{req_streak} "
+                f"(T={eff_T}+D={depth}) | recovering {dd:.2f} KES ({blocked_reason})"
+            )
+            logger.info(f"⏳ {wait_msg} | waited={rj['cycles_waited_rounds']}r")
+            return {"action": "WAIT", "reason": wait_msg}
+
+        rejoin_stake = self._compute_rejoin_stake(rj)
+        wagerable = float(self.get_wagerable_balance()) if hasattr(self, "get_wagerable_balance") else float(getattr(self, "current_balance", 0.0) or 0.0)
+        if wagerable < rejoin_stake or (wagerable - rejoin_stake) < 5.0:
+            self._park_engine_for_rejoin()
+            self._persist_recovery_rejoin_state(rj)
+            wait_msg = (
+                f"[REJOIN BLOCKED: BALANCE] Need {rejoin_stake:.2f} KES (+5 reserve), "
+                f"wagerable={wagerable:.2f} KES | streak={live_streak}/{req_streak}"
+            )
+            logger.warning(f"🚨 {wait_msg}")
+            if not getattr(self, "_rejoin_insolvent_alerted", False):
+                self._rejoin_insolvent_alerted = True
+                self._schedule_rejoin_alert(
+                    "🚨 *[RECOVERY REJOIN — INSUFFICIENT BALANCE]* 🚨\n\n"
+                    f"• Condition *MET* (`streak={live_streak} >= {req_streak}`), but wagerable balance `{wagerable:.2f} KES` "
+                    f"cannot safely fund Step *{depth + 1}/{seq_M}* (`{rejoin_stake:.2f} KES`).\n"
+                    "• Staying paused. Top up balance or run `/resume_normal` to cancel rejoin."
+                )
+            return {"action": "WAIT", "reason": wait_msg}
+
+        # All conditions met — restore exact interrupted sequence state and rejoin at Step D+1!
+        if eng is not None:
+            eng.active_bet_sequence = True
+            eng.martingale_step = depth
+            eng.active_seq_M = seq_M
+            eng.active_seq_target_mult = float(rj.get("target_mult", 2.0) or 2.0)
+            eng.martingale_start_stake = float(rj.get("martingale_start_stake", rejoin_stake) or rejoin_stake)
+            eng.active_seq_actual_start_stake = float(rj.get("actual_start_stake", eng.martingale_start_stake) or eng.martingale_start_stake)
+            eng.active_seq_last_stake = float(rj.get("last_stake", 0.0) or 0.0)
+            eng.active_seq_drawdown = dd
+            eng.active_seq_target_profit = float(rj.get("target_profit", eng.active_seq_actual_start_stake) or eng.active_seq_actual_start_stake)
+        self._turbo_seq_open = bool(rj.get("turbo_seq_open", False))
+
+        waited = int(rj.get("cycles_waited_rounds", 0) or 0)
+        cause = str(rj.get("reason", "interruption"))
+        self._recovery_rejoin = None
+        self._rejoin_insolvent_alerted = False
+        self._persist_recovery_rejoin_state(None)
+
+        scraper = getattr(self, "scraper", None)
+        if scraper is not None and callable(getattr(scraper, "release_recovery_hold", None)):
+            scraper.release_recovery_hold(reason="rejoin_condition_met", force=False)
+
+        rejoin_msg = (
+            f"[REJOIN Step {depth + 1}/{seq_M}] streak={live_streak}>=T({eff_T})+D({depth}) "
+            f"| recovering {dd:.2f} KES | stake={rejoin_stake:.0f} KES"
+        )
+        logger.warning(f"🎯 {rejoin_msg} (waited {waited} rounds after '{cause}')")
+        self._schedule_rejoin_alert(
+            "🎯 *[RECOVERY REJOIN TRIGGERED]* 🎯\n\n"
+            f"• Cause: `{cause}` (waited *{waited}* rounds)\n"
+            f"• Condition Met: streak *{live_streak}* `>= {req_streak}` (`T={eff_T} + D={depth}`)\n"
+            f"• Resuming Step *{depth + 1}/{seq_M}* with *{rejoin_stake:.0f} KES* to recover `{dd:.2f} KES`.\n"
+            "• Normal martingale management resumed for this sequence."
+        )
+        return {
+            "action": "REJOIN",
+            "stake": rejoin_stake,
+            "reason": rejoin_msg,
+            "depth": depth,
+            "seq_M": seq_M,
+        }
+
+    def cancel_recovery_rejoin(self, reason: str = "operator_resume_normal", actor: str = "") -> Dict[str, Any]:
+        """Cancel any pending WAITING_REJOIN state and reset the engine cleanly for normal betting."""
+        rj = getattr(self, "_recovery_rejoin", None)
+        was_active = isinstance(rj, dict) and rj.get("active") is True
+        abandoned_dd = float(rj.get("drawdown", 0.0) or 0.0) if was_active else 0.0
+        depth = int(rj.get("interrupted_depth", 0) or 0) if was_active else 0
+        was_pending = bool(getattr(self, "_rejoin_pending_after_settlement", False))
+
+        self._recovery_rejoin = None
+        self._rejoin_pending_after_settlement = False
+        self._rejoin_pending_reason = ""
+        self._rejoin_insolvent_alerted = False
+        self._rejoin_restart_alert_pending = False
+        self._persist_recovery_rejoin_state(None)
+        self._park_engine_for_rejoin()
+
+        if was_active or was_pending:
+            logger.warning(
+                f"🔓 [Recovery Rejoin Cancelled] reason='{reason}' actor='{actor}' "
+                f"| depth={depth} | abandoned_drawdown={abandoned_dd:.2f} KES"
+            )
+        return {
+            "was_active": was_active,
+            "was_pending": was_pending,
+            "interrupted_depth": depth,
+            "abandoned_drawdown": round(abandoned_dd, 2),
+        }
+
+    def format_recovery_rejoin_status(self) -> str:
+        """Human-readable status report for /rejoin_status Telegram command."""
+        if getattr(self, "_rejoin_pending_after_settlement", False) is True:
+            return (
+                "⏳ *RECOVERY REJOIN STATUS — SETTLING IN-FLIGHT BET*\n\n"
+                f"• Cause: `{getattr(self, '_rejoin_pending_reason', 'recovery')}`\n"
+                "• Waiting for the open Panel 1 bet to settle before deciding whether rejoin is needed.\n"
+                "• Use `/resume_normal` to cancel and resume normal betting."
+            )
+        if not self.is_recovery_rejoin_active():
+            return (
+                "🟢 *RECOVERY REJOIN STATUS — IDLE*\n\n"
+                "• No interrupted martingale sequence is waiting to rejoin.\n"
+                "• System operates under normal entry conditions."
+            )
+        rj = self._recovery_rejoin or {}
+        eff_T, depth, req_streak = self._effective_rejoin_target(rj)
+        eng = getattr(self, "engine", None)
+        live_streak = int(getattr(eng, "current_streak", 0) or 0) if eng is not None else 0
+        dd = float(rj.get("drawdown", 0.0) or 0.0)
+        seq_M = int(rj.get("seq_M", 10) or 10)
+        waited = int(rj.get("cycles_waited_rounds", 0) or 0)
+        est_stake = self._compute_rejoin_stake(rj)
+        return (
+            "⏳ *RECOVERY REJOIN STATUS — WAITING*\n\n"
+            f"• Cause: `{rj.get('reason', 'interruption')}`\n"
+            f"• Interrupted Depth: *{depth} / {seq_M}*\n"
+            f"• Live Streak: *{live_streak} / {req_streak}* (`T={eff_T} + D={depth}`)\n"
+            f"• Rounds Waited: *{waited}*\n"
+            f"• Drawdown to Recover: `{dd:.2f} KES`\n"
+            f"• Planned Rejoin Stake (Step {depth + 1}/{seq_M}): `~{est_stake:.0f} KES`\n"
+            "• All Panel 1 & Panel 2 bets remain *PAUSED* until condition matches.\n"
+            "• Send `/resume_normal` to cancel rejoin and resume normal betting."
+        )
+
+    def _is_recovery_bet_hold_active(self) -> bool:
+        """True when scraper recovery hold or rejoin wait is active (strict `is True` check for mock safety)."""
+        rj = getattr(self, "_recovery_rejoin", None)
+        if isinstance(rj, dict) and rj.get("active") is True and rj.get("phase") == "WAITING_REJOIN":
+            return True
+        if getattr(self, "_rejoin_pending_after_settlement", False) is True:
+            return True
+        scraper = getattr(self, "scraper", None)
+        if scraper is None:
+            return False
+        return any(
+            getattr(scraper, flag, False) is True
+            for flag in (
+                "_recovery_paused_betting",
+                "_recovery_interrupted_seq",
+                "_reloading",
+                "_recovery_in_progress",
+            )
+        )
+
     def _evaluate_panel_authorizations(self, *, panels_info: list = None) -> Dict[str, Any]:
         """
         Single authoritative evaluation of every mandatory Panel 1 and Panel 2
@@ -2492,6 +3128,33 @@ class BettingManager:
             global_blocks.append("tail_lock_active")
         if auto_bet and sys_mode != "RUNNING":
             global_blocks.append("system_mode_not_running")
+        _rj_state = getattr(self, "_recovery_rejoin", None)
+        _rejoin_wait_flag = bool(
+            isinstance(_rj_state, dict)
+            and _rj_state.get("active") is True
+            and _rj_state.get("phase") == "WAITING_REJOIN"
+        )
+        _rejoin_pending_flag = getattr(self, "_rejoin_pending_after_settlement", False) is True
+        _recovery_hold_flag = (
+            _rejoin_wait_flag
+            or _rejoin_pending_flag
+            or (
+                scraper is not None
+                and any(
+                    getattr(scraper, _rf, False) is True
+                    for _rf in (
+                        "_recovery_paused_betting",
+                        "_recovery_interrupted_seq",
+                        "_reloading",
+                        "_recovery_in_progress",
+                    )
+                )
+            )
+        )
+        if _recovery_hold_flag:
+            global_blocks.append("recovery_hold_active")
+        if _rejoin_wait_flag:
+            global_blocks.append("recovery_rejoin_waiting")
         if auto_bet and panels_count == 0:
             global_blocks.append("panels_unavailable")
         if cra_obj is not None and not cra_shadow:
@@ -2855,6 +3518,14 @@ class BettingManager:
                     "sec_recovery_active_on_bet": bool(getattr(self, "sec_recovery_active_on_bet", False)),
                     "sec_compounding_postponed": bool(getattr(self, "sec_compounding_postponed", False)),
                     "_p2_pending_chain_profit": float(getattr(self, "_p2_pending_chain_profit", 0.0) or 0.0),
+                    "_p2_compound_wait_rounds": int(getattr(self, "_p2_compound_wait_rounds", 0) or 0),
+                    "p2_own_reserve": float(getattr(self, "p2_own_reserve", 0.0) or 0.0),
+                    "p2_starting_cap": float(getattr(self, "p2_starting_cap", 0.0) or 0.0),
+                    "p2_cumulative_net_profit": float(getattr(self, "p2_cumulative_net_profit", 0.0) or 0.0),
+                    "p2_double_cap_milestones": int(getattr(self, "p2_double_cap_milestones", 0) or 0),
+                    "p2_paused_for_p1_recovery": bool(getattr(self, "p2_paused_for_p1_recovery", False)),
+                    "p2_pause_debt_remaining": float(getattr(self, "p2_pause_debt_remaining", 0.0) or 0.0),
+                    "p2_pause_target_budget": float(getattr(self, "p2_pause_target_budget", 0.0) or 0.0),
                     "p2_generation_budget": float(getattr(self, "p2_generation_budget", 0.0) or 0.0),
                     "wagerable_balance": float(self.get_wagerable_balance()) if hasattr(self, "get_wagerable_balance") else 0.0,
                 },
@@ -3101,6 +3772,22 @@ class BettingManager:
                     self.sec_compounding_postponed = bool(strat["sec_compounding_postponed"])
                 if "_p2_pending_chain_profit" in strat:
                     self._p2_pending_chain_profit = float(strat["_p2_pending_chain_profit"] or 0.0)
+                if "_p2_compound_wait_rounds" in strat:
+                    self._p2_compound_wait_rounds = int(strat["_p2_compound_wait_rounds"] or 0)
+                if "p2_own_reserve" in strat:
+                    self.p2_own_reserve = float(strat["p2_own_reserve"] or 0.0)
+                if "p2_starting_cap" in strat:
+                    self.p2_starting_cap = float(strat["p2_starting_cap"] or 0.0)
+                if "p2_cumulative_net_profit" in strat:
+                    self.p2_cumulative_net_profit = float(strat["p2_cumulative_net_profit"] or 0.0)
+                if "p2_double_cap_milestones" in strat:
+                    self.p2_double_cap_milestones = int(strat["p2_double_cap_milestones"] or 0)
+                if "p2_paused_for_p1_recovery" in strat:
+                    self.p2_paused_for_p1_recovery = bool(strat["p2_paused_for_p1_recovery"])
+                if "p2_pause_debt_remaining" in strat:
+                    self.p2_pause_debt_remaining = float(strat["p2_pause_debt_remaining"] or 0.0)
+                if "p2_pause_target_budget" in strat:
+                    self.p2_pause_target_budget = float(strat["p2_pause_target_budget"] or 0.0)
 
                 if "injector" in status_data and isinstance(status_data["injector"], dict):
                     self._saved_injector_status = status_data["injector"]
@@ -10325,6 +11012,9 @@ class BettingManager:
                         self._p2_pending_chain_profit = 0.0
                         if _net_b1_cycle_pnl > 0:
                             self.bank_to_reserve(_net_b1_cycle_pnl, source="p2_recovery_win_no_compound")
+                            if hasattr(self, "_record_p2_reserve_credit"):
+                                self._record_p2_reserve_credit(_net_b1_cycle_pnl, source="p2_recovery_win")
+                        self._p2_compound_wait_rounds = 0
                         self.sec_state = "COMPLETED"
                         self.sec_compound_step = 0
                         self.sec_current_stake = 0.0
@@ -10365,6 +11055,9 @@ class BettingManager:
                             except Exception:
                                 self._last_p2_skip_reason = "skip"
                             self.bank_to_reserve(profit_portion, source="p2_bet1_only")
+                            if hasattr(self, "_record_p2_reserve_credit"):
+                                self._record_p2_reserve_credit(profit_portion, source="p2_bet1_only")
+                            self._p2_compound_wait_rounds = 0
                             self.sec_state = "COMPLETED"
                             self.sec_compound_step = 0
                             self.sec_current_stake = 0.0
@@ -10441,6 +11134,9 @@ class BettingManager:
                         self._compound_total_profit += total_compound_profit
                         if total_compound_profit > 0:
                             self.bank_to_reserve(total_compound_profit, source="p2_chain_complete")
+                            if hasattr(self, "_record_p2_reserve_credit"):
+                                self._record_p2_reserve_credit(total_compound_profit, source="p2_chain_complete")
+                        self._p2_compound_wait_rounds = 0
                         try:
                             if hasattr(self, "profit_cushion") and self.profit_cushion and total_compound_profit > 0:
                                 self.profit_cushion.bank_secondary(total_compound_profit)
@@ -10542,7 +11238,7 @@ class BettingManager:
                             f"🔁 *SECONDARY PANEL BET 1 LOST — RECOVERY ARMED* 🔁\n"
                             f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x* (Target: {target_mult:.2f}x)\n"
                             f"• Stake lost: *{stake_sec:.2f} KES* (Cum Loss: *{_cum_loss:.2f} KES*)\n"
-                            f"• Recovery Step: *{_next_step} / {_max_rec_depth}* | Next Stake: *{_needed:.2f} KES*\n"
+                            f"• Recovery Step: *{_next_step + 1} / {_max_rec_depth + 1}* (rec {_next_step}/{_max_rec_depth}) | Next Stake: *{_needed:.2f} KES*\n"
                             f"• Compounding: *POSTPONED* until next clean Bet-1 win without martingale.\n"
                             f"• Current Balance: *{bal_str}*"
                         )
@@ -10559,38 +11255,71 @@ class BettingManager:
                     self.sec_recovery_cum_loss = 0.0
                     self.sec_recovery_active_on_bet = False
                     self.sec_compounding_postponed = True
+                    self._p2_compound_wait_rounds = 0
                     self.sec_state = "FAILED"
                     self.sec_cooldown_rounds = getattr(self, "sec_loss_cooldown_rounds", 3)
 
+                    _res_absorbed = 0.0
+                    _uncovered_queue = _total_queue
+                    _paused_now = False
+                    if _loss_state == "BET_1_PENDING" and _total_queue > 0:
+                        if hasattr(self, "_consume_p2_reserve_on_stop"):
+                            _res_absorbed, _uncovered_queue = self._consume_p2_reserve_on_stop(_total_queue)
+                        else:
+                            _res_absorbed, _uncovered_queue = 0.0, _total_queue
+                        if _uncovered_queue > 0 and bool(getattr(self, "p2_pause_on_stop_until_recovered", True)):
+                            self.p2_paused_for_p1_recovery = True
+                            self.p2_pause_debt_remaining = round(
+                                float(getattr(self, "p2_pause_debt_remaining", 0.0) or 0.0) + _uncovered_queue, 2
+                            )
+                            self.p2_pause_target_budget = self.p2_pause_debt_remaining
+                            _paused_now = True
+
+                    _res_note = (
+                        f"• P2 Reserve Absorbed: *{_res_absorbed:.2f} KES* | Uncovered: *{_uncovered_queue:.2f} KES*\n"
+                        if _res_absorbed > 0
+                        else ""
+                    )
+                    _pause_note = (
+                        f"• Action: *Panel 2 PAUSED* until Panel 1 recovers *{self.p2_pause_debt_remaining:.2f} KES* threshold.\n"
+                        if _paused_now
+                        else "• Action: *Secondary betting STOPPED*. Net deficit queued for Intelligent Layer confirmation.\n"
+                    )
                     alert_msg = (
                         f"😭 *SECONDARY PANEL BET LOST* 😭\n"
                         f"• Round: *#{round_no}* crashed at *{crash_val:.2f}x* (Target: {target_mult:.2f}x)\n"
                         f"• State during loss: *{_loss_state}*\n"
                         f"• Stake lost: *{stake_sec:.2f} KES* (Net chain deficit: *{_total_queue:.2f} KES*)\n"
+                        f"{_res_note}"
                         f"• Current Balance: *{bal_str}*\n"
                         f"• Cooldown Enforced: *{self.sec_cooldown_rounds} rounds lockout* + 2 consecutive >=2.00x hits re-qualification.\n"
-                        f"• Action: *Secondary betting STOPPED*. Net deficit queued for Intelligent Layer confirmation."
+                        f"{_pause_note}"
                     )
                     asyncio.create_task(self.send_telegram_alert(alert_msg, alert_type="loss"))
 
-                    if self.recovery_enabled and _total_queue > 0:
-                        self._pending_recovery_stake += _total_queue
+                    if self.recovery_enabled and _uncovered_queue > 0:
+                        self._pending_recovery_stake += _uncovered_queue
                         ctrl_cfg = self.config.get("control", {}) if isinstance(self.config.get("control"), dict) else {}
                         unit = max(1.0, float(getattr(self.engine, "base_unit", getattr(self, "min_stake", 1.0)) or 1.0))
                         cap_units = float(getattr(self, "sec_pending_recovery_cap_units", 3.0) or 3.0)
                         max_rec_cap = float(ctrl_cfg.get("max_recovery_stake", 0) or 0) or max(unit * cap_units, 30.0)
                         max_rec_cap = max(max_rec_cap, unit * cap_units)
+                        if _paused_now:
+                            # Do not truncate P1 recovery ceiling below paused P2 stop debt
+                            max_rec_cap = max(max_rec_cap, float(self.p2_pause_debt_remaining or 0.0))
                         if self._pending_recovery_stake > max_rec_cap:
                             logger.info(f"🛡️ [Recovery Cap] Pending recovery stake capped from {self._pending_recovery_stake:.2f} KES to maximum ceiling {max_rec_cap:.2f} KES.")
                             self._pending_recovery_stake = max_rec_cap
-                        logger.info(f"⏳ [Intelligent Recovery Buffer] Queued net secondary deficit of {_total_queue:.2f} KES into pending recovery (Total Pending: {self._pending_recovery_stake:.2f} KES).")
+                        logger.info(f"⏳ [Intelligent Recovery Buffer] Queued uncovered secondary deficit of {_uncovered_queue:.2f} KES into pending recovery (Total Pending: {self._pending_recovery_stake:.2f} KES | P2 paused={_paused_now}).")
                     elif not self.recovery_enabled:
-                        logger.info(f"ℹ️ [Recovery Disabled] Recovery is disabled by user command. Lost stake of {_total_queue:.2f} KES will not be absorbed into Martingale.")
+                        logger.info(f"ℹ️ [Recovery Disabled] Recovery is disabled by user command. Lost stake of {_uncovered_queue:.2f} KES will not be absorbed into Martingale.")
+                    elif _res_absorbed > 0 and _uncovered_queue <= 0:
+                        logger.info(f"🏦 [P2 Self-Absorbed] P2 own reserve absorbed {_res_absorbed:.2f} KES stop loss (remaining reserve={self.p2_own_reserve:.2f} KES); P1 unburdened.")
                     # Hygiene: FAILED is terminal for this chain — move to IDLE so flush/activation not blocked
                     self.sec_state = "IDLE"
                     self.sec_bet_round_no = 0
                     self.sec_current_stake = 0.0
-                    logger.info(f"♻️ [P2 Loss Hygiene] FAILED→IDLE | cooldown={self.sec_cooldown_rounds} lock_until={getattr(self, '_sec_loss_lock_until_round', 0)} pending_rec={self._pending_recovery_stake:.2f}")
+                    logger.info(f"♻️ [P2 Loss Hygiene] FAILED→IDLE | cooldown={self.sec_cooldown_rounds} lock_until={getattr(self, '_sec_loss_lock_until_round', 0)} pending_rec={self._pending_recovery_stake:.2f} paused={getattr(self, 'p2_paused_for_p1_recovery', False)}")
 
         elif self.sec_state == "SKIPPING_ROUND":
             # Advance after the bet-1 round (any later round_no — was exact +1 only → stuck forever)
@@ -10699,6 +11428,29 @@ class BettingManager:
             except Exception as gov_eval_err:
                 logger.debug(f"AdaptiveGovernor round observation error: {gov_eval_err}")
 
+        # Flush deferred restart rejoin alert (sent once event loop is running)
+        if getattr(self, "_rejoin_restart_alert_pending", False) and self.is_recovery_rejoin_active():
+            self._rejoin_restart_alert_pending = False
+            self._schedule_rejoin_alert(self.format_recovery_rejoin_status())
+
+        # Deferred rejoin decision after an in-flight bet settles post-recovery
+        if (
+            getattr(self, "_rejoin_pending_after_settlement", False) is True
+            and getattr(self, "_p1_bet_active", False) is not True
+            and getattr(self, "_p1_unknown_order", False) is not True
+        ):
+            _rj_reason = str(getattr(self, "_rejoin_pending_reason", "") or "recovery")
+            self._rejoin_pending_after_settlement = False
+            self._rejoin_pending_reason = ""
+            if int(getattr(self.engine, "martingale_step", 0) or 0) >= 1 or float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0) > 0.0:
+                self._arm_recovery_rejoin(reason=_rj_reason, round_no=round_no, announce=True)
+            else:
+                logger.info(f"✅ [Recovery Rejoin] In-flight bet settled cleanly after '{_rj_reason}'; no rejoin wait required.")
+
+        # While waiting to rejoin, keep the engine parked before observe() so streak updates cleanly.
+        if self.is_recovery_rejoin_active():
+            self._park_engine_for_rejoin()
+
         # Compute Central Sequence Hazard before decision making
         primary_step = self.engine.martingale_step + 1 if (getattr(self.engine, "active_bet_sequence", False) or self.engine.martingale_step > 0) else 0
         seq_hazard = self._safe_hazard_evaluation(primary_step=primary_step)
@@ -10738,6 +11490,32 @@ class BettingManager:
             )
         except TypeError:
             sig, stake, reason = self.engine.observe(crash_val, round_no, player_count=player_count, total_win=total_win)
+
+        # Evaluate Interrupted-Sequence Rejoin Gate immediately after observe() updates live current_streak
+        rejoin_wait_active = False
+        rejoin_wait_reason = ""
+        rejoin_triggered_this_round = False
+        rejoin_stake = 0.0
+        rejoin_reason = ""
+        if self.is_recovery_rejoin_active():
+            _rj_eval = self._evaluate_recovery_rejoin_tick(
+                round_no=int(round_no or 0),
+                crash_val=float(crash_val),
+                session_locked=bool(session_locked),
+            )
+            if _rj_eval.get("action") == "REJOIN":
+                rejoin_triggered_this_round = True
+                rejoin_stake = float(_rj_eval.get("stake", 0.0) or 0.0)
+                rejoin_reason = str(_rj_eval.get("reason", ""))
+                sig = "BET"
+                stake = rejoin_stake
+                reason = rejoin_reason
+            else:
+                rejoin_wait_active = True
+                rejoin_wait_reason = str(_rj_eval.get("reason", "[REJOIN WAIT]"))
+                sig = "WAIT"
+                stake = 0.0
+                reason = rejoin_wait_reason
         # Periodically persist NRO checkpoint (weights + skill history) during live runs
         if (
             int(round_no or 0) > 0
@@ -11019,6 +11797,7 @@ class BettingManager:
             and not is_sess_cooldown
             and not is_seq_hazard_critical
             and secondary_capital_allowed
+            and not bool(getattr(self, "p2_paused_for_p1_recovery", False))
             and self.panel2_enabled
         )
         exploit_ok = (
@@ -11516,6 +12295,7 @@ class BettingManager:
                 absorbed_rec = float(_rec.get("absorbed", 0.0) or 0.0)
                 if absorbed_rec >= 1.0:
                     self._pending_recovery_stake = float(_rec["new_pending"])
+                    self._record_p1_recovery_absorption(absorbed_rec, source="p1_deep_step")
                     # Keep active_seq_drawdown strictly equal to ACTUAL realized losses (no pre-settlement double-count!)
                     expected_step_stake = max(nominal_step_stake, float(_rec["new_stake"]))
                     nominal_step_stake = expected_step_stake
@@ -11566,6 +12346,7 @@ class BettingManager:
                 absorbed_recovery = float(_rec.get("absorbed", 0.0) or 0.0)
                 if absorbed_recovery >= 1.0:
                     self._pending_recovery_stake = float(_rec["new_pending"])
+                    self._record_p1_recovery_absorption(absorbed_recovery, source="p1_step0_entry")
                     stake = float(_rec["new_stake"])
                     reason += f" (P2 recovery +{absorbed_recovery:.0f} KES → stake {stake:.0f})"
                     logger.info(
@@ -11635,6 +12416,7 @@ class BettingManager:
                         else:
                             stake = float(_rec.get("new_stake", unit) or unit)
                             self._pending_recovery_stake = float(_rec.get("new_pending", pending_now))
+                            self._record_p1_recovery_absorption(absorbed, source="p1_near_t")
                             sig = "BET"
                             reason = (
                                 f"[P2Rec Near-T] streak={streak} T={T} absorb={absorbed:.0f} "
@@ -11888,6 +12670,21 @@ class BettingManager:
                     reason or f"Streak {streak_now} < T={t_now}",
                 )
 
+        # Authoritative Recovery Rejoin enforcement (prevents AGM Bypass, Near-T, or VATAR overrides)
+        if rejoin_wait_active:
+            self._park_engine_for_rejoin()
+            sig = "WAIT"
+            stake = 0.0
+            reason = rejoin_wait_reason
+            self.engine.last_signal = "WAIT"
+            self.engine.last_reason = rejoin_wait_reason
+        elif rejoin_triggered_this_round:
+            sig = "BET"
+            stake = rejoin_stake
+            reason = rejoin_reason
+            self.engine.last_signal = "BET"
+            self.engine.last_reason = rejoin_reason
+
         old_sig = self.last_signal
         self.last_signal = sig
         self.last_stake = stake
@@ -12139,8 +12936,10 @@ class BettingManager:
             )
             asyncio.create_task(self.send_telegram_alert(alert_msg))
 
-        # Ensure panels are located and configured ONLY if auto bet is enabled
-        if self.auto_bet_enabled:
+        recovery_hold_active = self._is_recovery_bet_hold_active() or rejoin_wait_active
+
+        # Ensure panels are located and configured ONLY if auto bet is enabled and not in recovery hold
+        if self.auto_bet_enabled and not recovery_hold_active:
             if not self.panels:
                 await self.ensure_fresh_panels()
             
@@ -12150,7 +12949,7 @@ class BettingManager:
                 if config_success:
                     self.auto_cashout_configured = True
         
-        if self.auto_bet_enabled and not self.panels:
+        if self.auto_bet_enabled and not recovery_hold_active and not self.panels:
             self.log_error("handle_round_end", "PANELS_MISSING", "Cannot execute betting action: Betting panels are not available.")
             self.save_status([])
             return
@@ -12165,7 +12964,11 @@ class BettingManager:
         if hasattr(self, "scraper") and self.scraper:
             mode = getattr(self.scraper, "system_mode", "RUNNING")
 
-        is_betting_active = self.auto_bet_enabled and mode == "RUNNING"
+        is_betting_active = self.auto_bet_enabled and mode == "RUNNING" and not recovery_hold_active
+        if recovery_hold_active and self.auto_bet_enabled and mode == "RUNNING":
+            logger.info(
+                f"⏸️ [Recovery Hold] Round #{round_no} processed for settlement/state only; new bets suppressed."
+            )
 
         # Balance Protection Check on Primary Stake
         if is_betting_active and sig == "BET" and stake > 0:
@@ -12340,17 +13143,38 @@ class BettingManager:
                 logger.info("ℹ️ [Panel 1 Blocked] Betting on primary panel is disabled by user command (/panel1_off).")
                 primary_action = "CANCEL"
             elif sig == "BET" and stake > 0:
-                # Capital Reservation & Solvency Check
-                alloc = self.capital_reservation.allocate(self.current_balance or 0.0) if hasattr(self, "capital_reservation") and self.capital_reservation else None
-                if alloc and not self.capital_reservation.can_panel1_bet(alloc, stake):
+                # Hard Step-1 Streak Invariant Guard (blocks #5063 post-break & #6950 FAILED_CLICK streak=0 entries)
+                _cur_step_g = int(getattr(self.engine, "martingale_step", 0) or 0)
+                _cur_dd_g = float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0)
+                _cur_streak_g = int(getattr(self.engine, "current_streak", 0) or 0)
+                _cur_t_g = int(getattr(self.engine, "current_T", 1) or 1)
+                _is_near_t_g = "[P2Rec Near-T]" in str(reason or "")
+                _is_fresh_step1_g = (_cur_step_g == 0 and _cur_dd_g <= 1e-9 and not bool(getattr(self, "_turbo_owns_p1", False)))
+                if _is_fresh_step1_g and not _is_near_t_g and _cur_streak_g < _cur_t_g:
                     logger.warning(
-                        f"🛡️ [CapitalReservation] Panel 1 bet refused: stake {stake:.2f} KES "
-                        f"exceeds safe cushion headroom ({alloc.total_balance - 5.0:.2f} KES)."
+                        f"🛑 [Step-1 Streak Guard] Blocked phantom BET dispatch on Round #{round_no}: "
+                        f"streak={_cur_streak_g} < T={_cur_t_g} (step=0, dd=0.00)"
                     )
+                    if bool(getattr(self.engine, "active_bet_sequence", False)):
+                        self._drop_engine_sequence()
+                    sig = "WAIT"
+                    stake = 0.0
+                    self.last_signal = "WAIT"
+                    self.last_stake = 0.0
+                    self.last_reason = f"[Step-1 Streak Guard] Blocked streak={_cur_streak_g} < T={_cur_t_g}"
                     primary_action = "CANCEL"
                 else:
-                    primary_action = "BET"
-                    primary_stake = stake
+                    # Capital Reservation & Solvency Check
+                    alloc = self.capital_reservation.allocate(self.current_balance or 0.0) if hasattr(self, "capital_reservation") and self.capital_reservation else None
+                    if alloc and not self.capital_reservation.can_panel1_bet(alloc, stake):
+                        logger.warning(
+                            f"🛡️ [CapitalReservation] Panel 1 bet refused: stake {stake:.2f} KES "
+                            f"exceeds safe cushion headroom ({alloc.total_balance - 5.0:.2f} KES)."
+                        )
+                        primary_action = "CANCEL"
+                    else:
+                        primary_action = "BET"
+                        primary_stake = stake
             else:
                 primary_action = "CANCEL"
         else:
@@ -12505,6 +13329,12 @@ class BettingManager:
             if primary_blocked and not is_forced:
                 logger.info(f"🛡️ [Primary Sequence Exclusion] Secondary Panel Bet 1 locked out (Primary Martingale active: Step {primary_step}/{self.engine.current_M} > max allowed step {max_allowed_step}).")
                 self.sec_state = "IDLE"
+            elif bool(getattr(self, "p2_paused_for_p1_recovery", False)) and not is_forced:
+                logger.info(
+                    f"⏸️ [P2 Paused for P1 Recovery] Waiting for Panel 1 to recover "
+                    f"{float(getattr(self, 'p2_pause_debt_remaining', 0.0) or 0.0):.2f} KES threshold."
+                )
+                self.sec_state = "IDLE"
             elif (self.sec_cooldown_rounds > 0 or not self.is_secondary_requalified()) and not is_forced:
                 logger.info(f"⏳ [Secondary Panel Gate] Secondary Bet 1 blocked by cooldown ({self.sec_cooldown_rounds} rounds left) or requalification (Hits: {self.sec_consecutive_hits}/{getattr(self, 'sec_consecutive_hits_required', 1)}, WindowHits: {getattr(self, 'sec_requalify_hits', 2)}/{getattr(self, 'sec_requalify_window', 5)}).")
                 self.sec_state = "IDLE"
@@ -12606,7 +13436,7 @@ class BettingManager:
                                 floor=float(self.min_stake or 1.0),
                             )
                             self.sec_current_stake = secondary_stake
-                        else:
+                        elif not recovery_hold_active:
                             logger.info(
                                 f"ℹ️ Automated betting is disabled. Simulated placement of "
                                 f"secondary panel Bet 1 (Target: {self.sec_target_multiplier:.2f}x):"
@@ -12655,32 +13485,61 @@ class BettingManager:
                 )
                 asyncio.create_task(self.send_telegram_alert(abort_msg))
             else:
-                logger.info(
-                    f"📈 [Compound Continue] Step {self.sec_compound_step + 1}/{self.sec_target_rounds} | "
-                    f"stake={self.sec_current_stake:.2f} KES | P1_step={primary_step_now} | 2x_rate={recent_2x_rate*100:.0f}%"
-                )
-                
-                # Balance protection check
-                can_place_sec = True
-                _p2_bal = float(self.get_wagerable_balance())
-                if _p2_bal - float(self.sec_current_stake) < 5.0:
-                    logger.warning(
-                        f"🚨 [BALANCE PROTECTION] Cannot place secondary compound bet of {self.sec_current_stake} KES. "
-                        f"Wagerable {_p2_bal:.2f} KES is insufficient."
-                    )
-                    can_place_sec = False
-                    self.sec_state = "IDLE"
-                
-                if can_place_sec:
-                    if not self.panel2_enabled:
-                        logger.info("ℹ️ [Panel 2 Blocked] Secondary panel betting is disabled by user command (/panel2_off).")
-                    elif is_betting_active:
-                        secondary_action = "BET"
-                        secondary_stake = self.sec_current_stake
+                # Intelligence-driven entry timing for Compound Bet 1 (step 0)
+                _entry_ok = True
+                _entry_reason = "mid_chain_continue"
+                if int(getattr(self, "sec_compound_step", 0) or 0) == 0:
+                    _entry_ok, _entry_reason = self._p2_compound_entry_ready(int(round_no), primary_step_now=primary_step_now)
+                if not _entry_ok:
+                    self._p2_compound_wait_rounds = int(getattr(self, "_p2_compound_wait_rounds", 0) or 0) + 1
+                    _max_wait = int(getattr(self, "p2_compound_max_wait_rounds", 6) or 6)
+                    if self._p2_compound_wait_rounds >= _max_wait:
+                        _held = max(0.0, float(getattr(self, "_p2_pending_chain_profit", 0.0) or 0.0))
+                        self._p2_pending_chain_profit = 0.0
+                        self._p2_compound_wait_rounds = 0
+                        if _held > 0:
+                            self.bank_to_reserve(_held, source="p2_compound_deferred_banked")
+                            self._record_p2_reserve_credit(_held, source="p2_compound_deferred_banked")
+                        self.sec_state = "COMPLETED"
+                        self.sec_current_stake = 0.0
+                        self.sec_configured_multiplier = None
+                        self.sec_cooldown_rounds = max(int(getattr(self, "sec_cooldown_rounds", 0) or 0), 2)
+                        logger.info(
+                            f"🏦 [P2 Intel Compound Expired] No supportive entry within {_max_wait} rounds ({_entry_reason}) "
+                            f"| safely banked Bet-1 profit={_held:.2f} KES → COMPLETED"
+                        )
                     else:
-                        logger.info(f"ℹ️ Automated betting is disabled. Simulated placement of secondary compounding step {self.sec_compound_step + 1}:")
-                        self.sec_state = "COMPOUNDING_PENDING"
-                        self.sec_bet_round_no = round_no + 1
+                        logger.info(
+                            f"🧠 [P2 Intel Compound Hold] Waiting ({self._p2_compound_wait_rounds}/{_max_wait}): {_entry_reason}"
+                        )
+                else:
+                    self._p2_compound_wait_rounds = 0
+                    logger.info(
+                        f"📈 [Compound Continue] Step {self.sec_compound_step + 1}/{self.sec_target_rounds} | "
+                        f"stake={self.sec_current_stake:.2f} KES | P1_step={primary_step_now} | 2x_rate={recent_2x_rate*100:.0f}% | entry={_entry_reason}"
+                    )
+
+                    # Balance protection check
+                    can_place_sec = True
+                    _p2_bal = float(self.get_wagerable_balance())
+                    if _p2_bal - float(self.sec_current_stake) < 5.0:
+                        logger.warning(
+                            f"🚨 [BALANCE PROTECTION] Cannot place secondary compound bet of {self.sec_current_stake} KES. "
+                            f"Wagerable {_p2_bal:.2f} KES is insufficient."
+                        )
+                        can_place_sec = False
+                        self.sec_state = "IDLE"
+
+                    if can_place_sec:
+                        if not self.panel2_enabled:
+                            logger.info("ℹ️ [Panel 2 Blocked] Secondary panel betting is disabled by user command (/panel2_off).")
+                        elif is_betting_active:
+                            secondary_action = "BET"
+                            secondary_stake = self.sec_current_stake
+                        elif not recovery_hold_active:
+                            logger.info(f"ℹ️ Automated betting is disabled. Simulated placement of secondary compounding step {self.sec_compound_step + 1}:")
+                            self.sec_state = "COMPOUNDING_PENDING"
+                            self.sec_bet_round_no = round_no + 1
 
         # Floor stakes to whole KES (canonical P0 policy — never round up!)
         if primary_action == "BET" and primary_stake > 0:
@@ -12690,8 +13549,12 @@ class BettingManager:
             else:
                 primary_action = "WAIT"
                 primary_stake = 0.0
+        # Never pile Panel 2 or P2-Hunter onto a deep recovery rejoin round.
+        if rejoin_triggered_this_round:
+            secondary_action = "WAIT"
+            secondary_stake = 0.0
         # P2-Hunter: if base P2 idle, try high-odds hunter ticket (non-shadow)
-        if secondary_action != "BET":
+        if secondary_action != "BET" and is_betting_active and not rejoin_triggered_this_round:
             try:
                 _h_act, _h_stk, _h_tgt = self.hunter_try_place(
                     int(round_no),
@@ -13293,6 +14156,14 @@ class BettingManager:
                             max(0.0, float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0) - _dd_delta), 2
                         )
                         self._pending_inj_drawdown_delta = 0.0
+                    # Roll back phantom Step-1 sequence lock on explicit pre-click rejection (fixes #6950 FAILED_CLICK at streak=0)
+                    if (
+                        int(getattr(self.engine, "martingale_step", 0) or 0) == 0
+                        and float(getattr(self.engine, "active_seq_drawdown", 0.0) or 0.0) <= 1e-9
+                        and bool(getattr(self.engine, "active_bet_sequence", False))
+                    ):
+                        logger.info("🧹 [FAILED_CLICK Hygiene] Clearing phantom Step-1 sequence lock (no prior wager committed).")
+                        self._drop_engine_sequence()
                     # Roll back the pre-committed injection ONLY on explicit rejection (never UNKNOWN)
                     if getattr(self, "injector", None) is not None and self.injector.pending_bet is not None:
                         try:
@@ -17658,6 +18529,9 @@ class BettingManager:
             else:
                 await self.update_balance()
                 recal_report = self.recalibrate_session_with_available_returns()
+                if command in ("/unlock_session", "/resume_session") and hasattr(self, "scraper") and self.scraper and hasattr(self.scraper, "release_recovery_hold"):
+                    if self.scraper.release_recovery_hold(reason=f"telegram:{command}", force=True) is True:
+                        recal_report += "\n• Recovery Safety Hold: *RELEASED*"
                 response_text = recal_report
         elif command in ("/set_retain", "/set_retain_fraction", "/set_profit_retain"):
             if not args:
@@ -18648,17 +19522,67 @@ class BettingManager:
                 if "bot" not in self.config:
                     self.config["bot"] = {}
                 self.config["bot"]["auto_bet"] = True
-                self.save_config_file()
-                self.save_status()
-                response_text = (
-                    "🟢 *System Mode: RUNNING* 🟢\n\n"
-                    "• Scraper stream scanning is *ACTIVE*.\n"
-                    "• Health auditing and heartbeats are *ACTIVE*.\n"
-                    "• Session locks cleared / reset.\n"
-                    "• Automated Betting is **ENABLED**."
-                )
+                if self.is_recovery_rejoin_active():
+                    self.save_config_file()
+                    self.save_status()
+                    response_text = (
+                        "⏳ *System Mode: RUNNING — REJOIN WAIT PRESERVED*\n\n"
+                        f"{self.format_recovery_rejoin_status()}"
+                    )
+                else:
+                    hold_released = False
+                    if hasattr(self.scraper, "release_recovery_hold"):
+                        hold_released = self.scraper.release_recovery_hold(reason=f"telegram:{command}", force=True) is True
+                    self.save_config_file()
+                    self.save_status()
+                    hold_line = "\n• Recovery Safety Hold: *RELEASED*" if hold_released else ""
+                    response_text = (
+                        "🟢 *System Mode: RUNNING* 🟢\n\n"
+                        "• Scraper stream scanning is *ACTIVE*.\n"
+                        "• Health auditing and heartbeats are *ACTIVE*.\n"
+                        "• Session locks cleared / reset."
+                        f"{hold_line}\n"
+                        "• Automated Betting is **ENABLED**."
+                    )
             else:
                 response_text = "❌ *Error:* Scraper instance is not connected."
+
+        elif command in ("/rejoin_status", "/recovery_status"):
+            response_text = self.format_recovery_rejoin_status()
+
+        elif command in ("/resume_normal", "/rejoin_cancel", "/skip_rejoin", "/cancel_rejoin"):
+            if bool(getattr(self, "_operator_halt_active", False)):
+                response_text = (
+                    "⛔ *RESUME NORMAL REFUSED — PERSISTENT OPERATOR HALT ACTIVE*\n\n"
+                    f"• *Reason:* `{getattr(self, '_operator_halt_reason', '')}`\n"
+                    "• Run `/halt_reset` explicitly after reconciling pending/frozen state before `/resume_normal`."
+                )
+            else:
+                rj_res = self.cancel_recovery_rejoin(reason=f"telegram:{command}", actor=str(chat_id))
+                self.auto_bet_enabled = True
+                if "bot" not in self.config:
+                    self.config["bot"] = {}
+                self.config["bot"]["auto_bet"] = True
+                if hasattr(self, "scraper") and self.scraper:
+                    self.scraper.system_mode = "RUNNING"
+                    if hasattr(self.scraper, "release_recovery_hold"):
+                        self.scraper.release_recovery_hold(reason=f"telegram:{command}", force=True)
+                self.last_signal = "WAIT"
+                self.last_reason = "Normal betting resumed via operator command."
+                self.save_config_file()
+                self.save_status()
+                abandoned_line = (
+                    f"\n• Cancelled Rejoin: depth `{rj_res['interrupted_depth']}` (`abandoned_drawdown={rj_res['abandoned_drawdown']:.2f} KES`)"
+                    if rj_res.get("was_active") else ""
+                )
+                response_text = (
+                    "🟢 *NORMAL BETTING RESUMED* 🟢\n\n"
+                    "• Recovery Rejoin Wait: *CLEARED*\n"
+                    "• Recovery Safety Hold: *RELEASED*"
+                    f"{abandoned_line}\n"
+                    "• System Mode: *RUNNING* | Auto-Bet: *ENABLED*\n"
+                    "• Fresh sequences will enter under normal trigger `T` rules."
+                )
 
         elif command == "/clear_locks":
             if bool(getattr(self, "_operator_halt_active", False)):
@@ -18685,12 +19609,22 @@ class BettingManager:
                     self.config["bot"]["auto_bet"] = True
                 self.last_signal = "WAIT"
                 self.last_reason = "Session locks manually reset via command."
+                rj_res = self.cancel_recovery_rejoin(reason=f"telegram:{command}", actor=str(chat_id))
+                hold_released = False
+                if hasattr(self, "scraper") and self.scraper and hasattr(self.scraper, "release_recovery_hold"):
+                    hold_released = self.scraper.release_recovery_hold(reason=f"telegram:{command}", force=True) is True
                 self.save_config_file()
                 self.save_status()
+                rj_line = (
+                    f"\n• Rejoin Wait: *CANCELLED* (depth `{rj_res['interrupted_depth']}`)"
+                    if rj_res.get("was_active") else ""
+                )
                 response_text = (
                     "🔓 *SESSION LOCKS CLEARED & RESET* 🔓\n\n"
                     "• Stop-Loss Lock: *RELEASED*\n"
                     "• Profit-Target Lock: *RELEASED*\n"
+                    f"• Recovery Safety Hold: *{'RELEASED' if hold_released else 'CLEAR'}*"
+                    f"{rj_line}\n"
                     "• Session Active: *TRUE*\n"
                     "• Session Profit: `0.00 KES` (Reset)\n"
                     "• Auto-Betting: *ENABLED*\n"

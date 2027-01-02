@@ -814,7 +814,9 @@ class AviatorScraper:
         self._recovery_pause_reason = ""
         self._recovery_confirm_rounds = 0
         self._recovery_confirm_rounds_required = int(CFG.get("recovery_confirm_rounds", 2) or 2)
+        self._recovery_interrupted_seq = False
         self._recovery_interrupted_seq_alerted = False
+        self._recovery_hold_waiting_logged = False
         self._last_recovery_ts = 0.0
         self._recovery_retries = 0
         self._last_drift_check_ts = 0.0
@@ -1373,7 +1375,8 @@ class AviatorScraper:
                 if save_round(record):
                     self._diag["rounds_persisted"] += 1
 
-            if self.betting_manager and not self._should_hold_betting_after_recovery(is_live_round=True):
+            if self.betting_manager:
+                hold_betting = self._should_hold_betting_after_recovery(is_live_round=True)
                 try:
                     await self.betting_manager.handle_round_end(
                         crash_mult,
@@ -1386,6 +1389,8 @@ class AviatorScraper:
                     )
                 except Exception as be:
                     logger.error(f"❌ Error during betting manager execution: {be}", exc_info=True)
+                if hold_betting:
+                    logger.debug(f"⏸️ [Recovery Gate] Round #{rnum} forwarded for settlement/state only (new bets held).")
 
             # Chat Rain: attempt claim only in idle gaps (never during active sequences)
             try:
@@ -1462,36 +1467,109 @@ class AviatorScraper:
         except Exception:
             return False
 
+    def _has_unresolved_sequence_or_bets(self) -> bool:
+        """True when betting manager still has an active sequence or unresolved open/pending bet."""
+        bm = getattr(self, "betting_manager", None)
+        if bm is None:
+            return False
+        eng = getattr(bm, "engine", None)
+        if eng is not None:
+            if getattr(eng, "active_bet_sequence", False) is True:
+                return True
+            raw_step = getattr(eng, "martingale_step", 0)
+            if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool) and int(raw_step) > 0:
+                return True
+        for flag in ("_p1_bet_active", "_p1_unknown_order", "_p2_unknown_order", "_p2_bet_active"):
+            if getattr(bm, flag, False) is True:
+                return True
+        if callable(getattr(bm, "is_recovery_rejoin_active", None)) and bm.is_recovery_rejoin_active() is True:
+            return True
+        rejoin_state = getattr(bm, "_recovery_rejoin", None)
+        if isinstance(rejoin_state, dict) and rejoin_state.get("active") is True:
+            return True
+        if getattr(bm, "_rejoin_pending_after_settlement", False) is True:
+            return True
+        sec_state = getattr(bm, "sec_state", "IDLE")
+        if isinstance(sec_state, str) and sec_state in ("BET_1_PENDING", "COMPOUNDING_PENDING"):
+            return True
+        return False
+
     def _pause_betting_for_recovery(self, reason: str, announce: bool = True) -> None:
         """Hold new live bets during recovery until fresh rounds arrive and session is verified."""
         was_paused = bool(getattr(self, "_recovery_paused_betting", False))
         self._recovery_paused_betting = True
         self._recovery_pause_reason = str(reason or "recovery")
         self._recovery_confirm_rounds = 0
+        self._recovery_hold_waiting_logged = False
         if not was_paused:
-            logger.warning(f"⏸️ Betting paused during browser recovery ({self._recovery_pause_reason}). Round scraping continues once restored.")
-        if announce and not getattr(self, "_recovery_interrupted_seq_alerted", False):
-            bm = getattr(self, "betting_manager", None)
-            eng = getattr(bm, "engine", None) if bm is not None else None
-            seq_active = bool(
-                eng is not None and (getattr(eng, "active_bet_sequence", False) or int(getattr(eng, "martingale_step", 0) or 0) > 0)
-            )
-            if seq_active and bm is not None:
+            logger.warning(f"⏸️ Betting paused during browser recovery ({self._recovery_pause_reason}). Live rounds will still settle open bets; new bets are held.")
+        # Always flag interrupted sequences/open bets regardless of `announce` so silent callers
+        # (e.g. tab close) can never bypass the recovery safety hold.
+        bm = getattr(self, "betting_manager", None)
+        seq_active = self._has_unresolved_sequence_or_bets()
+        if seq_active:
+            self._recovery_interrupted_seq = True
+            rejoin_armed = False
+            if bm is not None:
+                notify_fn = getattr(bm, "notify_recovery_interruption", None)
+                if callable(notify_fn):
+                    try:
+                        res = notify_fn(reason=self._recovery_pause_reason)
+                        rejoin_armed = (res is True)
+                    except Exception as n_err:
+                        logger.debug(f"notify_recovery_interruption skipped: {n_err}")
+            if rejoin_armed:
                 self._recovery_interrupted_seq_alerted = True
-                step_num = int(getattr(eng, "martingale_step", 0) or 0)
+            elif announce and bm is not None and not getattr(self, "_recovery_interrupted_seq_alerted", False):
+                self._recovery_interrupted_seq_alerted = True
+                eng = getattr(bm, "engine", None)
+                raw_step = getattr(eng, "martingale_step", 0) if eng is not None else 0
+                step_num = int(raw_step) if isinstance(raw_step, (int, float)) and not isinstance(raw_step, bool) else 0
                 msg = (
                     "🚨 *[RECOVERY SAFETY HOLD]* 🚨\n\n"
-                    f"• Browser recovery triggered (`{self._recovery_pause_reason}`) while a martingale sequence was active (step={step_num}).\n"
-                    "• New bets are *PAUSED* during recovery and will wait for fresh rounds + reconciliation.\n"
-                    "• Please verify open bets/balance on SportPesa before resuming automated wagering."
+                    f"• Browser recovery triggered (`{self._recovery_pause_reason}`) while a martingale sequence or open bet was active (step={step_num}).\n"
+                    "• New bets are *PAUSED* during recovery (live rounds still update state/settle open bets).\n"
+                    "• If a recorded loss remains after settlement, the system will wait patiently for the equivalent trigger + depth before rejoining.\n"
+                    "• Use `/rejoin_status` to monitor or `/resume_normal` to resume normal betting."
                 )
                 try:
                     self._spawn_background(bm.send_telegram_alert(msg))
                 except Exception:
                     pass
 
+    def release_recovery_hold(self, reason: str = "operator_resume", force: bool = False) -> bool:
+        """Lift the post-recovery betting hold. Returns True if an active hold was released."""
+        if not force:
+            if (
+                bool(getattr(self, "_reloading", False))
+                or bool(getattr(self, "_recovery_in_progress", False))
+                or not self._is_context_alive()
+                or not bool(getattr(self, "ws_connected", False))
+            ):
+                logger.warning(
+                    f"⚠️ [Recovery Gate] Refused to release hold ({reason}): recovery or live stream not ready."
+                )
+                return False
+        was_held = bool(
+            getattr(self, "_recovery_paused_betting", False)
+            or getattr(self, "_recovery_interrupted_seq", False)
+            or getattr(self, "_recovery_interrupted_seq_alerted", False)
+        )
+        prev_reason = str(getattr(self, "_recovery_pause_reason", "") or "recovery")
+        self._recovery_paused_betting = False
+        self._recovery_pause_reason = ""
+        self._recovery_confirm_rounds = 0
+        self._recovery_interrupted_seq = False
+        self._recovery_interrupted_seq_alerted = False
+        self._recovery_hold_waiting_logged = False
+        if was_held:
+            logger.info(
+                f"✅ [Recovery Gate] Recovery hold released (cause='{prev_reason}', released_by='{reason}')."
+            )
+        return was_held
+
     def _should_hold_betting_after_recovery(self, is_live_round: bool = True) -> bool:
-        """Return True while post-recovery safety confirmation is still pending."""
+        """Return True while new bets must stay held during/after recovery (rounds still settle)."""
         if bool(getattr(self, "_reloading", False)) or bool(getattr(self, "_recovery_in_progress", False)):
             return True
         if not bool(getattr(self, "_recovery_paused_betting", False)):
@@ -1502,34 +1580,51 @@ class AviatorScraper:
             self._recovery_confirm_rounds = 0
             return True
         req = max(1, int(getattr(self, "_recovery_confirm_rounds_required", 2) or 2))
-        self._recovery_confirm_rounds = int(getattr(self, "_recovery_confirm_rounds", 0) or 0) + 1
+        prev_confirm = int(getattr(self, "_recovery_confirm_rounds", 0) or 0)
+        self._recovery_confirm_rounds = min(req, prev_confirm + 1)
         if self._recovery_confirm_rounds < req:
             logger.info(
                 f"⏳ [Recovery Gate] Confirming fresh live stream before resuming betting "
                 f"({self._recovery_confirm_rounds}/{req})."
             )
             return True
-        # Check if an interrupted martingale sequence existed — keep hold active for operator verification.
         reason = str(getattr(self, "_recovery_pause_reason", "") or "recovery")
-        interrupted_seq = bool(getattr(self, "_recovery_interrupted_seq_alerted", False))
+        interrupted_seq = bool(
+            getattr(self, "_recovery_interrupted_seq", False)
+            or getattr(self, "_recovery_interrupted_seq_alerted", False)
+        )
         if interrupted_seq:
-            logger.warning(
-                f"⚠️ [Recovery Gate] Fresh stream confirmed ({req} rounds) after '{reason}', "
-                "but an active martingale sequence was interrupted — keeping betting hold active until operator reconciles/resumes."
+            if self._has_unresolved_sequence_or_bets():
+                if not getattr(self, "_recovery_hold_waiting_logged", False):
+                    self._recovery_hold_waiting_logged = True
+                    logger.warning(
+                        f"⚠️ [Recovery Gate] Fresh stream confirmed ({req} rounds) after '{reason}', "
+                        "but an interrupted sequence/open bet is still unresolved — holding new bets until it clears "
+                        "or operator resumes via /run or /clear_locks."
+                    )
+                return True
+            logger.info(
+                f"✅ [Recovery Gate] Interrupted sequence cleared/settled after {req} fresh rounds ('{reason}'). "
+                "Releasing recovery hold."
             )
-            return True
         self._recovery_paused_betting = False
         self._recovery_pause_reason = ""
         self._recovery_confirm_rounds = 0
+        self._recovery_interrupted_seq = False
         self._recovery_interrupted_seq_alerted = False
+        self._recovery_hold_waiting_logged = False
         logger.info(f"✅ [Recovery Gate] Fresh stream confirmed ({req} rounds) after '{reason}'. Betting gate released.")
         bm = getattr(self, "betting_manager", None)
         if bm is not None:
             try:
+                resolved_note = (
+                    "\n• Interrupted sequence/open bet is now cleared."
+                    if interrupted_seq else ""
+                )
                 self._spawn_background(bm.send_telegram_alert(
                     f"🟢 *AUTO-RECOVERY COMPLETE* 🟢\n\n"
                     f"• Cause: `{reason}`\n"
-                    f"• Stream confirmed live with *{req}* fresh rounds.\n"
+                    f"• Stream confirmed live with *{req}* fresh rounds.{resolved_note}\n"
                     f"• Automated monitoring/betting gate released."
                 ))
             except Exception:
@@ -1567,7 +1662,7 @@ class AviatorScraper:
             self._on_context_closed()
             return
         logger.warning("⚠️ Active game tab closed unexpectedly! Scheduling tab/browser recovery...")
-        self._pause_betting_for_recovery("page_closed_unexpectedly", announce=False)
+        self._pause_betting_for_recovery("page_closed_unexpectedly", announce=True)
         try:
             self._spawn_background(
                 self._request_recovery("page_closed_unexpectedly", level=2, preserve_profile=True)
@@ -2512,8 +2607,11 @@ class AviatorScraper:
             self._diag["crash_events_dispatched"] += 1
             self._diag["rounds_persisted"] += 1
 
-            # CRITICAL: never invoke live betting logic on catch-up backlog rounds or during recovery hold!
-            if not is_catchup and self.betting_manager and not self._should_hold_betting_after_recovery(is_live_round=True):
+            # CRITICAL: never invoke live betting logic on catch-up backlog rounds!
+            # During recovery hold, still forward live rounds so open bets settle and state updates continue;
+            # betting_manager suppresses new bet placement while recovery hold flags are active.
+            if not is_catchup and self.betting_manager:
+                hold_betting = self._should_hold_betting_after_recovery(is_live_round=True)
                 try:
                     await self.betting_manager.handle_round_end(
                         float(mult),
@@ -2526,6 +2624,8 @@ class AviatorScraper:
                     )
                 except Exception as be:
                     logger.error(f"❌ Error during betting manager execution: {be}", exc_info=True)
+                if hold_betting:
+                    logger.debug(f"⏸️ [Recovery Gate] Live round #{assigned_rnum} forwarded for settlement/state only (new bets held).")
 
             if not is_catchup:
                 skip_optional_action = bool(getattr(self, "_skip_next_round_action", False))

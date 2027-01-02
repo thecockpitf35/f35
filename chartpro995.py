@@ -4142,6 +4142,19 @@ class AGMEngine:
                         intel_reason = f"{intel_reason} | ContractCapM={eff_M_lock} (cap={c_cap:.0f})"
                         self.current_M = eff_M_lock
 
+            # Hard Step-1 streak invariant: never lock a new standard sequence when streak < T
+            if int(getattr(self, "current_streak", 0) or 0) < int(getattr(self, "current_T", 1) or 1):
+                self.active_bet_sequence = False
+                self.active_seq_actual_start_stake = 0.0
+                self.active_seq_last_stake = 0.0
+                self.active_seq_drawdown = 0.0
+                self.last_signal = "WAIT"
+                self.last_reason = (
+                    f"🛑 [Step-1 Streak Guard] Blocked new sequence at streak "
+                    f"{self.current_streak} < T={self.current_T}"
+                )
+                return self.last_signal, 0.0, self.last_reason
+
             # Freeze contract (T, M, u) for the entire sequence — zero mid-cycle mutation
             self.active_seq_T = int(self.current_T)
             self.active_seq_M = int(self.current_M)

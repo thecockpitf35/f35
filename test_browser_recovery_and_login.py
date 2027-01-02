@@ -29,7 +29,9 @@ def _load_scraper_probe():
     wanted = {
         "_is_target_closed_error",
         "_is_context_alive",
+        "_has_unresolved_sequence_or_bets",
         "_pause_betting_for_recovery",
+        "release_recovery_hold",
         "_should_hold_betting_after_recovery",
         "_on_context_closed",
         "_on_page_closed",
@@ -102,7 +104,9 @@ class TestBrowserRecoverySupervisor(unittest.IsolatedAsyncioTestCase):
         obj._recovery_pause_reason = ""
         obj._recovery_confirm_rounds = 0
         obj._recovery_confirm_rounds_required = 2
+        obj._recovery_interrupted_seq = False
         obj._recovery_interrupted_seq_alerted = False
+        obj._recovery_hold_waiting_logged = False
         obj._login_submits = 0
         obj._login_alert_sent = False
         obj._last_login_attempt = None
@@ -248,6 +252,169 @@ class TestBrowserRecoverySupervisor(unittest.IsolatedAsyncioTestCase):
         launcher_src = Path("cockpit_launcher.py").read_text(encoding="utf-8")
         self.assertIn("F35_SCRAPER_MAX_RESTARTS", launcher_src)
         self.assertIn("Restarting scraper only in", launcher_src)
+
+    async def test_interrupted_sequence_hold_auto_releases_once_cleared(self):
+        obj = self._make_stub()
+        obj.betting_manager.engine.active_bet_sequence = True
+        obj.betting_manager.engine.martingale_step = 3
+        obj.betting_manager._p1_bet_active = False
+        obj.betting_manager._p1_unknown_order = False
+        obj.betting_manager._p2_unknown_order = False
+        obj.betting_manager._p2_bet_active = False
+        obj.betting_manager.sec_state = "IDLE"
+
+        obj._pause_betting_for_recovery("browser_context_closed")
+        obj.ws_connected = True
+        # While sequence is unresolved, hold stays active across many fresh rounds.
+        for _ in range(10):
+            self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._recovery_paused_betting)
+        self.assertTrue(obj._recovery_interrupted_seq)
+
+        # Once the sequence clears (e.g. open bet settles on forwarded live round), hold auto-releases!
+        obj.betting_manager.engine.active_bet_sequence = False
+        obj.betting_manager.engine.martingale_step = 0
+        self.assertFalse(obj._should_hold_betting_after_recovery(is_live_round=True))
+        await asyncio.gather(*obj._spawned, return_exceptions=True)
+        self.assertFalse(obj._recovery_paused_betting)
+        self.assertFalse(obj._recovery_interrupted_seq)
+        self.assertFalse(obj._recovery_interrupted_seq_alerted)
+
+    async def test_interrupted_sequence_hold_respects_pending_open_bets(self):
+        obj = self._make_stub()
+        obj.betting_manager.sec_state = "BET_1_PENDING"
+        obj._pause_betting_for_recovery("page_crashed")
+        obj.ws_connected = True
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        # Clearing pending bet releases on next live round.
+        obj.betting_manager.sec_state = "COMPLETED"
+        self.assertFalse(obj._should_hold_betting_after_recovery(is_live_round=True))
+        await asyncio.gather(*obj._spawned, return_exceptions=True)
+        self.assertFalse(obj._recovery_paused_betting)
+
+    async def test_release_recovery_hold_force_and_readiness(self):
+        obj = self._make_stub()
+        obj.betting_manager.engine.active_bet_sequence = True
+        obj.betting_manager.engine.martingale_step = 5
+        obj._pause_betting_for_recovery("browser_context_closed")
+        obj.ws_connected = False
+        # Without force, refuses when stream is not live.
+        self.assertFalse(obj.release_recovery_hold(reason="test", force=False))
+        self.assertTrue(obj._recovery_paused_betting)
+        # Operator force-release clears all hold flags.
+        self.assertTrue(obj.release_recovery_hold(reason="telegram:/run", force=True))
+        self.assertFalse(obj._recovery_paused_betting)
+        self.assertFalse(obj._recovery_interrupted_seq)
+        self.assertFalse(obj._recovery_interrupted_seq_alerted)
+        self.assertEqual(obj._recovery_confirm_rounds, 0)
+        # Calling again returns False when already clear.
+        self.assertFalse(obj.release_recovery_hold(reason="telegram:/run", force=True))
+
+    async def test_closed_tab_mid_sequence_still_engages_safety_hold(self):
+        # 1) Real _on_page_closed handler
+        obj = self._make_stub()
+        obj.betting_manager.engine.active_bet_sequence = True
+        obj.betting_manager.engine.martingale_step = 2
+        obj._on_page_closed()
+        await asyncio.gather(*obj._spawned, return_exceptions=True)
+        self.assertTrue(obj._recovery_paused_betting)
+        self.assertTrue(obj._recovery_interrupted_seq)
+        obj.ws_connected = True
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+
+        # 2) Even if a caller explicitly passes announce=False, sequence hold is still set!
+        obj2 = self._make_stub()
+        obj2.betting_manager.engine.active_bet_sequence = True
+        obj2.betting_manager.engine.martingale_step = 2
+        obj2._pause_betting_for_recovery("page_closed_unexpectedly", announce=False)
+        obj2.ws_connected = True
+        self.assertTrue(obj2._recovery_interrupted_seq)
+        self.assertFalse(obj2._recovery_interrupted_seq_alerted)
+        self.assertTrue(obj2._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj2._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj2._should_hold_betting_after_recovery(is_live_round=True))
+
+    def test_live_rounds_forwarded_during_hold_and_catchup_still_skipped(self):
+        tree = ast.parse(self.src)
+        handle_calls_if = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.If):
+                test_src = ast.unparse(node.test)
+                body_src = ast.unparse(node)
+                if "handle_round_end(" in body_src and "self.betting_manager" in test_src:
+                    # Only inspect the tightest enclosing `if` around handle_round_end
+                    if len(node.body) <= 5:
+                        handle_calls_if.append(test_src)
+        self.assertGreaterEqual(len(handle_calls_if), 2, f"Expected >=2 handle_round_end gates, got {handle_calls_if}")
+        for cond in handle_calls_if:
+            self.assertNotIn("_should_hold_betting_after_recovery", cond)
+        self.assertTrue(any("not is_catchup" in c for c in handle_calls_if))
+
+    def test_betting_manager_hold_gate_and_resume_commands(self):
+        bm_src = Path("betting_manager.py").read_text(encoding="utf-8")
+        tree = ast.parse(bm_src)
+        cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BettingManager")
+        fn = next(
+            n for n in cls_node.body
+            if isinstance(n, ast.FunctionDef) and n.name == "_is_recovery_bet_hold_active"
+        )
+        ns = {}
+        wrapper = ast.Module(body=[fn], type_ignores=[])
+        ast.fix_missing_locations(wrapper)
+        exec(compile(wrapper, "bm_hold_probe", "exec"), ns)
+        check = ns["_is_recovery_bet_hold_active"]
+
+        # None & MagicMock must never falsely trigger hold!
+        self.assertFalse(check(MagicMock(scraper=None)))
+        self.assertFalse(check(MagicMock(scraper=MagicMock())))
+        # Explicit False flags -> not held
+        s_clear = MagicMock(
+            _recovery_paused_betting=False,
+            _recovery_interrupted_seq=False,
+            _reloading=False,
+            _recovery_in_progress=False,
+        )
+        self.assertFalse(check(MagicMock(scraper=s_clear)))
+        # Any explicit True flag -> held
+        for flag in ("_recovery_paused_betting", "_recovery_interrupted_seq", "_reloading", "_recovery_in_progress"):
+            kwargs = {
+                "_recovery_paused_betting": False,
+                "_recovery_interrupted_seq": False,
+                "_reloading": False,
+                "_recovery_in_progress": False,
+            }
+            kwargs[flag] = True
+            self.assertTrue(check(MagicMock(scraper=MagicMock(**kwargs))), flag)
+
+        # Verify handle_round_end suppresses new live/simulated bets & P2-Hunter during recovery hold
+        self.assertIn('global_blocks.append("recovery_hold_active")', bm_src)
+        self.assertIn("is_betting_active = self.auto_bet_enabled and mode == \"RUNNING\" and not recovery_hold_active", bm_src)
+        self.assertIn("elif not recovery_hold_active:", bm_src)
+        self.assertIn("if secondary_action != \"BET\" and is_betting_active and not rejoin_triggered_this_round:", bm_src)
+        # Verify operator resume commands release recovery hold
+        self.assertGreaterEqual(bm_src.count("release_recovery_hold("), 3)
+
+    async def test_scraper_delegates_to_rejoin_manager_without_duplicate_alert(self):
+        obj = self._make_stub()
+        obj.betting_manager.is_recovery_rejoin_active = MagicMock(return_value=True)
+        obj.betting_manager.notify_recovery_interruption = MagicMock(return_value=True)
+        obj._pause_betting_for_recovery("page_closed_unexpectedly", announce=True)
+        obj.betting_manager.notify_recovery_interruption.assert_called_once_with(
+            reason="page_closed_unexpectedly"
+        )
+        # Rejoin manager sent its own alert, so scraper must not send a duplicate generic hold alert.
+        obj.betting_manager.send_telegram_alert.assert_not_awaited()
+        # Scraper keeps hold active while rejoin wait is active even if engine is parked.
+        obj.betting_manager.engine.active_bet_sequence = False
+        obj.betting_manager.engine.martingale_step = 0
+        obj.ws_connected = True
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
+        self.assertTrue(obj._should_hold_betting_after_recovery(is_live_round=True))
 
 
 class TestPostPlayLoginFlow(unittest.IsolatedAsyncioTestCase):

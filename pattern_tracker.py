@@ -238,7 +238,7 @@ class PreCursorPatternTracker:
         # Adaptive Threshold Adjustment based on empirical feedback:
         # High win rate (>= 60%) allows slightly more opportunistic threshold (-0.03)
         # Poor win rate (< 40%) tightens threshold (+0.05) to eliminate false flags
-        if total >= 5:
+        if total >= 30:
             base_thresh = self.similarity_threshold
             if wr >= 0.60:
                 self.class_thresholds[target_cls] = max(0.60, base_thresh - 0.04)
@@ -573,18 +573,26 @@ class PreCursorPatternTracker:
     def calibrate(
         self,
         historical_trajectories: List[Tuple[List[List[float]], float]],
-        threshold_candidates: Optional[List[float]] = None
+        threshold_candidates: Optional[List[float]] = None,
+        min_calibration_bets: int = 100,
     ) -> Dict[str, Any]:
         """
         Calibrates the optimal similarity threshold and confidence cutoff across historical trajectories
         to maximize win precision and minimize false positive bets.
+        Requires at least `min_calibration_bets` (default 100) evaluated bets per candidate to prevent
+        small-sample threshold whipsaw.
         """
-        if not historical_trajectories or len(historical_trajectories) < 20:
-            logger.info("ℹ️ Insufficient historical trajectory data for calibration.")
+        min_bets_req = max(5, int(min_calibration_bets or 100))
+        if not historical_trajectories or len(historical_trajectories) < max(20, min_bets_req):
+            logger.info(
+                f"ℹ️ Insufficient historical trajectory data for calibration "
+                f"({len(historical_trajectories) if historical_trajectories else 0}/{max(20, min_bets_req)})."
+            )
             return {
                 "calibrated_threshold": self.similarity_threshold,
                 "calibrated_confidence": self.min_confidence_to_bet,
-                "best_precision": 0.0
+                "best_precision": 0.0,
+                "skipped_low_sample": True,
             }
 
         candidates = threshold_candidates or [0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85]
@@ -612,7 +620,7 @@ class PreCursorPatternTracker:
                         wins += 1
 
             precision = (wins / bets_placed) if bets_placed > 0 else 0.0
-            if precision > best_precision and bets_placed >= 5:
+            if precision > best_precision and bets_placed >= min_bets_req:
                 best_precision = precision
                 best_thresh = thresh
                 best_stats = {"threshold": thresh, "bets": bets_placed, "wins": wins, "precision": precision}
@@ -620,7 +628,15 @@ class PreCursorPatternTracker:
         if best_precision > 0.0:
             self.similarity_threshold = best_thresh
             self.save()
-            logger.info(f"🎯 [Pattern Calibration] Calibrated optimal similarity threshold to {best_thresh:.2f} (Precision: {best_precision*100:.1f}%)")
+            logger.info(
+                f"🎯 [Pattern Calibration] Calibrated optimal similarity threshold to {best_thresh:.2f} "
+                f"(Precision: {best_precision*100:.1f}%, n={best_stats.get('bets', 0)})"
+            )
+        else:
+            logger.info(
+                f"ℹ️ [Pattern Calibration] Retained threshold {self.similarity_threshold:.2f} "
+                f"(no candidate met min_calibration_bets={min_bets_req})."
+            )
 
         return {
             "calibrated_threshold": self.similarity_threshold,
